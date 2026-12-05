@@ -449,17 +449,6 @@ impl CredentialStore for StoreHandle {
 
 // ------------------------------------------------------------ connecting
 
-/// What a connection error says about the login, if anything.
-pub fn auth_failure(error: &str) -> Option<String> {
-    if error.contains("Insufficient scope") {
-        Some("the server asked for more scopes; sign in again".into())
-    } else if error.contains("Auth required") || error.contains("authorization required") || error.contains("refresh token was rejected") {
-        Some("the server rejected the token".into())
-    } else {
-        None
-    }
-}
-
 /// An rmcp client that sends the server's access token and refreshes it.
 /// Fails when the server needs a login.
 pub async fn authorized_client(
@@ -890,12 +879,5 @@ pub(crate) mod tests {
         ] {
             assert_ne!(login_fingerprint(&serde_json::from_value(changed.clone()).unwrap()), fp, "{changed}");
         }
-    }
-
-    #[test]
-    fn auth_failures() {
-        assert!(auth_failure("connecting failed: Transport send error: Auth required").is_some());
-        assert!(auth_failure("Insufficient scope").unwrap().contains("scopes"));
-        assert!(auth_failure("connection refused").is_none());
     }
 }

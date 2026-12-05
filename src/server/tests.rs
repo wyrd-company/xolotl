@@ -2140,6 +2140,111 @@ mod mcp_gateway {
         assert_eq!(g.h.call("POST", "/admin/policy-preview", Some(&g.h.admin), Some(bad)).await.0, 400);
     }
 
+    #[tokio::test]
+    async fn gateway_refuses_unadvertised_methods_and_malformed_json() {
+        let h = harness().await;
+        let key = h.key(mcp_policy(&["*"], &[])).await;
+        let post = |version: &str, method: &str, body: String| {
+            router(h.state.clone()).oneshot(
+                Request::post("/mcp")
+                    .header("host", "localhost")
+                    .header("authorization", format!("Bearer {key}"))
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("mcp-protocol-version", version)
+                    .header("mcp-method", method)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+
+        for (version, status) in [("2026-07-28", 404), ("2025-11-25", 200)] {
+            for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+                let mut body = json!({"jsonrpc": "2.0", "id": 1, "method": method});
+                if version == "2026-07-28" {
+                    body["params"] = json!({"_meta": {
+                        "io.modelcontextprotocol/protocolVersion": version,
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }});
+                }
+                let r = post(version, method, body.to_string()).await.unwrap();
+                let actual_status = r.status();
+                let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+                assert_eq!(actual_status, status, "{version} {method}: {}", String::from_utf8_lossy(&body));
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["code"], -32601, "{version} {method}: {body}");
+            }
+        }
+
+        let r = post("2026-07-28", "tools/list", "{".into()).await.unwrap();
+        assert_eq!(r.status(), 400);
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"], -32700);
+    }
+
+    #[tokio::test]
+    async fn upstream_rejects_json_like_media_types() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json-patch+json"))
+            .mount(&upstream)
+            .await;
+        let h = harness_with(|cfg| {
+            cfg.mcp.servers.insert("wrong-type".into(), McpServerConfig { url: format!("{}/mcp", upstream.uri()), ..Default::default() });
+        })
+        .await;
+
+        let error = h.state.mcp.refresh("wrong-type").await.unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("content type") && error.contains("application/json-patch+json"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn upstream_auth_challenge_stays_out_of_client_and_admin_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reject = Arc::new(AtomicBool::new(true));
+        let guard = {
+            let reject = reject.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let reject = reject.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if reject.load(Ordering::SeqCst) && request.method() == axum::http::Method::POST {
+                        let challenge = "Bearer realm=\"private challenge detail Insufficient scope\"";
+                        return (axum::http::StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response();
+                    }
+                    next.run(request).await
+                }
+            }
+        };
+        let service: StreamableHttpService<Upstream, rmcp::transport::streamable_http_server::session::local::LocalSessionManager> =
+            StreamableHttpService::new(|| Ok(Upstream), Default::default(), StreamableHttpServerConfig::default());
+        let upstream = serve(axum::Router::new().nest_service("/mcp", service).layer(axum::middleware::from_fn(guard))).await;
+        let h = harness_with(|cfg| {
+            cfg.mcp.servers.insert("restricted".into(), McpServerConfig { url: format!("http://{upstream}/mcp"), ..Default::default() });
+        })
+        .await;
+
+        let principal = crate::keys::Principal { client_id: None, issued_at: None, policy: Arc::new(mcp_policy(&["restricted"], &[])) };
+        let whoami = || h.state.mcp.call(&principal, "restricted", "whoami", Default::default());
+        let error = whoami().await.unwrap_err();
+        assert!(error.contains("set auth = \"oauth\""), "{error}");
+        assert!(!error.contains("private challenge detail"), "{error}");
+
+        reject.store(false, Ordering::SeqCst);
+        whoami().await.unwrap();
+        reject.store(true, Ordering::SeqCst);
+        let error = whoami().await.unwrap_err();
+        assert!(error.contains("the server rejected the token"), "{error}");
+        assert!(!error.contains("private challenge detail"), "{error}");
+
+        let (_, servers) = h.call("GET", "/admin/mcp/servers", Some(&h.admin), None).await;
+        let error = servers[0]["last_error"].as_str().unwrap();
+        assert!(error.contains("the server rejected the token"), "{error}");
+        assert!(!error.contains("private challenge detail"), "{error}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_cut_off_by_the_deadline_is_still_logged() {
         let up = upstream().await;
@@ -2318,8 +2423,6 @@ mod mcp_gateway {
         struct Auth {
             base: String,
             cimd: AtomicBool,
-            /// Tokens from the next code exchange expire within rmcp's refresh margin.
-            short_ttl: AtomicBool,
             registrations: AtomicUsize,
             token_calls: AtomicUsize,
             refreshes: AtomicUsize,
@@ -2332,12 +2435,12 @@ mod mcp_gateway {
         }
 
         impl Auth {
-            fn issue(&self, short: bool) -> Value {
+            fn issue(&self) -> Value {
                 let n = self.n.fetch_add(1, Ordering::SeqCst) + 1;
                 let (at, rt) = (format!("at-{n}"), format!("rt-{n}"));
                 self.access.lock().insert(at.clone());
                 *self.refresh.lock() = Some(rt.clone());
-                json!({"access_token": at, "refresh_token": rt, "token_type": "Bearer", "expires_in": if short { 5 } else { 3600 }, "scope": "tools"})
+                json!({"access_token": at, "refresh_token": rt, "token_type": "Bearer", "expires_in": 3600, "scope": "tools"})
             }
 
             /// What the browser does: approve, and follow the redirect with a code.
@@ -2373,14 +2476,14 @@ mod mcp_gateway {
                     let Some(challenge) = a.codes.lock().remove(&f["code"]) else { return invalid() };
                     let digest = sha2::Sha256::digest(f["code_verifier"].as_bytes());
                     assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest), challenge, "PKCE");
-                    Json(a.issue(a.short_ttl.load(Ordering::SeqCst))).into_response()
+                    Json(a.issue()).into_response()
                 }
                 "refresh_token" => {
                     if a.refresh.lock().as_deref() != Some(f["refresh_token"].as_str()) {
                         return invalid();
                     }
                     a.refreshes.fetch_add(1, Ordering::SeqCst);
-                    Json(a.issue(false)).into_response()
+                    Json(a.issue()).into_response()
                 }
                 _ => invalid(),
             }
@@ -2660,22 +2763,26 @@ mod mcp_gateway {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        async fn tokens_near_expiry_are_refreshed_once_at_a_time() {
+        async fn expired_tokens_are_refreshed_once_across_concurrent_calls() {
             let a = auth_server().await;
-            a.short_ttl.store(true, Ordering::SeqCst);
             let h = oauth_harness(&a, |_| {}).await;
-            let hub = &h.state.mcp;
-            let start = hub.login_start("cloud").await.unwrap();
-            hub.login_complete(&start.flow_id, &a.authorize(&start.url, Some(&a.base))).await.unwrap();
-            // at-1 expires within the refresh margin: concurrent calls refresh
-            // without spending one (single-use) refresh token twice.
-            let calls = (0..6).map(|_| whoami(hub));
+            login(&h.state.mcp, &a).await;
+
+            // Restore an expired token that the mock server still accepts. This
+            // exercises proactive refresh without depending on rmcp's margin.
+            let path = "mcp/cloud/oauth";
+            let mut record = h.state.secrets.get(path).await.unwrap().unwrap();
+            record.get_mut("credentials").unwrap()["token_received_at"] = json!(now() - 7200);
+            h.state.secrets.put(path, record).await.unwrap();
+            let hub = McpHub::new(&h.state.cfg, h.state.secrets.clone(), h.state.db.clone());
+            let calls = (0..6).map(|_| whoami(&hub));
             for r in futures::future::join_all(calls).await {
-                assert!(r.as_ref().is_ok_and(|t| t != "Bearer at-1"), "{r:?}");
+                assert_eq!(r.unwrap(), "Bearer at-2");
             }
-            assert!(a.refreshes.load(Ordering::SeqCst) >= 1);
-            let status = h.call("GET", "/admin/mcp/servers", Some(&h.admin), None).await.1;
-            assert_eq!(status[0]["oauth"]["needs_login"], Value::Null);
+            assert_eq!(a.refreshes.load(Ordering::SeqCst), 1);
+            assert!(!a.last_token_request.lock().contains_key("scope"));
+            let status = hub.servers().await.unwrap();
+            assert_eq!(status[0].status.oauth.as_ref().unwrap().needs_login, None);
         }
 
         #[tokio::test(flavor = "multi_thread")]

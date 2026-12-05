@@ -13,10 +13,14 @@ Xolotl connects to upstream MCP servers and gives clients one MCP server at
 The agent writes a short program that calls several tools and returns only the
 result it needs. The upstream credentials stay in OpenBao.
 
+`/mcp` advertises the tools capability. Clients can use the advertised capabilities to decide which methods to call. Probes for unsupported capabilities, such as listing prompts or resources, return JSON-RPC method not found (`-32601`). Malformed JSON requests return HTTP 400.
+
 ## Add upstream servers
 
 Upstream servers must speak Streamable HTTP. Stdio servers (`npx`, `uvx`) need
 an HTTP bridge.
+
+Upstream responses use `application/json` or `text/event-stream` as their media type. JSON responses and individual SSE events have a 16 MiB limit. If an upstream returns HTTP 404 when Xolotl resumes an SSE stream, the interrupted call fails and Xolotl attempts to reestablish the session for future calls.
 
 Each entry is one instance with its own credentials. List the same URL twice,
 under two names, to use two accounts.

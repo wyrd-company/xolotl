@@ -12,9 +12,10 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig, Implementation, JsonObject, ProtocolVersion,
     Tool,
 };
-use rmcp::service::{Peer, RoleClient, RunningService, ServiceError};
-use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService, ServiceError};
+use rmcp::transport::auth::AuthError;
+use rmcp::transport::streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError};
+use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport};
 use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use serde::Serialize;
 
@@ -196,18 +197,17 @@ impl Upstream {
         let svc = match served {
             Err(_) => anyhow::bail!("connecting timed out after {CONNECT_TIMEOUT:?}"),
             Ok(Err(e)) => {
-                let msg = error_chain(&e);
-                if let Some(reason) = oauth::auth_failure(&msg) {
+                if let Some(AuthFailure::NeedsLogin(reason)) = initialization_auth_failure(&e) {
                     match &self.oauth {
                         Some(store) => {
-                            store.mark_needs_login(&reason).await;
-                            let reason = store.needs_login().await.unwrap_or(reason);
+                            store.mark_needs_login(reason).await;
+                            let reason = store.needs_login().await.unwrap_or_else(|| reason.into());
                             anyhow::bail!("sign-in needed ({reason}): run `xolotl mcp login {}`", self.name)
                         }
-                        None => anyhow::bail!("connecting failed: {msg} (if the server uses OAuth, set auth = \"oauth\" for it)"),
+                        None => anyhow::bail!("connecting failed: {reason} (if the server uses OAuth, set auth = \"oauth\" for it)"),
                     }
                 }
-                anyhow::bail!("connecting failed: {msg}")
+                anyhow::bail!("connecting failed: {}", error_chain(&e))
             }
             Ok(Ok(svc)) => svc,
         };
@@ -298,25 +298,61 @@ impl Upstream {
     /// A transport failure drops the connection so the next call reconnects.
     /// A rejected token marks an OAuth server as needing a login.
     async fn upstream_error(&self, e: ServiceError) -> CallError {
-        let msg = error_chain(&e);
-        if msg.contains(oauth::LOGIN_CHANGED) {
-            // A refresh under a superseded login; reconnect with the current one.
-            self.disconnect().await;
-            return CallError::Upstream(msg);
-        }
-        if let (Some(store), Some(reason)) = (&self.oauth, oauth::auth_failure(&msg)) {
-            store.mark_needs_login(&reason).await;
-            let reason = store.needs_login().await.unwrap_or(reason);
-            self.disconnect().await;
-            let msg = format!("sign-in needed ({reason}): run `xolotl mcp login {}`", self.name);
-            self.set_error(&msg);
-            return CallError::Upstream(msg);
-        }
+        let auth = match &e {
+            ServiceError::TransportSend(error) => transport_auth_failure(error),
+            _ => None,
+        };
+        let msg = match auth {
+            Some(AuthFailure::NeedsLogin(reason)) => match &self.oauth {
+                Some(store) => {
+                    store.mark_needs_login(reason).await;
+                    let reason = store.needs_login().await.unwrap_or_else(|| reason.into());
+                    format!("sign-in needed ({reason}): run `xolotl mcp login {}`", self.name)
+                }
+                None => format!("upstream authentication failed: {reason}"),
+            },
+            _ => error_chain(&e),
+        };
         if matches!(e, ServiceError::TransportClosed | ServiceError::TransportSend(_)) {
             self.disconnect().await;
-            self.set_error(&msg);
+            // Let a superseded connection reconnect with the current login.
+            if !matches!(auth, Some(AuthFailure::LoginChanged)) {
+                self.set_error(&msg);
+            }
         }
         CallError::Upstream(msg)
+    }
+}
+
+enum AuthFailure {
+    NeedsLogin(&'static str),
+    LoginChanged,
+}
+
+fn initialization_auth_failure(error: &ClientInitializeError) -> Option<AuthFailure> {
+    match error {
+        ClientInitializeError::TransportError { error, .. } => transport_auth_failure(error),
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => initialization_auth_failure(fallback),
+        _ => None,
+    }
+}
+
+/// Classify before formatting. rmcp attaches the raw WWW-Authenticate header
+/// as the source of a challenge error.
+fn transport_auth_failure(error: &DynamicTransportError) -> Option<AuthFailure> {
+    let error = error.error.downcast_ref::<StreamableHttpError<reqwest::Error>>()?;
+    match error {
+        StreamableHttpError::AuthRequired(_)
+        | StreamableHttpError::Auth(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => {
+            Some(AuthFailure::NeedsLogin("the server rejected the token"))
+        }
+        StreamableHttpError::InsufficientScope(_) | StreamableHttpError::Auth(AuthError::InsufficientScope { .. }) => {
+            Some(AuthFailure::NeedsLogin("the server asked for more scopes; sign in again"))
+        }
+        StreamableHttpError::Auth(AuthError::CredentialStoreError(message)) if message.contains(oauth::LOGIN_CHANGED) => {
+            Some(AuthFailure::LoginChanged)
+        }
+        _ => None,
     }
 }
 
