@@ -482,17 +482,19 @@ async fn nats_rows_reach_clickhouse_after_its_outage() {
     assert_eq!(seen, "202\t202", "every row once, after ClickHouse came back");
     let q = format!("SELECT JSONExtractString(request, 'text') FROM xolotl.exchanges_all WHERE id = '{}' FORMAT TSV", ids[0]);
     assert_eq!(select(q).await.unwrap(), format!("{}\n", "héllo 漢字 🦎 ".repeat(200)));
+    use sha2::{Digest, Sha256};
+    let sha = |b: &[u8]| hex::encode_upper(Sha256::digest(b));
     let q = format!(
-        "SELECT length(request), length(response), request = repeat('q', 5242880) FROM xolotl.exchanges_all WHERE id = '{}' FORMAT TSV",
+        "SELECT length(request), hex(SHA256(request)), hex(SHA256(response)) FROM xolotl.exchanges_all WHERE id = '{}' FORMAT TSV",
         big.id
     );
-    assert_eq!(select(q).await.unwrap(), "5242880\t5242880\t1\n");
+    let whole = format!("5242880\t{}\t{}\n", sha(big.request.as_bytes()), sha(big.response.as_bytes()));
+    assert_eq!(select(q).await.unwrap(), whole, "the row sent in parts is joined back exactly");
     let q = format!(
         "SELECT response_encoding, hex(SHA256(if(response_encoding = 'base64', base64Decode(response), response))) FROM xolotl.exchanges_all WHERE id = '{}' FORMAT TSV",
         bin.id
     );
-    use sha2::{Digest, Sha256};
-    assert_eq!(select(q).await.unwrap(), format!("base64\t{}\n", hex::encode_upper(Sha256::digest(&binary))));
+    assert_eq!(select(q).await.unwrap(), format!("base64\t{}\n", sha(&binary)));
     let errors = select("SELECT count() FROM xolotl.exchanges_errors FORMAT TSV".into()).await.unwrap();
     assert_eq!(errors.trim(), "0");
     exporter.shutdown().await;
