@@ -335,20 +335,28 @@ async fn nats_sends_rows_too_large_for_the_stream_in_parts() {
     big.output_text = "o".repeat(100 * 1024);
     // Until the tables can join parts and read the encoding, those rows wait:
     // tables made for an earlier version would lose parts and the encoding.
-    let mut binary = row(&uuid::Uuid::now_v7().to_string());
-    (binary.request, binary.request_encoding) = crate::export::encode_body(vec![0, 0xff]);
-    for waits in [big.clone(), binary.clone()] {
+    let binary = row(&uuid::Uuid::now_v7().to_string());
+    let binary_dir = tempfile::tempdir().unwrap();
+    for (dir, binary_body) in [(&dir, false), (&binary_dir, true)] {
         let waiting = exporter(NatsConfig { schema: 1, ..s.cfg() }, dir.path()).await;
-        waiting.enqueue_row(waits).await;
+        if binary_body {
+            waiting.enqueue_bodies(binary.clone(), vec![0, 0xff], Vec::new()).await;
+        } else {
+            waiting.enqueue_row(big.clone()).await;
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
         waiting.shutdown().await;
         assert!(waiting.spool().used() > 0 && s.messages().await.is_empty(), "nothing is sent that old tables would mistake for rows");
     }
+    let sent = exporter(s.cfg(), binary_dir.path()).await;
+    assert!(drained(&sent, 10).await);
+    sent.shutdown().await;
+    let published = s.messages().await;
+    assert_eq!(published.len(), 1);
+    assert_eq!((published[0].2["request"].as_str(), published[0].2["request_encoding"].as_str()), (Some("AP8="), Some("base64")));
     let exporter = exporter(s.cfg(), dir.path()).await;
     assert!(drained(&exporter, 10).await);
-    let mut messages = s.messages().await;
-    let whole = messages.iter().position(|(_, id, _)| *id == binary.id).expect("the binary row is published");
-    assert_eq!(messages.remove(whole).2["request_encoding"], "base64");
+    let messages = &s.messages().await[1..];
     assert!(messages.len() > 4);
     let parts: Vec<Message> = messages.iter().map(|(_, id, body)| (id.clone(), Bytes::from(serde_json::to_vec(body).unwrap()))).collect();
     assert!(parts.iter().all(|(_, p)| p.len() <= 64 * 1024));
