@@ -30,6 +30,7 @@ use crate::translate::{self, ir};
 
 pub mod clickhouse;
 pub mod nats;
+pub mod spool;
 
 /// Longer `error` values are cut.
 const MAX_ERROR_BYTES: usize = 4096;
