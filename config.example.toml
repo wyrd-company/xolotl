@@ -62,10 +62,8 @@ metrics_interval_secs = 30
 # create_table = true
 # ttl_days = 0
 # bodies = true                    # false: request log fields only
-# max_body_bytes = 4194304
 # batch_rows = 100
 # flush_secs = 5
-# queue_mb = 256
 
 # Publish the same rows to a NATS JetStream stream that ClickHouse loads, so
 # rows wait in the stream while ClickHouse is down. The stream must exist.
@@ -75,8 +73,12 @@ metrics_interval_secs = 30
 # stream = "XOLOTL"
 # ca_cert = "/etc/xolotl/nats-ca.pem"   # TLS with a private CA
 # bodies = true
-# max_body_bytes = 4194304
-# queue_mb = 32                    # rows held while NATS is unreachable
+# parts = true                     # rows larger than a message go in parts; needs the part table
+
+# Every exchange is kept on disk until each destination has stored it.
+# [export]
+# spool_dir = "/data/export-spool"   # default: export-spool beside the database
+# spool_mb = 4096                    # once full, new requests are refused with 503
 
 [ui.oidc]
 # Web UI sign-in with OpenID Connect (e.g. Pocket ID). Register a confidential

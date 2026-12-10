@@ -17,7 +17,7 @@ forward-proxy listener ── key with egress? ── no ──▶ 407 / 403
    │
    ├── host on capture_hosts ──▶ TLS with a certificate for host ──▶ each request forwarded unchanged
    │                                                                  over TLS to host, verified
-   │                                                                  └ model requests: a bounded copy
+   │                                                                  └ model requests: each frame spooled
    │                                                                     ──▶ Exporter ──▶ ClickHouse, NATS
    │
    └── any other host ──▶ encrypted tunnel to host:port, bytes copied both ways, not read
@@ -183,12 +183,13 @@ Every other request on an intercepted host is forwarded and not captured. That i
 
 ### From forwarding to the export
 
-For each captured request, the export is held open from the moment the request is admitted until its rows are on every destination's queue:
+For each captured request, the export is held open from the moment the request is admitted until its row is written:
 
-- **Admission.** When the forwarding task admits a model request, it first takes a hold from the export, `CaptureSink::hold`, synchronously. Then it spawns the request's capture task and moves the hold into it. Every request admitted before shutdown stops taking requests holds the export.
+- **Admission.** When the forwarding task admits a model request, it first takes a hold from the export, `CaptureSink::hold`, synchronously. The hold starts the exchange's spool file; when the export can't keep the exchange, `hold` says why, and the request is refused with `503 UNAVAILABLE` before any of it is forwarded. Then the forwarding task spawns the request's capture task and moves the hold into it. Every request admitted before shutdown stops taking requests holds the export.
+- **The bodies.** `ForwardBody` writes each data frame to the spool through `Tap::spool`, and passes the frame on only once the write is synced. A write that fails ends that direction's body with an error. The spooled bytes, not the capture task, are the row's bodies ([The spool](export.md#the-spool)).
 - **Events.** The forwarding task hands the capture task, through one queue:
   - the request head, at admission, and the response head, when it arrives: status, `Content-Type` and `Content-Encoding`;
-  - each data frame, by reference and without copying it, after writing it onward;
+  - each data frame, by reference and without copying it, after writing it onward, for its metadata;
   - each direction's body end;
   - a terminal event.
 
@@ -198,19 +199,18 @@ For each captured request, the export is held open from the moment the request i
   - the outcome from [Failures](#failures), or `dropped`;
   - both counts for each direction;
   - the start time, and the instant forwarding ended.
-- **One submission.** The capture task reads every event before the terminal event, finishes its work, and submits once through its hold. `CaptureHold::submit` builds the rows and queues them on every destination before it releases the hold.
+- **One submission.** The capture task reads every event before the terminal event, finishes its work, and submits once through its hold. `CaptureHold::submit` writes the row, without its bodies, and hands the spool file to the destinations before it releases the hold.
 - **The row's facts come from the guard:**
   - **Timing:** `started_at` is the guard's start time, and `latency_ms` runs to the instant forwarding ended. So the capture's own delay changes neither.
-  - **Truncation:** a direction whose bytes relayed exceed its bytes queued lost bytes, so its copy is marked truncated.
+  - **Metadata cut short:** a direction whose bytes relayed exceed its bytes queued lost bytes to the reader, so the token columns stay empty. The bodies are whole either way.
   - **A drop:** a forwarding task dropped without an outcome gives the status of the last response head, or `499`, and `error` `incomplete: the request ended without an outcome`.
 
 ### The capture task
 
-It works on each direction's body in three steps, separately for each direction:
+It reads metadata from each direction's body, separately for each direction. It keeps no copy of a body: the spool has the bodies.
 
-1. **Decode.** For each nonempty body, capture accepts identity or one of `gzip`, `x-gzip`, `deflate`, `br` and `zstd`. It skips an unsupported coding or a stack of codings, so each body uses at most one decoder and has no intermediate decoded stream. It processes up to `server.max_body_bytes` of decoded output (64 MiB by default). For a coded body it also passes at most `server.max_body_bytes` plus 64 KiB of compressed input to the decoder, even if decoding produces no output. Exceeding either limit keeps the decoded prefix and marks the copy as cut. Decode errors describe problems decoding a complete coded body. A capture gap leaves a cut copy. If the upstream ends an upload early, a decoder error on that partial upload only marks the copy as cut. Forwarding errors take precedence. The client always gets the bytes the upstream sent.
-2. **Copy.** When a destination takes bodies, it keeps the decoded body up to the capture's `max_body_bytes`, the largest any destination wants ([Destinations](export.md#destinations)). A body is copied when its `Content-Type` passes `proxy::is_text`, as on the gateway: text, JSON or XML, or absent or empty.
-3. **Read metadata** into `Observed`, whatever the copies keep:
+1. **Decode.** For each nonempty body, capture accepts identity or one of `gzip`, `x-gzip`, `deflate`, `br` and `zstd`. It skips an unsupported coding or a stack of codings, so each body uses at most one decoder and has no intermediate decoded stream. It processes up to `server.max_body_bytes` of decoded output (64 MiB by default). For a coded body it also passes at most `server.max_body_bytes` plus 64 KiB of compressed input to the decoder, even if decoding produces no output. Exceeding either limit stops the reading. Decode errors describe problems decoding a complete coded body. If the upstream ends an upload early, a decoder error on that partial upload only stops the reading. Forwarding errors take precedence. The client always gets the bytes the upstream sent. The export decodes the spooled body again, whole, when it builds the row, and keeps it as sent when that fails.
+2. **Read metadata** into `Observed`:
    - **From the request:** a streaming JSON scanner keeps only the top-level `model` and `request.session_id`. `request.session_id` becomes the session digest at once: the truncated SHA-256 of source `cloud-code` and the value ([Session identity](sessions.md#session-identity)).
    - **From the response:** each SSE `data:` event, or the JSON body, gives the last `usageMetadata`, and one tool call entry per `functionCall` part.
 
@@ -222,7 +222,6 @@ These limits bound the capture. Every limit marked † skips metadata, which set
 | Decoded bytes per body † | `server.max_body_bytes` |
 | Compressed input per body † | `server.max_body_bytes` plus 64 KiB for compression framing |
 | Coding layers † | One supported coding per body |
-| The body copy | The capture's `max_body_bytes` |
 | One SSE event, or a JSON response, read for metadata † | 4 MiB, the gateway's `MAX_JSON_SCAN` |
 | `model` and `request.session_id` † | 256 bytes each |
 | Tool call entries † | 256 per response, names cut at 128 characters |
@@ -243,10 +242,10 @@ pub struct Forwarded {
     pub started_at: DateTime<Utc>,
     pub latency_ms: u64,
     pub trace_id: String,
-    /// Decoded copies, cut at `body_limit()`; `truncated` when cut, when
-    /// bytes were left out, or when not copied; `sse` for `text/event-stream`.
-    pub request: Captured,
-    pub response: Captured,
+    /// What the bodies were, besides their bytes, which the sink spooled:
+    /// `sse` for `text/event-stream`, and the `Content-Encoding`.
+    pub request: BodyInfo,
+    pub response: BodyInfo,
     pub observed: Observed,
     /// Xolotl's own failure, or why the request ended early.
     pub error: Option<String>,
@@ -264,28 +263,27 @@ pub struct Observed {
 }
 
 pub trait CaptureSink: Send + Sync {
-    /// The most body bytes to copy, or `None` when no destination takes bodies.
-    fn body_limit(&self) -> Option<usize>;
-    /// Hold the sink open for one request, from admission until its rows are
-    /// queued. Shutdown waits for every hold.
-    fn hold(self: Arc<Self>) -> CaptureHold;
+    /// Hold the sink open for one request, from admission until its row is
+    /// written. Shutdown waits for every hold. `Err` says why the sink
+    /// can't keep the request, which must then be refused.
+    fn hold(self: Arc<Self>, client_id: &str, host: &str, path: &str, trace_id: &str) -> Result<CaptureHold, String>;
 }
 
-/// Keeps the export open for one request's capture.
+/// Keeps the export open for one request's capture, and spools its frames.
 pub struct CaptureHold { /* private */ }
 
 impl CaptureHold {
-    /// Build the rows, queue them on every destination, then release the hold.
-    /// Runs on the capture task and can't fail the request.
+    /// Write the row, hand the spool file to the destinations, then release
+    /// the hold. Runs on the capture task and can't fail the request.
     pub fn submit(self, forwarded: Forwarded);
 }
 ```
 
-`Exporter` is the sink. `hold` counts the request among the exporter's rows in progress, as `Capture::pending` does for gateway requests. From the destinations' queues on, the rows take the path every exported row takes: queues bounded by bytes, the destinations' own retries, and outcomes counted in `xolotl.export.rows`. An export failure, a full queue or an unreachable NATS loses or delays rows, and never touches the live request.
+`Exporter` is the sink. `hold` counts the request among the exporter's exchanges in progress, as `Exporter::capture` does for gateway requests. From the spool on, the rows take the path every exported row takes: the destinations read them from the spool, retry until they are stored, and count outcomes in `xolotl.export.rows`. An unreachable destination delays rows and never loses them. A full or failing spool refuses or ends the request, as for a gateway request ([The guarantee](export.md#the-guarantee)).
 
 ### The row
 
-`submit` builds one row for each distinct `(bodies, max_body_bytes)` among the destinations, all with one `id`, as `Capture::submit` does. The export format does not change ([NATS export](../user/nats-export.md)).
+Each destination builds the row from the spool file when it reads it, with the bodies when its `bodies` is true; every destination's row has the file's `id`. The export format is the gateway's ([NATS export](../user/nats-export.md)).
 
 | Column | Value |
 |---|---|
@@ -301,9 +299,9 @@ impl CaptureHold {
 | `input_tokens`, `cached_tokens`, `output_tokens` | From the last `usageMetadata`: `promptTokenCount`, `cachedContentTokenCount`, and `candidatesTokenCount` plus `thoughtsTokenCount`. Empty when `Observed.complete` is false. |
 | `cache_write_tokens`, `context_tokens`, `context_window`, `cost` | Empty |
 | `tool_calls` | `Observed.tool_calls` |
-| `request`, `response`, `*_truncated` | A destination with `bodies = true`: its own decoded copies and flags. A destination with `bodies = false`: empty bodies and both flags false. |
-| `output`, `output_text`, `stop_reason` | Assembled from the destination's own response copy; empty with `bodies = false` |
-| `error` | The forwarding or capture failure in `Forwarded.error` in every row. When that field is empty, a row with a response copy uses `translate::upstream_error` for non-2xx status or the error reported by assembly for 2xx. |
+| `request`, `response`, `*_encoding` | A destination with `bodies = true`: the spooled bodies, decoded from their `Content-Encoding`, or as sent in base64 when they don't decode. A destination with `bodies = false`: empty. |
+| `output`, `output_text`, `stop_reason` | Assembled from the decoded response; empty with `bodies = false` |
+| `error` | The forwarding or capture failure in `Forwarded.error` in every row. When that field is empty, a row with a response uses `translate::upstream_error` for non-2xx status or the error reported by assembly for 2xx, and then says when a body couldn't be decoded. |
 
 `forward-proxy` is a label in the `account_kind` column, not an `AccountKind`. These requests don't pass through `Accounting`, so they write no request log row, count against no rate limit and record no session. The Usage screen doesn't show them. Their record is the exported row and the [forward-proxy metrics](#telemetry).
 
@@ -327,7 +325,7 @@ The export keeps these out of every row:
 - **OAuth and sign-in.** `oauth2.googleapis.com`, `accounts.google.com` and every other host off the capture list are tunnels that xolotl can't read. On a capture host, only the two model calls are captured.
 - **Requests that are not model requests,** on any host.
 
-Bodies are exported as the client and the upstream sent them, decoded. The Code Assist envelope's own fields are not credentials. The conversation inside is exported verbatim, and can hold whatever the user, a tool or the model put in it, as every exported conversation can ([Privacy](export.md#privacy)). A destination that takes bodies has the raw `request.session_id` wherever it falls within its request copy. A destination that doesn't keeps only the digest.
+Bodies are exported as the client and the upstream sent them, decoded. The Code Assist envelope's own fields are not credentials. The conversation inside is exported verbatim, and can hold whatever the user, a tool or the model put in it, as every exported conversation can ([Privacy](export.md#privacy)). A destination that takes bodies has the raw `request.session_id` in its request body, as does the spool until every destination has it. A destination that doesn't keeps only the digest.
 
 ## Shutdown
 
@@ -457,7 +455,7 @@ The tests need neither the Homelab OpenBao nor Google.
   - A model `POST` gives exactly one row in the existing format, with the request, the response and the assembled reply. A non-model request on the same host, and an `OPTIONS` to a model path, give none.
   - The row holds no header value and no query string.
   - The provider, model and token counts are filled. They stay filled with `bodies = false`, where the row has no bodies.
-- **Limits:** with the capture task paused, a response that exactly fills the queue is complete. One that overflows it marks every direction that lost bytes as truncated, and leaves the token columns empty.
+- **Limits:** with the capture task paused, a response that exactly fills the queue is read completely. One that overflows it leaves the token columns empty; the bodies are whole either way.
 - **A failing destination:** while a ClickHouse destination answers `500` and NATS is disconnected, a streamed response still reaches the client unchanged and at the upstream's pace.
 - **Failures:** each row of [Failures](#failures) gives the client answer and the row it states.
 
