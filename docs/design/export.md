@@ -67,7 +67,7 @@ At startup, each file left in `active` is an exchange a crash or kill interrupte
 
 `export.spool_mb` bounds the spool. It counts each file once, whatever its links. Once it is full, a new exchange is refused, and the request with it, until the destinations catch up. An exchange already started may pass the bound: refusing it partway would cut a response the client is already getting. A write that fails, for example on a full disk, ends that exchange's stream with an error, and its file is handed on with what was written.
 
-Syncing each chunk costs a little latency per chunk, measured at about TODO on the spool's disk.
+Syncing costs latency on every chunk. A 120-byte `write` and `fdatasync` took 0.57 ms at the median and 0.75 ms at the 99th percentile on ext4 on NVMe, one writer at a time; a disk with a slow sync, or many streams syncing at once, costs more. That was not measured under load.
 
 Options not chosen:
 
