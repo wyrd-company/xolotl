@@ -1,26 +1,36 @@
 //! Export of LLM exchanges for analysis: each request a client key sends to
-//! an account, of any kind, and its response becomes a row, sent to one or more destinations. [`clickhouse`]
-//! inserts rows into a ClickHouse table in batches; [`nats`] publishes each
-//! row to a NATS JetStream stream that ClickHouse loads. Exporting never holds
-//! up or fails a request: each destination has its own queue bounded by bytes,
-//! and a row that doesn't fit is dropped and counted.
+//! an account, of any kind, and its response becomes a row, sent to one or
+//! more destinations. [`clickhouse`] inserts rows into a ClickHouse table in
+//! batches; [`nats`] publishes each row to a NATS JetStream stream that
+//! ClickHouse loads.
+//!
+//! Nothing is cut, left out or dropped. Every byte of a request is written
+//! to the [`spool`] and synced before it is sent upstream, and every byte of
+//! a response before the client gets it. The destinations read finished
+//! exchanges from the spool and delete each one only once they have stored
+//! it. When the spool can't take an exchange, the request is refused before
+//! any of it moves on.
 // ---
 // relationships:
 //   implements: ../docs/design/export.md
 // ---
 
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use base64::Engine;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use opentelemetry::KeyValue;
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
+use self::spool::{Entry, Head, Kind, Refused, Spool, Stored, WriteFuture};
 use crate::catalog::Wire;
 use crate::db::RequestRecord;
 use crate::forward_proxy::capture::{CaptureHold, CaptureSink, Forwarded, SESSION_SOURCE};
@@ -30,15 +40,19 @@ use crate::translate::{self, ir};
 
 pub mod clickhouse;
 pub mod nats;
+pub mod spool;
 
-/// Longer `error` values are cut.
+/// Longer `error` values are cut: it is derived from the response, which the row keeps whole.
 const MAX_ERROR_BYTES: usize = 4096;
-/// How long shutdown waits for the last rows.
+/// How long shutdown lets the destinations deliver what waits. What is
+/// left stays in the spool for the next start.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// `request_encoding` and `response_encoding` of a body that is not UTF-8.
+pub const BASE64: &str = "base64";
 
 /// One request and its response: a row of the exchange table.
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
-#[cfg_attr(test, derive(serde::Deserialize))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Exchange {
     pub id: String,
     pub started_at: String,
@@ -72,12 +86,15 @@ pub struct Exchange {
     pub stop_reason: String,
     /// The failure the response reports: `kind: message`.
     pub error: String,
-    /// The request body as the client sent it.
+    /// The request body as the client sent it, whole.
     pub request: String,
-    pub request_truncated: bool,
-    /// The response body as the upstream sent it: JSON, or the SSE stream.
+    /// Empty when `request` is the body's UTF-8 text; `base64` when the body
+    /// is not UTF-8 and `request` is its bytes in base64.
+    pub request_encoding: String,
+    /// The response body as the upstream sent it, whole: JSON, the SSE stream, or any other bytes.
     pub response: String,
-    pub response_truncated: bool,
+    /// As `request_encoding`, for `response`.
+    pub response_encoding: String,
     /// The response's blocks in a format-neutral JSON array.
     pub output: String,
     /// The response's text blocks, joined.
@@ -85,11 +102,11 @@ pub struct Exchange {
 }
 
 impl Exchange {
-    fn set_response(&mut self, resp: Captured, assemble: impl FnOnce(&[u8], bool) -> Option<Assembled>) {
-        self.streamed = resp.sse;
-        self.response_truncated = resp.truncated;
+    /// Take the response body and, for a success, what it says.
+    fn set_response(&mut self, body: &[u8], sse: bool, assemble: impl FnOnce(&[u8], bool) -> Option<Assembled>) {
+        self.streamed = sse;
         if (200..300).contains(&self.status) {
-            if let Some((out, error)) = assemble(&resp.bytes, resp.sse) {
+            if let Some((out, error)) = assemble(body, sse) {
                 match error {
                     Some((kind, message)) if self.error.is_empty() => self.error = error_text(&kind, &message),
                     Some(_) => {}
@@ -98,13 +115,12 @@ impl Exchange {
                 self.output_text = output_text(&out);
                 self.output = output_json(&out).to_string();
             }
-        } else if self.error.is_empty() {
+        } else if self.error.is_empty() && !body.is_empty() {
             let status = http::StatusCode::from_u16(self.status).unwrap_or(http::StatusCode::BAD_GATEWAY);
-            let (kind, message) = translate::upstream_error(status, &resp.bytes);
+            let (kind, message) = translate::upstream_error(status, body);
             self.error = error_text(&kind, &message);
         }
-        // The captured bytes become the column: a valid body is not copied.
-        self.response = String::from_utf8(resp.bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        (self.response, self.response_encoding) = encode_body(body.to_vec());
     }
 
     /// Roughly the bytes the row holds: every string, and a fixed allowance for the rest.
@@ -127,7 +143,9 @@ impl Exchange {
             &self.stop_reason,
             &self.error,
             &self.request,
+            &self.request_encoding,
             &self.response,
+            &self.response_encoding,
             &self.output,
             &self.output_text,
         ];
@@ -136,57 +154,77 @@ impl Exchange {
     }
 }
 
-/// A response body as the tap saw it.
-#[derive(Debug, Clone, Default)]
-pub struct Captured {
-    pub bytes: Vec<u8>,
-    pub sse: bool,
-    pub truncated: bool,
-}
-
-impl Captured {
-    /// Keep at most `limit` bytes of `chunk`.
-    pub fn push(&mut self, chunk: &[u8], limit: usize) {
-        let room = limit.saturating_sub(self.bytes.len());
-        if chunk.len() > room {
-            self.truncated = true;
-        }
-        self.bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
-    }
-
-    /// The first `limit` bytes, as if they had been captured with that limit.
-    fn limited(&self, limit: usize) -> Self {
-        let cut = self.bytes.len() > limit;
-        Self { bytes: self.bytes[..self.bytes.len().min(limit)].to_vec(), sse: self.sse, truncated: self.truncated || cut }
+/// A body as a column and its encoding: its text when it is UTF-8, else its
+/// bytes in base64. Either way the exact bytes can be recovered.
+pub fn encode_body(body: Vec<u8>) -> (String, String) {
+    match String::from_utf8(body) {
+        Ok(text) => (text, String::new()),
+        Err(e) => (base64::engine::general_purpose::STANDARD.encode(e.as_bytes()), BASE64.to_string()),
     }
 }
 
-/// The request side of an exchange, taken when the request arrives.
+/// What the spool keeps of a finished attempt: its row without the bodies,
+/// and what reading the bodies back needs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct FinishedRecord {
+    row: Exchange,
+    sse: bool,
+    /// The forward proxy's `Content-Encoding` of each body, which delivery decodes.
+    #[serde(default)]
+    request_coding: Option<String>,
+    #[serde(default)]
+    response_coding: Option<String>,
+}
+
+/// The request side of an exchange, taken when the request arrives. Its
+/// spool file is handed to the destinations once every attempt is done and
+/// the capture is dropped.
 pub struct Capture {
     exporter: Arc<Exporter>,
+    entry: Arc<Entry>,
     endpoint: String,
-    /// The client's body, or its first `max_body_bytes`: a slice that shares
-    /// the request's buffer.
-    request: Bytes,
-    request_truncated: bool,
+    attempts: AtomicU16,
+    hold: Option<InFlight>,
 }
 
 impl std::fmt::Debug for Capture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Capture").field("endpoint", &self.endpoint).finish_non_exhaustive()
+        f.debug_struct("Capture").field("endpoint", &self.endpoint).field("entry", &self.entry).finish_non_exhaustive()
     }
 }
 
-/// A row that will be submitted. Taken when the request finishes, before
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let entry = self.entry.clone();
+        let hold = self.hold.take();
+        seal(entry, hold);
+    }
+}
+
+/// Hand an entry to the destinations off the async threads, then release its hold.
+fn seal(entry: Arc<Entry>, hold: Option<InFlight>) {
+    let work = move || {
+        entry.seal_sync();
+        drop(hold);
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => drop(rt.spawn_blocking(work)),
+        Err(_) => work(),
+    }
+}
+
+/// A row that will be written. Taken when the request finishes, before
 /// the row is built in another task.
 pub struct Pending {
     capture: Arc<Capture>,
-    _hold: InFlight,
+    attempt: u16,
 }
 
 impl Pending {
-    pub fn submit(self, f: Finished<'_>) {
-        self.capture.submit(f);
+    pub async fn submit(self, f: Finished<'_>) {
+        let row = self.capture.row(&f);
+        let record = FinishedRecord { row, sse: f.sse, ..Default::default() };
+        self.capture.write_finished(self.attempt, &record).await;
     }
 }
 
@@ -209,49 +247,81 @@ pub struct Finished<'a> {
     pub upstream_model: &'a str,
     pub usage: TokenUsage,
     pub tools: &'a [String],
-    pub response: Option<Captured>,
+    /// Whether the response was an SSE stream.
+    pub sse: bool,
 }
 
 impl Capture {
-    /// The most response bytes to keep, or `None` when bodies are not exported.
-    pub fn response_limit(&self) -> Option<usize> {
-        self.exporter.bodies.then_some(self.exporter.max_body_bytes)
+    /// Whether the bodies are kept: then each response chunk is spooled
+    /// before it moves on.
+    pub fn bodies(&self) -> bool {
+        self.exporter.bodies
+    }
+
+    /// Make the spool fail from now on; the path of the exchange's file.
+    #[cfg(test)]
+    pub(crate) fn break_spool(&self) -> std::path::PathBuf {
+        self.entry.break_for_test().to_path_buf()
+    }
+
+    /// Number a new attempt at serving the request: each becomes a row.
+    pub fn attempt(&self) -> u16 {
+        self.attempts.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The write of one response chunk of `attempt`.
+    pub fn write_response(&self, attempt: u16, chunk: Bytes) -> WriteFuture {
+        let entry = self.entry.clone();
+        Box::pin(async move { entry.write(Kind::Response, attempt, chunk).await })
+    }
+
+    /// The write of one chunk of a request body that streams to the upstream.
+    pub fn write_request(&self, chunk: Bytes) -> WriteFuture {
+        let entry = self.entry.clone();
+        Box::pin(async move { entry.write(Kind::Request, 0, chunk).await })
+    }
+
+    /// The request body stream failed or was cut off: record why.
+    pub fn request_failed(&self, why: String) -> WriteFuture {
+        let entry = self.entry.clone();
+        Box::pin(async move { entry.write(Kind::RequestError, 0, Bytes::from(why)).await })
+    }
+
+    /// A body that streams to the upstream, spooled chunk by chunk before
+    /// each moves on. A chunk the spool can't take ends the stream with an error.
+    pub fn tee_request<S, E>(self: &Arc<Self>, body: S) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send + 'static
+    where
+        S: futures::Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+        E: Into<axum::BoxError> + std::fmt::Display,
+    {
+        TeeRequest { capture: self.clone(), inner: body, gate: spool::Gate::default(), done: false }
     }
 
     /// Hold the exporter open for a row that is being built: shutdown waits
-    /// for it before the destinations send what is queued.
-    pub fn pending(self: &Arc<Self>) -> Pending {
-        Pending { capture: self.clone(), _hold: self.exporter.hold_row() }
+    /// for it.
+    pub fn pending(self: &Arc<Self>, attempt: u16) -> Pending {
+        Pending { capture: self.clone(), attempt }
     }
 
-    /// Build the row and queue it. A destination that keeps less than the
-    /// capture gets its own row, built from what it keeps, so that its
-    /// `output` is what it would have been on its own. The rows share an `id`.
-    pub fn submit(&self, mut f: Finished<'_>) {
-        let id = uuid::Uuid::now_v7().to_string();
-        let response = f.response.take();
-        let mut rows = Vec::with_capacity(self.exporter.settings.len());
-        for &(bodies, max) in self.exporter.settings.iter().skip(1) {
-            let (request, cut) = if bodies { prefix(&self.request, max) } else { (Bytes::new(), false) };
-            let response = if bodies { response.as_ref().map(|r| r.limited(max)) } else { None };
-            rows.push(Arc::new(self.build(&id, &f, &request, bodies && (self.request_truncated || cut), response)));
+    async fn write_finished(&self, attempt: u16, record: &FinishedRecord) {
+        let data = match serde_json::to_vec(record) {
+            Ok(d) => Bytes::from(d),
+            Err(e) => {
+                tracing::error!(error = %e, "export: could not serialize a finished row");
+                return;
+            }
+        };
+        if let Err(e) = self.entry.write(Kind::Finished, attempt, data).await {
+            metrics().export_rows.add(1, &[KeyValue::new("sink", "spool"), KeyValue::new("outcome", "failed")]);
+            tracing::error!(id = %self.entry.id(), error = %e, "export spool: could not write a finished row; it is exported as interrupted after a restart");
         }
-        // The capture's own row takes the response bytes without a copy.
-        rows.insert(0, Arc::new(self.build(&id, &f, &self.request, self.request_truncated, response)));
-        self.exporter.enqueue(&rows);
     }
 
-    #[cfg(test)]
-    fn exchange(&self, mut f: Finished<'_>) -> Exchange {
-        let response = f.response.take();
-        self.build(&uuid::Uuid::now_v7().to_string(), &f, &self.request, self.request_truncated, response)
-    }
-
-    fn build(&self, id: &str, f: &Finished<'_>, request: &Bytes, request_truncated: bool, response: Option<Captured>) -> Exchange {
+    /// The row of a finished attempt, without its bodies.
+    fn row(&self, f: &Finished<'_>) -> Exchange {
         let r = f.record;
         let finished = f.started_at + chrono::Duration::milliseconds(r.latency_ms);
-        let mut row = Exchange {
-            id: id.to_string(),
+        Exchange {
             started_at: timestamp(f.started_at),
             finished_at: timestamp(finished),
             trace_id: r.trace_id.clone().unwrap_or_default(),
@@ -275,46 +345,64 @@ impl Capture {
             context_window: r.context_window,
             cost: r.api_equivalent_cost,
             tool_calls: f.tools.to_vec(),
-            request: String::from_utf8_lossy(request).into_owned(),
-            request_truncated,
             ..Default::default()
-        };
-        if let Some(resp) = response {
-            let path = r.endpoint.split('?').next().unwrap_or_default();
-            row.set_response(resp, |body, sse| Wire::for_path(path).map(|wire| translate::assemble(wire, body, sse)));
         }
-        row
+    }
+}
+
+/// A request body that streams to the upstream through the spool.
+struct TeeRequest<S> {
+    capture: Arc<Capture>,
+    inner: S,
+    gate: spool::Gate<Bytes>,
+    done: bool,
+}
+
+impl<S, E> futures::Stream for TeeRequest<S>
+where
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Into<axum::BoxError> + std::fmt::Display,
+{
+    type Item = Result<Bytes, axum::BoxError>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if this.gate.is_holding() {
+            return match std::task::ready!(this.gate.poll_release(cx)) {
+                Some((Ok(()), chunk)) => Poll::Ready(Some(Ok(chunk))),
+                Some((Err(e), _)) => {
+                    this.done = true;
+                    Poll::Ready(Some(Err(format!("export spool failed; the request was not sent on: {e}").into())))
+                }
+                None => Poll::Ready(None),
+            };
+        }
+        match std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_next(cx)) {
+            Some(Ok(chunk)) => {
+                let write = this.capture.write_request(chunk.clone());
+                this.gate.hold(write, chunk);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Some(Err(e)) => {
+                this.done = true;
+                // Recorded so the row says the request was cut off; the error moves on regardless.
+                drop(tokio::spawn(this.capture.request_failed(format!("the client's request body failed: {e}"))));
+                Poll::Ready(Some(Err(e.into())))
+            }
+            None => {
+                this.done = true;
+                Poll::Ready(None)
+            }
+        }
     }
 }
 
 type Assembled = (ir::Response, Option<(String, String)>);
-
-/// Drop a partial UTF-8 character from a captured prefix before converting it.
-fn trim_partial_char(captured: &mut Captured) {
-    if captured.truncated
-        && let Err(error) = std::str::from_utf8(&captured.bytes)
-        && error.error_len().is_none()
-    {
-        captured.bytes.truncate(error.valid_up_to());
-    }
-}
-
-fn forwarded_bodies(mut row: Exchange, mut request: Captured, mut response: Captured, limit: usize) -> Exchange {
-    trim_partial_char(&mut request);
-    trim_partial_char(&mut response);
-    let (body, cut) = truncate(String::from_utf8_lossy(&request.bytes).into_owned(), limit);
-    row.request = body;
-    row.request_truncated = request.truncated || cut;
-    if !response.bytes.is_empty() {
-        row.set_response(response, |body, sse| Some(translate::cloudcode::assemble(body, sse)));
-        let (body, cut) = truncate(row.response, limit);
-        row.response = body;
-        row.response_truncated |= cut;
-    } else {
-        row.response_truncated = response.truncated;
-    }
-    row
-}
 
 /// `kind: message`, short: an error body without a message is all message.
 fn error_text(kind: &str, message: &str) -> String {
@@ -373,90 +461,308 @@ fn truncate(mut s: String, limit: usize) -> (String, bool) {
     (s, true)
 }
 
-/// At most `limit` bytes of `b`, cut on a UTF-8 character boundary. The
-/// prefix shares `b`'s buffer, so it costs the same whatever the length.
-fn prefix(b: &Bytes, limit: usize) -> (Bytes, bool) {
-    if b.len() <= limit {
-        return (b.clone(), false);
+/// The rows of an exchange read back from the spool: one for each attempt.
+/// `bodies` is whether the destination takes the bodies.
+pub async fn rows(id: &str, stored: &Stored, bodies: bool) -> Vec<Exchange> {
+    let head = stored.head.clone().unwrap_or_default();
+    let forward = head.source == "forward";
+    let mut rows = Vec::new();
+    for (&n, attempt) in &stored.attempts {
+        let record = attempt.finished.as_deref().and_then(|f| serde_json::from_slice::<FinishedRecord>(f).ok());
+        let (mut row, sse, request_coding, response_coding) = match record {
+            Some(r) => (r.row, r.sse, r.request_coding, r.response_coding),
+            None => (interrupted_row(&head, stored), looks_like_sse(&attempt.response), None, None),
+        };
+        // An exchange's rows share its id; a retried attempt gets its own.
+        if row.id.is_empty() {
+            row.id = if n <= 1 { id.to_string() } else { attempt_id(id, n) };
+        }
+        if row.error.is_empty()
+            && let Some(why) = &stored.request_error
+        {
+            row.error = truncate(format!("request_error: {why}"), MAX_ERROR_BYTES).0;
+        }
+        if !bodies {
+            row.streamed = sse;
+            rows.push(row);
+            continue;
+        }
+        if forward {
+            forwarded_bodies(&mut row, &stored.request, request_coding.as_deref(), &attempt.response, response_coding.as_deref(), sse)
+                .await;
+        } else {
+            (row.request, row.request_encoding) = encode_body(stored.request.clone());
+            let path = row.endpoint.split('?').next().unwrap_or_default().to_string();
+            row.set_response(&attempt.response, sse, |body, sse| Wire::for_path(&path).map(|wire| translate::assemble(wire, body, sse)));
+        }
+        rows.push(row);
     }
-    let mut end = limit;
-    // Back off continuation bytes (`10xxxxxx`) to the start of a character.
-    while end > 0 && b[end] & 0xC0 == 0x80 {
-        end -= 1;
+    if rows.is_empty() {
+        // No attempt answered, because xolotl stopped or the spool failed
+        // first: the request is all there is, and it was accepted.
+        let mut row = interrupted_row(&head, stored);
+        row.id = id.to_string();
+        if bodies {
+            (row.request, row.request_encoding) = encode_body(stored.request.clone());
+        }
+        rows.push(row);
     }
-    (b.slice(..end), true)
+    rows
 }
 
-/// Where rows go: a queue bounded by bytes, and the task that empties it.
+/// The id of a later attempt: still a UUID, derived from the exchange's.
+fn attempt_id(id: &str, n: u16) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new().chain_update(id.as_bytes()).chain_update(n.to_le_bytes()).finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string()
+}
+
+fn looks_like_sse(body: &[u8]) -> bool {
+    body.starts_with(b"event:") || body.starts_with(b"data:") || body.starts_with(b":")
+}
+
+/// What is known of an attempt that never finished, because xolotl stopped.
+fn interrupted_row(head: &Head, stored: &Stored) -> Exchange {
+    let forward = head.source == "forward";
+    Exchange {
+        started_at: head.started_at.clone(),
+        finished_at: head.started_at.clone(),
+        trace_id: head.trace_id.clone(),
+        client_id: head.client_id.clone(),
+        provider: head.host.clone(),
+        account_kind: if forward { "forward-proxy".into() } else { String::new() },
+        client_endpoint: head.endpoint.clone(),
+        endpoint: head.endpoint.clone(),
+        status: 499,
+        error: if stored.interrupted {
+            "incomplete: xolotl stopped before the exchange finished".into()
+        } else {
+            "incomplete: the exchange ended without an outcome".into()
+        },
+        ..Default::default()
+    }
+}
+
+/// The forward proxy's bodies: decoded from their `Content-Encoding` when
+/// that decodes, else the bytes as they were sent, with the error saying so.
+async fn forwarded_bodies(
+    row: &mut Exchange,
+    request: &[u8],
+    request_coding: Option<&str>,
+    response: &[u8],
+    response_coding: Option<&str>,
+    sse: bool,
+) {
+    let mut note = None;
+    let mut decode = async |body: &[u8], coding: Option<&str>, what: &str| -> (Vec<u8>, bool) {
+        let Some(coding) = coding.filter(|c| !c.trim().is_empty()) else { return (body.to_vec(), true) };
+        match crate::forward_proxy::capture::coding::decode(coding, body).await {
+            Some(decoded) => (decoded, true),
+            None => {
+                note.get_or_insert(format!(
+                    "capture_error: could not decode the {what} Content-Encoding {coding:?}; the column holds the bytes as sent"
+                ));
+                (body.to_vec(), false)
+            }
+        }
+    };
+    let (request, _) = decode(request, request_coding, "request").await;
+    let (response, decoded) = decode(response, response_coding, "response").await;
+    (row.request, row.request_encoding) = encode_body(request);
+    if response.is_empty() {
+        row.streamed = sse;
+    } else if decoded {
+        row.set_response(&response, sse, |body, sse| Some(translate::cloudcode::assemble(body, sse)));
+    } else {
+        // Coded bytes say nothing readable: keep them, and only them.
+        row.streamed = sse;
+        (row.response, row.response_encoding) = encode_body(response);
+    }
+    // The upstream's own error says more than a body that didn't decode.
+    if row.error.is_empty()
+        && let Some(note) = note
+    {
+        row.error = note;
+    }
+}
+
+/// A destination: its name, whether it takes bodies, and the task that
+/// delivers the exchanges the spool hands it.
 pub struct Sink {
     name: &'static str,
-    /// Which of the exporter's body settings this destination's rows are built with.
-    setting: usize,
-    /// Whether the destination takes the request and response bodies.
     bodies: bool,
-    max_body_bytes: usize,
-    /// Most bytes of rows the queue holds.
-    limit: usize,
-    tx: mpsc::UnboundedSender<Arc<Exchange>>,
-    /// Bytes of rows queued or being sent.
-    queued: Arc<AtomicUsize>,
+    run: Mutex<Option<Run>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// The receiving end of a sink's queue, for its task.
+/// A destination's task, before it starts.
+type Run = Box<dyn FnOnce(Queue) -> BoxFuture<'static, ()> + Send>;
+
+/// A finished exchange waiting for one destination.
+pub struct Ready {
+    pub path: std::path::PathBuf,
+    pub rows: Vec<Arc<Exchange>>,
+}
+
+impl Ready {
+    pub fn size(&self) -> usize {
+        self.rows.iter().map(|r| r.size()).sum()
+    }
+}
+
+/// A destination's view of the spool, for its task.
 pub struct Queue {
-    pub rx: mpsc::UnboundedReceiver<Arc<Exchange>>,
-    /// Fires when the exporter shuts down: send what is queued, then stop.
+    pub spool: Arc<Spool>,
+    pub name: &'static str,
+    pub bodies: bool,
+    /// Fires when the exporter shuts down: deliver what waits, then stop.
     pub stop: oneshot::Receiver<()>,
-    queued: Arc<AtomicUsize>,
+    pub stopping: bool,
+    /// The names a pinned batch was pinned with, when `next` returned one.
+    pub pinned: Option<Vec<String>>,
 }
 
 impl Queue {
-    /// `row` has left the queue: sent, refused or dropped.
-    pub fn done(&self, row: &Exchange) {
-        self.queued.fetch_sub(row.size(), Ordering::AcqRel);
+    /// The oldest waiting exchanges, up to `max_rows` rows and `max_bytes`
+    /// (at least one exchange), waiting for one to arrive. `None` once the
+    /// exporter is stopping and nothing waits.
+    pub async fn next(&mut self, max_rows: usize, max_bytes: usize) -> Option<Vec<Ready>> {
+        let notify = self.spool.notified(self.name);
+        // A batch pinned before a restart goes first, as it was.
+        self.pinned = None;
+        match self.spool.pinned(self.name) {
+            Ok((names, files)) if !files.is_empty() => {
+                let mut batch = Vec::new();
+                for path in files {
+                    batch.extend(self.load(path).await);
+                }
+                if !batch.is_empty() {
+                    self.pinned = Some(names);
+                    return Some(batch);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(sink = self.name, error = %e, "export spool: could not read the batch pinned before the restart"),
+        }
+        loop {
+            let waiting = notify.notified();
+            let files = match self.spool.ready(self.name) {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::error!(sink = self.name, error = %e, "export spool: could not list waiting exchanges; retrying");
+                    Vec::new()
+                }
+            };
+            if !files.is_empty() {
+                let mut batch = Vec::new();
+                let (mut rows, mut bytes) = (0, 0);
+                for path in files {
+                    let Some(ready) = self.load(path).await else { continue };
+                    rows += ready.rows.len();
+                    bytes += ready.size();
+                    batch.push(ready);
+                    if rows >= max_rows || bytes >= max_bytes {
+                        break;
+                    }
+                }
+                if !batch.is_empty() {
+                    return Some(batch);
+                }
+                continue;
+            }
+            if self.stopping {
+                return None;
+            }
+            tokio::select! {
+                _ = waiting => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = &mut self.stop => self.stopping = true,
+            }
+        }
+    }
+
+    /// Read one exchange. A file that can't be read is set aside, kept, and reported.
+    async fn load(&self, path: std::path::PathBuf) -> Option<Ready> {
+        let read = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || spool::read(&path)).await.map_err(std::io::Error::other).and_then(|r| r)
+        };
+        match read {
+            Ok(stored) => {
+                let id = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                let rows = rows(&id, &stored, self.bodies).await.into_iter().map(Arc::new).collect();
+                Some(Ready { path, rows })
+            }
+            Err(e) => {
+                count(self.name, "unreadable", 1);
+                match self.spool.set_aside(&path) {
+                    Ok(kept) => {
+                        tracing::error!(sink = self.name, file = %kept.display(), error = %e, "export spool: an exchange can't be read; it is kept for an operator")
+                    }
+                    Err(e2) => {
+                        tracing::error!(sink = self.name, file = %path.display(), error = %e, set_aside = %e2, "export spool: an exchange can't be read or set aside")
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Keep `batch` together across a restart, until `done`. For a
+    /// destination that knows a repeated batch by its exchanges.
+    pub fn pin(&self, names: &[String]) -> std::io::Result<()> {
+        self.spool.pin(self.name, names)
+    }
+
+    /// The destination has stored these exchanges.
+    pub fn done(&self, batch: &[Ready]) {
+        let mut released = true;
+        for ready in batch {
+            if let Err(e) = self.spool.release(&ready.path) {
+                released = false;
+                tracing::error!(sink = self.name, file = %ready.path.display(), error = %e, "export spool: could not remove a delivered exchange; it is delivered again, as part of the same batch");
+            }
+        }
+        // A pin outlives a release that failed or a restart midway, so what is
+        // left is tried again as part of the batch it was stored with.
+        if !released {
+            return;
+        }
+        if let Err(e) = self.spool.unpin(self.name) {
+            tracing::error!(sink = self.name, error = %e, "export spool: could not remove the delivered batch's pin");
+        }
+    }
+
+    /// Wait `delay`, unless the exporter stops first. Whether it stopped.
+    pub async fn pause(&mut self, delay: Duration) -> bool {
+        if self.stopping {
+            return true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => false,
+            _ = &mut self.stop => {
+                self.stopping = true;
+                true
+            }
+        }
     }
 }
 
 impl Sink {
-    /// Start the task that empties the queue. `bodies` and `max_body_bytes`
-    /// are what the destination keeps of each row; `queue_mb` bounds the queue.
-    pub fn spawn<F, Fut>(name: &'static str, bodies: bool, max_body_bytes: usize, queue_mb: usize, run: F) -> Self
+    /// A destination whose task, `run`, starts with the exporter.
+    pub fn new<F, Fut>(name: &'static str, bodies: bool, run: F) -> Self
     where
-        F: FnOnce(Queue) -> Fut,
+        F: FnOnce(Queue) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let (stop_tx, stop) = oneshot::channel();
-        let queued = Arc::new(AtomicUsize::new(0));
-        let task = tokio::spawn(run(Queue { rx, stop, queued: queued.clone() }));
-        Self {
-            name,
-            setting: 0,
-            bodies,
-            max_body_bytes,
-            limit: queue_mb.saturating_mul(1024 * 1024),
-            tx,
-            queued,
-            stop: Mutex::new(Some(stop_tx)),
-            task: Mutex::new(Some(task)),
-        }
+        Self { name, bodies, run: Mutex::new(Some(Box::new(move |q| Box::pin(run(q))))), stop: Mutex::new(None), task: Mutex::new(None) }
     }
 
-    fn enqueue(&self, row: Arc<Exchange>) {
-        let size = row.size();
-        let fits = self.queued.fetch_add(size, Ordering::AcqRel) + size <= self.limit;
-        if !fits || self.tx.send(row).is_err() {
-            self.queued.fetch_sub(size, Ordering::AcqRel);
-            count(self.name, "dropped", 1);
-            tracing::debug!(sink = self.name, "export queue full; row dropped");
-        }
-    }
-
-    /// Bytes of rows queued or being sent.
-    pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::Acquire)
+    pub fn name(&self) -> &'static str {
+        self.name
     }
 }
 
@@ -465,16 +771,13 @@ pub fn count(sink: &'static str, outcome: &'static str, n: usize) {
     metrics().export_rows.add(n as u64, &[KeyValue::new("sink", sink), KeyValue::new("outcome", outcome)]);
 }
 
-/// Takes the rows of exchanges and hands each to every destination.
+/// Takes exchanges into the spool and runs the destinations that deliver them.
 pub struct Exporter {
+    spool: Arc<Spool>,
     sinks: Vec<Sink>,
-    /// What the capture keeps: what the most generous destination wants.
+    /// Whether any destination takes the bodies.
     bodies: bool,
-    max_body_bytes: usize,
-    /// The distinct `(bodies, max_body_bytes)` of the destinations, the
-    /// capture's own first.
-    settings: Vec<(bool, usize)>,
-    /// Rows taken but not yet queued.
+    /// Exchanges taken but not yet handed to the destinations.
     in_flight: AtomicUsize,
 }
 
@@ -484,18 +787,23 @@ impl Exporter {
         InFlight(self.clone())
     }
 
-    pub fn new(mut sinks: Vec<Sink>) -> Arc<Self> {
+    /// Open the spool at `dir`, holding at most `limit` bytes, finish what an
+    /// earlier run left in it, and start the destinations.
+    pub fn new(dir: &Path, limit: u64, sinks: Vec<Sink>) -> std::io::Result<Arc<Self>> {
+        let names: Vec<&'static str> = sinks.iter().map(|s| s.name).collect();
+        let spool = Spool::open(dir, limit, &names)?;
+        tracing::info!(dir = %dir.display(), used = spool.used(), limit, "export spool open");
         let bodies = sinks.iter().any(|s| s.bodies);
-        let max_body_bytes = sinks.iter().filter(|s| s.bodies).map(|s| s.max_body_bytes).max().unwrap_or(0);
-        let mut settings = vec![(bodies, max_body_bytes)];
-        for sink in &mut sinks {
-            let own = if sink.bodies { (true, sink.max_body_bytes) } else { (false, 0) };
-            sink.setting = settings.iter().position(|s| *s == own).unwrap_or_else(|| {
-                settings.push(own);
-                settings.len() - 1
-            });
+        let exporter = Arc::new(Self { spool: spool.clone(), sinks, bodies, in_flight: AtomicUsize::new(0) });
+        for sink in &exporter.sinks {
+            let (tx, rx) = oneshot::channel();
+            *sink.stop.lock() = Some(tx);
+            if let Some(run) = sink.run.lock().take() {
+                let q = Queue { spool: spool.clone(), name: sink.name, bodies: sink.bodies, stop: rx, stopping: false, pinned: None };
+                *sink.task.lock() = Some(tokio::spawn(run(q)));
+            }
         }
-        Arc::new(Self { sinks, bodies, max_body_bytes, settings, in_flight: AtomicUsize::new(0) })
+        Ok(exporter)
     }
 
     /// The destinations, in the order they were given.
@@ -503,77 +811,66 @@ impl Exporter {
         &self.sinks
     }
 
+    pub fn spool(&self) -> &Arc<Spool> {
+        &self.spool
+    }
+
     /// The request side of an exchange on `endpoint`. `body` is the request
-    /// as the client sent it; the capture shares its buffer and copies nothing.
-    /// `None` is a body that streamed to the upstream unread: its row has no
-    /// request and says it is cut.
-    pub fn capture(self: &Arc<Self>, endpoint: &str, body: Option<&Bytes>) -> Arc<Capture> {
-        let (request, request_truncated) = match body {
-            _ if !self.bodies => (Bytes::new(), false),
-            Some(body) => prefix(body, self.max_body_bytes),
-            None => (Bytes::new(), true),
+    /// as the client sent it, spooled before this returns; `None` is a body
+    /// that streams to the upstream through [`Capture::tee_request`].
+    /// `Err` means the export can't keep the exchange: refuse the request.
+    pub async fn capture(self: &Arc<Self>, endpoint: &str, client_id: &str, body: Option<&Bytes>) -> Result<Arc<Capture>, Refused> {
+        let head = Head {
+            source: "gateway".into(),
+            client_id: client_id.to_string(),
+            endpoint: endpoint.to_string(),
+            started_at: timestamp(Utc::now()),
+            trace_id: crate::telemetry::current_trace_id().unwrap_or_default(),
+            host: String::new(),
         };
-        Arc::new(Capture { exporter: self.clone(), endpoint: endpoint.to_string(), request, request_truncated })
-    }
-
-    /// Queue each destination's row: `rows` follows `settings`.
-    fn enqueue(&self, rows: &[Arc<Exchange>]) {
-        for sink in &self.sinks {
-            sink.enqueue(rows[sink.setting].clone());
-        }
-    }
-
-    fn submit_forwarded(&self, f: Forwarded) {
-        let usage = if f.observed.complete { f.observed.usage } else { TokenUsage::default() };
-        let session_source = if f.observed.session_key.is_some() { SESSION_SOURCE } else { "" };
-        let model = f.observed.model.unwrap_or_default();
-        let finished = f.started_at + chrono::Duration::milliseconds(f.latency_ms as i64);
-        let base = Exchange {
-            id: uuid::Uuid::now_v7().to_string(),
-            started_at: timestamp(f.started_at),
-            finished_at: timestamp(finished),
-            trace_id: f.trace_id,
-            client_id: f.client_id,
-            session_key: f.observed.session_key.unwrap_or_default(),
-            session_source: session_source.to_string(),
-            provider: f.host,
-            account_kind: "forward-proxy".to_string(),
-            model: model.clone(),
-            upstream_model: model,
-            client_endpoint: f.path.clone(),
-            endpoint: f.path,
-            status: f.status,
-            latency_ms: f.latency_ms,
-            streamed: f.response.sse,
-            input_tokens: usage.input,
-            output_tokens: usage.output,
-            cached_tokens: usage.cached,
-            tool_calls: f.observed.tool_calls,
-            error: truncate(f.error.unwrap_or_default(), MAX_ERROR_BYTES).0,
-            ..Default::default()
+        let entry = self.spool.begin(&head).inspect_err(refused)?;
+        let capture = Arc::new(Capture {
+            exporter: self.clone(),
+            entry: entry.clone(),
+            endpoint: endpoint.to_string(),
+            attempts: AtomicU16::new(0),
+            hold: Some(self.hold_row()),
+        });
+        let data = match body {
+            Some(body) if self.bodies => body.clone(),
+            _ => Bytes::new(),
         };
-        let mut rows = Vec::with_capacity(self.settings.len());
-        for &(bodies, max) in self.settings.iter().skip(1) {
-            let row =
-                if bodies { forwarded_bodies(base.clone(), f.request.limited(max), f.response.limited(max), max) } else { base.clone() };
-            rows.push(Arc::new(row));
-        }
-        let row = if self.bodies { forwarded_bodies(base, f.request, f.response, self.max_body_bytes) } else { base };
-        rows.insert(0, Arc::new(row));
-        self.enqueue(&rows);
+        // Write the head now even without a body, so that a crash still leaves the request.
+        entry
+            .write(Kind::Request, 0, data)
+            .await
+            .inspect_err(|e| tracing::error!(error = %e, "export spool: write failed; request refused"))?;
+        Ok(capture)
     }
 
-    /// Queue one row, as built, for every destination.
+    /// Spool `row` as a finished exchange, as built: for tests of the destinations.
     #[cfg(test)]
-    fn enqueue_row(&self, row: Exchange) {
-        let row = Arc::new(row);
-        for sink in &self.sinks {
-            sink.enqueue(row.clone());
-        }
+    pub(crate) async fn enqueue_row(self: &Arc<Self>, row: Exchange) {
+        let (request, response) = (row.request.clone().into_bytes(), row.response.clone().into_bytes());
+        self.enqueue_bodies(row, request, response).await;
     }
 
-    /// Wait for the rows being built, have each destination send what is
-    /// queued, and stop.
+    /// Spool `row` with these bodies, as built otherwise.
+    #[cfg(test)]
+    pub(crate) async fn enqueue_bodies(self: &Arc<Self>, row: Exchange, request: Vec<u8>, response: Vec<u8>) {
+        let head = Head { source: "gateway".into(), client_id: row.client_id.clone(), ..Default::default() };
+        let entry = self.spool.begin(&head).unwrap();
+        entry.write(Kind::Request, 0, Bytes::from(request)).await.unwrap();
+        entry.write(Kind::Response, 1, Bytes::from(response)).await.unwrap();
+        let bare = Exchange { request: String::new(), response: String::new(), endpoint: String::new(), ..row };
+        let record = FinishedRecord { row: bare, ..Default::default() };
+        entry.write(Kind::Finished, 1, Bytes::from(serde_json::to_vec(&record).unwrap())).await.unwrap();
+        entry.seal_sync();
+    }
+
+    /// Wait for the exchanges being written, let each destination deliver
+    /// what waits until the deadline, and stop. What is not delivered stays
+    /// in the spool for the next start.
     pub async fn shutdown(&self) {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
         while self.in_flight.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
@@ -586,24 +883,142 @@ impl Exporter {
         }
         for sink in &self.sinks {
             let task = sink.task.lock().take();
-            if let Some(task) = task
-                && tokio::time::timeout_at(deadline, task).await.is_err()
+            if let Some(mut task) = task
+                && tokio::time::timeout_at(deadline, &mut task).await.is_err()
             {
-                tracing::warn!(sink = sink.name, "export did not finish before shutdown; queued rows are lost");
+                task.abort();
+                tracing::warn!(
+                    sink = sink.name,
+                    "export: shutdown came before every exchange was delivered; they wait in the spool for the next start"
+                );
             }
         }
     }
 }
 
-impl CaptureSink for Exporter {
-    fn body_limit(&self) -> Option<usize> {
-        self.bodies.then_some(self.max_body_bytes)
-    }
+fn refused(e: &Refused) {
+    count("spool", "refused", 1);
+    tracing::error!(error = %e, "export: request refused because the exchange could not be kept");
+}
 
-    fn hold(self: Arc<Self>) -> CaptureHold {
+impl CaptureSink for Exporter {
+    fn hold(self: Arc<Self>, client_id: &str, host: &str, path: &str, trace_id: &str) -> Result<CaptureHold, String> {
+        let head = Head {
+            source: "forward".into(),
+            client_id: client_id.to_string(),
+            endpoint: path.to_string(),
+            started_at: timestamp(Utc::now()),
+            trace_id: trace_id.to_string(),
+            host: host.to_string(),
+        };
+        let entry = self.spool.begin(&head).map_err(|e| {
+            refused(&e);
+            e.to_string()
+        })?;
         let hold = self.hold_row();
-        CaptureHold::new(move |forwarded| hold.0.submit_forwarded(forwarded))
+        let writer = {
+            let entry = entry.clone();
+            let bodies = self.bodies;
+            move |request: bool, data: Bytes| -> Option<WriteFuture> {
+                if !bodies {
+                    return None;
+                }
+                let entry = entry.clone();
+                let kind = if request { Kind::Request } else { Kind::Response };
+                let attempt = if request { 0 } else { 1 };
+                Some(Box::pin(async move { entry.write(kind, attempt, data).await }))
+            }
+        };
+        Ok(CaptureHold::new(writer, move |forwarded| {
+            let record = forwarded_record(forwarded);
+            tokio::spawn(async move {
+                match serde_json::to_vec(&record) {
+                    Ok(data) => {
+                        if let Err(e) = entry.write(Kind::Finished, 1, Bytes::from(data)).await {
+                            tracing::error!(id = %entry.id(), error = %e, "export spool: could not write a finished row; it is exported as interrupted after a restart");
+                        }
+                    }
+                    Err(e) => tracing::error!(error = %e, "export: could not serialize a finished row"),
+                }
+                seal(entry, Some(hold));
+            });
+        }))
     }
 }
+
+/// The row of a forward-proxy capture, without its bodies.
+fn forwarded_record(f: Forwarded) -> FinishedRecord {
+    let usage = if f.observed.complete { f.observed.usage } else { TokenUsage::default() };
+    let session_source = if f.observed.session_key.is_some() { SESSION_SOURCE } else { "" };
+    let model = f.observed.model.unwrap_or_default();
+    let finished = f.started_at + chrono::Duration::milliseconds(f.latency_ms as i64);
+    let row = Exchange {
+        started_at: timestamp(f.started_at),
+        finished_at: timestamp(finished),
+        trace_id: f.trace_id,
+        client_id: f.client_id,
+        session_key: f.observed.session_key.unwrap_or_default(),
+        session_source: session_source.to_string(),
+        provider: f.host,
+        account_kind: "forward-proxy".to_string(),
+        model: model.clone(),
+        upstream_model: model,
+        client_endpoint: f.path.clone(),
+        endpoint: f.path,
+        status: f.status,
+        latency_ms: f.latency_ms,
+        streamed: f.response.sse,
+        input_tokens: usage.input,
+        output_tokens: usage.output,
+        cached_tokens: usage.cached,
+        tool_calls: f.observed.tool_calls,
+        error: truncate(f.error.unwrap_or_default(), MAX_ERROR_BYTES).0,
+        ..Default::default()
+    };
+    FinishedRecord { row, sse: f.response.sse, request_coding: f.request.coding, response_coding: f.response.coding }
+}
+
+/// What the forward proxy saw of a body besides its bytes, which are in the spool.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BodyInfo {
+    pub sse: bool,
+    /// The `Content-Encoding` header, when there is one.
+    pub coding: Option<String>,
+}
+
 #[cfg(test)]
 mod tests;
+
+/// Helpers for tests elsewhere that export.
+#[cfg(test)]
+pub(crate) mod testing {
+    use serde_json::Value;
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A spool directory of its own, left behind in the temporary directory.
+    pub fn spool() -> std::path::PathBuf {
+        tempfile::tempdir().unwrap().keep()
+    }
+
+    /// Have a mock ClickHouse report an export table with every column.
+    pub async fn clickhouse_columns(s: &MockServer) {
+        Mock::given(method("POST"))
+            .and(body_string_contains("system.columns"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("id\nrequest\nrequest_encoding\nresponse\nresponse_encoding\nengine:ReplacingMergeTree SETTINGS non_replicated_deduplication_window = 1000"))
+            .with_priority(1)
+            .mount(s)
+            .await;
+    }
+
+    /// The rows a mock ClickHouse was given to insert.
+    pub async fn inserted_rows(s: &MockServer) -> Vec<Value> {
+        s.received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.query_pairs().any(|(k, v)| k == "query" && v.starts_with("INSERT")))
+            .flat_map(|r| String::from_utf8_lossy(&r.body).lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
+            .collect()
+    }
+}

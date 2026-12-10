@@ -1,10 +1,11 @@
 //! The capture of model requests on an intercepted host. Forwarding hands
 //! each request's heads and frames to a capture task of its own, through a
-//! queue bounded by bytes, and never waits for it. The capture task keeps a
-//! bounded copy of each body, reads the model, session and usage from them,
-//! and submits one [`Forwarded`] to the [`CaptureSink`].
+//! queue bounded by bytes, and never waits for it. The capture task reads
+//! the model, session and usage from the bodies and submits one
+//! [`Forwarded`] to the [`CaptureSink`]. The bodies themselves go to the
+//! sink's spool before each frame moves on ([`Tap::spool`]).
 
-mod coding;
+pub(crate) mod coding;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,7 +23,8 @@ use tokio::time::Instant;
 
 use self::coding::Coding;
 use crate::context::SessionId;
-use crate::export::Captured;
+use crate::export::BodyInfo;
+use crate::export::spool::WriteFuture;
 use crate::proxy::TokenUsage;
 
 /// The model calls of the Code Assist API: only these are captured.
@@ -56,10 +58,10 @@ pub struct Forwarded {
     pub started_at: DateTime<Utc>,
     pub latency_ms: u64,
     pub trace_id: String,
-    /// Decoded copies, cut at `body_limit()`; `truncated` when cut, when
-    /// bytes were left out, or when not copied; `sse` for `text/event-stream`.
-    pub request: Captured,
-    pub response: Captured,
+    /// What the bodies were, besides their bytes, which the sink spooled:
+    /// `sse` for `text/event-stream`, and the `Content-Encoding`.
+    pub request: BodyInfo,
+    pub response: BodyInfo,
     pub observed: Observed,
     /// Xolotl's own failure, or why the request ended early.
     pub error: Option<String>,
@@ -78,23 +80,37 @@ pub struct Observed {
 }
 
 pub trait CaptureSink: Send + Sync {
-    /// The most body bytes to copy, or `None` when no destination takes bodies.
-    fn body_limit(&self) -> Option<usize>;
-    /// Hold the sink open for one request, from admission until its rows are
-    /// queued. Shutdown waits for every hold.
-    fn hold(self: Arc<Self>) -> CaptureHold;
+    /// Hold the sink open for one request, from admission until its row is
+    /// written. Shutdown waits for every hold. `Err` says why the sink
+    /// can't keep the request, which must then be refused.
+    fn hold(self: Arc<Self>, client_id: &str, host: &str, path: &str, trace_id: &str) -> Result<CaptureHold, String>;
 }
+
+/// Spools one frame of the request (`true`) or the response: `None` when
+/// the sink keeps no bodies.
+pub type Writer = Arc<dyn Fn(bool, Bytes) -> Option<WriteFuture> + Send + Sync>;
 
 /// Keeps the export open for one request's capture.
 pub struct CaptureHold {
+    writer: Writer,
     submit: Option<Box<dyn FnOnce(Forwarded) + Send>>,
 }
 
 impl CaptureHold {
-    /// A hold whose `submit` runs `f`. Dropping the hold without submitting
-    /// drops `f`, which releases whatever it holds.
-    pub fn new(f: impl FnOnce(Forwarded) + Send + 'static) -> Self {
-        Self { submit: Some(Box::new(f)) }
+    /// A hold whose frames go to `writer` and whose `submit` runs `f`.
+    /// Dropping the hold without submitting drops `f`, which releases
+    /// whatever it holds.
+    pub fn new(
+        writer: impl Fn(bool, Bytes) -> Option<WriteFuture> + Send + Sync + 'static,
+        f: impl FnOnce(Forwarded) + Send + 'static,
+    ) -> Self {
+        Self { writer: Arc::new(writer), submit: Some(Box::new(f)) }
+    }
+
+    /// Spool one frame of the request (`true`) or the response.
+    #[cfg(test)]
+    pub fn write(&self, request: bool, data: Bytes) -> Option<WriteFuture> {
+        (self.writer)(request, data)
     }
 
     /// Build the rows, queue them on every destination, then release the hold.
@@ -121,10 +137,11 @@ pub(super) enum Direction {
 #[derive(Debug)]
 pub(super) struct Head {
     status: Option<u16>,
-    text: bool,
     sse: bool,
-    /// Identity or one supported coding. An error skips the body copy.
+    /// Identity or one supported coding. An error skips reading the body.
     encoding: Result<Option<Coding>, ()>,
+    /// The `Content-Encoding` header as sent, for decoding the spooled body.
+    coding: Option<String>,
 }
 
 impl Head {
@@ -143,7 +160,10 @@ impl Head {
             Some(name) if codings.next().is_none() => Coding::parse(name).map(Some).ok_or(()),
             Some(_) => Err(()),
         };
-        Self { status, text: crate::proxy::is_text(headers), sse, encoding }
+        let coding: Vec<&str> =
+            headers.get_all(http::header::CONTENT_ENCODING).iter().map(|v| v.to_str().unwrap_or("unreadable")).collect();
+        let coding = (!coding.is_empty()).then(|| coding.join(", "));
+        Self { status, sse, encoding, coding }
     }
 }
 
@@ -180,6 +200,7 @@ pub(super) struct Tap {
 
 struct Guard {
     tx: mpsc::UnboundedSender<Event>,
+    writer: Writer,
     waiting: Arc<AtomicUsize>,
     overflow: AtomicBool,
     started_at: DateTime<Utc>,
@@ -198,22 +219,29 @@ struct GuardState {
 
 impl Tap {
     /// Admit a request: take a hold from the sink, and start its capture task.
-    pub fn admit(sink: Arc<dyn CaptureSink>, admission: Admission, max_decoded: usize, requests: Counter<u64>) -> Self {
-        let body_limit = sink.body_limit();
-        let hold = sink.hold();
+    /// `Err` when the sink can't keep the request: refuse it before forwarding.
+    pub fn admit(sink: Arc<dyn CaptureSink>, admission: Admission, max_decoded: usize, requests: Counter<u64>) -> Result<Self, String> {
+        let hold = sink.hold(&admission.client_id, &admission.host, &admission.path, &admission.trace_id)?;
+        let writer = hold.writer.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         let waiting = Arc::new(AtomicUsize::new(0));
-        let task = CaptureTask { rx, waiting: waiting.clone(), body_limit, max_decoded, requests };
+        let task = CaptureTask { rx, waiting: waiting.clone(), max_decoded, requests, codings: [None, None] };
         tokio::spawn(task.run(hold, admission));
         let inner = Guard {
             tx,
+            writer,
             waiting,
             overflow: AtomicBool::new(false),
             started_at: Utc::now(),
             started: Instant::now(),
             state: Mutex::new(GuardState::default()),
         };
-        Self { inner: Arc::new(inner) }
+        Ok(Self { inner: Arc::new(inner) })
+    }
+
+    /// The spool write of a frame, which must finish before the frame moves on.
+    pub fn spool(&self, direction: Direction, data: Bytes) -> Option<WriteFuture> {
+        (self.inner.writer)(direction == Direction::Request, data)
     }
 
     pub fn head(&self, direction: Direction, head: Head) {
@@ -276,9 +304,10 @@ impl Drop for Guard {
 struct CaptureTask {
     rx: mpsc::UnboundedReceiver<Event>,
     waiting: Arc<AtomicUsize>,
-    body_limit: Option<usize>,
     max_decoded: usize,
     requests: Counter<u64>,
+    /// The `Content-Encoding` of each direction's body.
+    codings: [Option<String>; 2],
 }
 
 impl CaptureTask {
@@ -287,8 +316,9 @@ impl CaptureTask {
         let max_coded = self.max_decoded.saturating_add(CODED_FRAMING_ALLOWANCE);
         while let Some(event) = self.rx.recv().await {
             match event {
-                Event::Head(direction, head) => {
-                    bodies[direction as usize] = BodyInput::from_head(direction, head, self.body_limit, self.max_decoded, max_coded)
+                Event::Head(direction, mut head) => {
+                    self.codings[direction as usize] = head.coding.take();
+                    bodies[direction as usize] = BodyInput::from_head(direction, head, self.max_decoded, max_coded)
                 }
                 Event::Frame(direction, data) => {
                     bodies[direction as usize].frame(&data, self.max_decoded).await;
@@ -299,7 +329,8 @@ impl CaptureTask {
                     let [request, response] = bodies;
                     let bodies = [request.into_capture().await, response.into_capture().await];
                     let skipped = bodies.iter().any(|body| body.skipped);
-                    let (forwarded, cut) = forwarded(admission, bodies, &terminal);
+                    let codings = std::mem::take(&mut self.codings);
+                    let (forwarded, cut) = forwarded(admission, bodies, codings, &terminal);
                     let capture = if skipped {
                         "skipped"
                     } else if cut || !forwarded.observed.complete {
@@ -323,8 +354,8 @@ impl CaptureTask {
     }
 }
 
-/// The request as the capture saw it, and whether a copy was cut.
-fn forwarded(admission: Admission, bodies: [BodyCapture; 2], terminal: &Terminal) -> (Forwarded, bool) {
+/// The request as the capture saw it, and whether reading it for metadata was cut short.
+fn forwarded(admission: Admission, bodies: [BodyCapture; 2], codings: [Option<String>; 2], terminal: &Terminal) -> (Forwarded, bool) {
     let [request, response] = bodies;
     let lost = |d: Direction| terminal.relayed[d as usize] > terminal.queued[d as usize];
     let complete = request.complete() && response.complete() && !lost(Direction::Request) && !lost(Direction::Response);
@@ -346,8 +377,10 @@ fn forwarded(admission: Admission, bodies: [BodyCapture; 2], terminal: &Terminal
         tool_calls: response.tools.clone(),
         complete,
     };
-    let (request, request_cut) = request.into_captured(lost(Direction::Request));
-    let (response, response_cut) = response.into_captured(lost(Direction::Response));
+    let cut = request.cut || response.cut || lost(Direction::Request) || lost(Direction::Response);
+    let [request_coding, response_coding] = codings;
+    let request = BodyInfo { sse: request.sse, coding: request_coding };
+    let response = BodyInfo { sse: response.sse, coding: response_coding };
     let forwarded = Forwarded {
         client_id: admission.client_id,
         host: admission.host,
@@ -361,7 +394,7 @@ fn forwarded(admission: Admission, bodies: [BodyCapture; 2], terminal: &Terminal
         observed,
         error,
     };
-    (forwarded, request_cut || response_cut)
+    (forwarded, cut)
 }
 
 enum BodyInput {
@@ -382,9 +415,9 @@ impl BodyInput {
         Self::Plain(Box::new(BodyCapture::new(direction)))
     }
 
-    fn from_head(direction: Direction, head: Head, body_limit: Option<usize>, max_decoded: usize, max_coded: usize) -> Self {
+    fn from_head(direction: Direction, head: Head, max_decoded: usize, max_coded: usize) -> Self {
         let mut capture = Box::new(BodyCapture::new(direction));
-        capture.head(head.sse, head.text, body_limit);
+        capture.sse = head.sse;
         let coding = match head.encoding {
             Ok(Some(coding)) => coding,
             Ok(None) => return Self::Plain(capture),
@@ -392,7 +425,6 @@ impl BodyInput {
                 capture.skipped = true;
                 capture.complete = false;
                 capture.readable = false;
-                capture.copy = None;
                 return Self::Plain(capture);
             }
         };
@@ -498,9 +530,8 @@ impl BodyInput {
 /// One direction's body, as the capture task sees it.
 struct BodyCapture {
     direction: Direction,
-    copy: Option<(Captured, usize)>,
-    /// Bytes arrived with no copy kept.
-    uncopied: bool,
+    /// Reading stopped short of the body's end.
+    cut: bool,
     sse: bool,
     /// Whether the body is still read for metadata.
     readable: bool,
@@ -520,8 +551,7 @@ impl BodyCapture {
     fn new(direction: Direction) -> Self {
         Self {
             direction,
-            copy: None,
-            uncopied: false,
+            cut: false,
             sse: false,
             readable: true,
             skipped: false,
@@ -536,14 +566,9 @@ impl BodyCapture {
         }
     }
 
-    fn head(&mut self, sse: bool, text: bool, body_limit: Option<usize>) {
-        self.sse = sse;
-        self.copy = body_limit.filter(|_| text).map(|limit| (Captured { sse, ..Default::default() }, limit));
-    }
-
     fn frame(&mut self, data: &[u8], max_decoded: usize) {
         if self.skipped {
-            self.uncopied |= !data.is_empty();
+            self.cut |= !data.is_empty();
             return;
         }
         let room = max_decoded.saturating_sub(self.decoded);
@@ -554,10 +579,6 @@ impl BodyCapture {
             data
         };
         self.decoded += data.len();
-        match &mut self.copy {
-            Some((captured, limit)) => captured.push(data, *limit),
-            None => self.uncopied |= !data.is_empty(),
-        }
         if !self.readable {
             return;
         }
@@ -582,11 +603,7 @@ impl BodyCapture {
 
     fn mark_cut(&mut self) {
         self.complete = false;
-        if let Some((copy, _)) = &mut self.copy {
-            copy.truncated = true;
-        } else {
-            self.uncopied = true;
-        }
+        self.cut = true;
     }
 
     fn end(&mut self) {
@@ -613,18 +630,6 @@ impl BodyCapture {
     /// the scan limit.
     fn complete(&self) -> bool {
         self.complete && !self.scanner.overflow && !self.events.skipped
-    }
-
-    /// The copy, and whether it was cut or lost bytes.
-    fn into_captured(self, lost: bool) -> (Captured, bool) {
-        match self.copy {
-            Some((mut captured, _)) => {
-                let cut = captured.truncated || lost;
-                captured.truncated = cut;
-                (captured, cut)
-            }
-            None => (Captured { sse: self.sse, truncated: self.uncopied || lost, bytes: Vec::new() }, lost),
-        }
     }
 }
 
@@ -839,18 +844,13 @@ mod tests {
     use super::*;
 
     struct Sink {
-        limit: Option<usize>,
         tx: mpsc::UnboundedSender<Forwarded>,
     }
 
     impl CaptureSink for Sink {
-        fn body_limit(&self) -> Option<usize> {
-            self.limit
-        }
-
-        fn hold(self: Arc<Self>) -> CaptureHold {
+        fn hold(self: Arc<Self>, _: &str, _: &str, _: &str, _: &str) -> Result<CaptureHold, String> {
             let tx = self.tx.clone();
-            CaptureHold::new(move |forwarded| tx.send(forwarded).unwrap())
+            Ok(CaptureHold::new(|_, _| None, move |forwarded| tx.send(forwarded).unwrap()))
         }
     }
 
@@ -858,11 +858,11 @@ mod tests {
         pairs.iter().map(|(k, v)| (http::HeaderName::from_static(k), http::HeaderValue::from_static(v))).collect()
     }
 
-    fn admit(limit: Option<usize>) -> (Tap, mpsc::UnboundedReceiver<Forwarded>) {
+    fn admit() -> (Tap, mpsc::UnboundedReceiver<Forwarded>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let admission = Admission { client_id: "c".into(), host: "h.example".into(), path: "/p".into(), trace_id: String::new() };
         let requests = opentelemetry::global::meter("test").u64_counter("test").build();
-        (Tap::admit(Arc::new(Sink { limit, tx }), admission, 64 * 1024 * 1024, requests), rx)
+        (Tap::admit(Arc::new(Sink { tx }), admission, 64 * 1024 * 1024, requests).unwrap(), rx)
     }
 
     /// Frames for `body`, cut into pieces of at most `size`.
@@ -893,7 +893,7 @@ mod tests {
     /// Queue every event before the capture task runs: the test's runtime
     /// runs it only once the test awaits.
     async fn capture(request: &[u8], response: &[u8]) -> Forwarded {
-        let (tap, mut rx) = admit(Some(2 * QUEUE_LIMIT));
+        let (tap, mut rx) = admit();
         tap.head(Direction::Request, Head::new(None, &headers(&[("content-type", "application/json")])));
         for frame in frames(request, 64 * 1024) {
             tap.frame(Direction::Request, &frame);
@@ -913,15 +913,12 @@ mod tests {
     async fn a_response_that_fills_the_queue_is_complete_and_one_more_byte_is_cut() {
         let request = br#"{"model":"m"}"#;
         let full = capture(request, &response_of(QUEUE_LIMIT - request.len())).await;
-        assert!(!full.request.truncated && !full.response.truncated);
-        assert_eq!(full.response.bytes.len(), QUEUE_LIMIT - request.len());
+        assert!(full.response.sse);
         assert!(full.observed.complete);
         assert_eq!(full.observed.usage.input, Some(7));
 
         let cut = capture(request, &response_of(QUEUE_LIMIT - request.len() + 1)).await;
-        assert!(!cut.request.truncated, "the request lost nothing");
-        assert!(cut.response.truncated, "the response lost bytes");
-        assert!(!cut.observed.complete);
+        assert!(!cut.observed.complete, "the reader lost bytes");
         assert_eq!(cut.observed.usage, TokenUsage::default(), "no token counts from a cut response");
         assert_eq!(cut.observed.model.as_deref(), Some("m"));
     }
@@ -932,7 +929,6 @@ mod tests {
         let oversized = [b"data: ".as_slice(), &vec![b'x'; MAX_JSON_SCAN + 1], b"\n\n"].concat();
         let response = [oversized, [b"data: ".as_slice(), USAGE, b"\n\n"].concat()].concat();
         let row = capture(br#"{"model":"m"}"#, &response).await;
-        assert!(!row.request.truncated && !row.response.truncated, "nothing was lost in the queue or the copy");
         assert_eq!(row.observed.usage.input, Some(7), "the later event is still read");
         assert!(!row.observed.complete, "a skipped event leaves the token counts partial");
 
@@ -948,12 +944,11 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_cut_in_either_direction_marks_the_capture_cut() {
+    fn reading_cut_short_in_either_direction_marks_the_capture_cut() {
         for cut_request in [true, false] {
             let body = |direction, cut: bool| {
                 let mut body = BodyCapture::new(direction);
-                body.head(false, true, Some(4));
-                body.frame(if cut { b"0123456789" } else { b"{}" }, usize::MAX);
+                body.frame(if cut { b"0123456789" } else { b"{}" }, 4);
                 body.end();
                 body
             };
@@ -961,15 +956,16 @@ mod tests {
             let relayed = [if cut_request { 10 } else { 2 }, if cut_request { 2 } else { 10 }];
             let terminal = Terminal { status: 200, error: None, relayed, queued: relayed, started_at: Utc::now(), latency_ms: 0 };
             let admission = Admission { client_id: "c".into(), host: "h.example".into(), path: "/p".into(), trace_id: String::new() };
-            let (row, cut) = forwarded(admission, [request, response], &terminal);
+            let (row, cut) = forwarded(admission, [request, response], [None, Some("gzip".into())], &terminal);
             assert!(cut, "cut request: {cut_request}");
-            assert_eq!((row.request.truncated, row.response.truncated), (cut_request, !cut_request));
+            assert!(!row.observed.complete);
+            assert_eq!(row.response.coding.as_deref(), Some("gzip"));
         }
     }
 
     #[tokio::test]
-    async fn bodies_are_copied_to_the_sinks_limit_and_unknown_codings_are_not_read() {
-        let (tap, mut rx) = admit(Some(8));
+    async fn unknown_codings_are_not_read_and_are_passed_on_for_the_export() {
+        let (tap, mut rx) = admit();
         tap.head(Direction::Request, Head::new(None, &headers(&[("content-type", "application/json"), ("content-encoding", "unknown")])));
         tap.frame(Direction::Request, &Bytes::from_static(b"opaque"));
         tap.end(Direction::Request);
@@ -979,21 +975,19 @@ mod tests {
         tap.finish(200, None);
         drop(tap);
         let row = rx.recv().await.unwrap();
-        assert!(row.request.bytes.is_empty() && row.request.truncated, "a coded body is not copied");
-        assert_eq!(row.response.bytes, &USAGE[..8]);
-        assert!(row.response.truncated);
-        assert_eq!(row.observed.usage.input, Some(7), "metadata is read beyond the copy");
+        assert_eq!(row.request.coding.as_deref(), Some("unknown"), "the export decodes, or keeps the bytes as sent");
+        assert_eq!(row.observed.usage.input, Some(7));
         assert!(!row.observed.complete, "the coded request was not read");
 
-        // With no destination taking bodies, nothing is copied and the metadata is still read.
-        let (tap, mut rx) = admit(None);
+        // A plain body is read for metadata.
+        let (tap, mut rx) = admit();
         tap.head(Direction::Response, Head::new(Some(200), &headers(&[])));
         tap.frame(Direction::Response, &Bytes::from_static(USAGE));
         tap.end(Direction::Response);
         tap.finish(200, None);
         drop(tap);
         let row = rx.recv().await.unwrap();
-        assert!(row.response.bytes.is_empty());
+        assert_eq!(row.response.coding, None);
         assert_eq!(row.observed.usage.output, Some(1));
         assert!(row.observed.complete);
     }
@@ -1017,7 +1011,7 @@ mod tests {
     }
 
     async fn coded_response(head: Head, wire: &[u8], max_decoded: usize, max_coded: usize) -> BodyCapture {
-        let mut body = BodyInput::from_head(Direction::Response, head, Some(1024), max_decoded, max_coded);
+        let mut body = BodyInput::from_head(Direction::Response, head, max_decoded, max_coded);
         for chunk in wire.chunks(3) {
             body.frame(chunk, max_decoded).await;
         }
@@ -1033,9 +1027,8 @@ mod tests {
             let decoded = coded_response(head(&[("content-encoding", name)]), &compressed, USAGE.len(), 1024).await;
             assert!(decoded.complete(), "{name}");
             assert_eq!(decoded.usage.input, Some(7), "{name}");
-            let (copy, cut) = decoded.into_captured(false);
-            assert!(!cut);
-            assert_eq!(copy.bytes, USAGE);
+            assert!(!decoded.cut);
+            assert_eq!(coding::decode(name, &compressed).await.as_deref(), Some(USAGE), "{name}");
         }
 
         // A gzip body can have several members within the single HTTP coding.
@@ -1044,7 +1037,7 @@ mod tests {
         let decoded = coded_response(head(&[("content-encoding", "GZIP"), ("content-encoding", "identity")]), &members, 1024, 1024).await;
         assert!(decoded.complete());
         assert_eq!(decoded.usage.input, Some(7));
-        assert_eq!(decoded.into_captured(false).0.bytes, USAGE);
+        assert_eq!(coding::decode("GZIP, identity", &members).await.as_deref(), Some(USAGE));
     }
 
     #[tokio::test]
@@ -1057,9 +1050,8 @@ mod tests {
             assert!(!body.complete());
             assert!(!body.decode_error);
             assert_eq!(body.usage, TokenUsage::default());
-            let (copy, _) = body.into_captured(false);
-            assert!(copy.truncated);
-            assert!(copy.bytes.is_empty());
+            assert!(body.cut);
+            assert_eq!(coding::decode("gzip, br", &encoded).await, None, "the export keeps stacked codings as sent");
         }
     }
 
@@ -1070,14 +1062,12 @@ mod tests {
             let body = coded_response(head, b"", 1024, 1024).await;
             assert!(body.complete(), "{name}");
             assert!(!body.decode_error, "{name}");
-            let (copy, _) = body.into_captured(false);
-            assert!(copy.bytes.is_empty());
-            assert!(!copy.truncated);
+            assert!(!body.cut, "{name}");
         }
     }
 
     #[tokio::test]
-    async fn the_decoded_limit_and_invalid_codings_mark_the_copy_cut() {
+    async fn the_decoded_limit_and_invalid_codings_mark_the_reading_cut() {
         let head = || Head::new(Some(200), &headers(&[("content-encoding", "gzip")]));
         let compressed = encode("gzip", USAGE).await;
         let limit = USAGE.len() - 1;
@@ -1085,26 +1075,18 @@ mod tests {
         assert!(!bounded.complete());
         assert!(!bounded.decode_error);
         assert_eq!(bounded.usage, TokenUsage::default());
-        let (copy, cut) = bounded.into_captured(false);
-        assert!(cut && copy.truncated);
-        assert_eq!(copy.bytes, &USAGE[..limit]);
+        assert!(bounded.cut);
 
         let corrupt = &compressed[..compressed.len() - 1];
         let decoded = coded_response(head(), corrupt, 1024, 1024).await;
         assert!(!decoded.complete());
-        assert!(decoded.decode_error);
-        let (copy, cut) = decoded.into_captured(false);
-        assert!(cut && copy.truncated);
-        assert_eq!(copy.bytes, USAGE, "retain the decoded prefix");
+        assert!(decoded.decode_error && decoded.cut);
+        assert_eq!(coding::decode("gzip", corrupt).await, None, "the export keeps a body that doesn't decode as sent");
 
         let mut plain = BodyCapture::new(Direction::Response);
-        plain.head(false, true, Some(1024));
         plain.frame(USAGE, limit);
         plain.end();
-        assert!(!plain.complete());
-        let (copy, cut) = plain.into_captured(false);
-        assert!(cut && copy.truncated);
-        assert_eq!(copy.bytes, &USAGE[..limit]);
+        assert!(!plain.complete() && plain.cut);
     }
 
     #[tokio::test]
@@ -1115,20 +1097,16 @@ mod tests {
         let wire = [empty.as_slice(), ordinary.as_slice()].concat();
 
         let exact = coded_response(head(), &empty, 1024, empty.len()).await;
-        assert!(exact.complete() && !exact.decode_error);
-        assert!(!exact.into_captured(false).0.truncated);
+        assert!(exact.complete() && !exact.decode_error && !exact.cut);
         let full = coded_response(head(), &wire, 1024, wire.len()).await;
         assert!(full.complete());
-        assert_eq!(full.into_captured(false).0.bytes, USAGE);
+        assert_eq!(full.usage.input, Some(7));
 
         // Stop at the first member's end or just before its trailer completes.
         for max_coded in [empty.len(), empty.len() - 1] {
             let body = coded_response(head(), &wire, 1024, max_coded).await;
             assert_eq!(body.decoded, 0);
-            assert!(!body.complete() && !body.decode_error);
-            let (copy, cut) = body.into_captured(false);
-            assert!(cut && copy.truncated);
-            assert!(copy.bytes.is_empty(), "the second member stayed outside the decoder");
+            assert!(!body.complete() && !body.decode_error && body.cut);
         }
     }
 
@@ -1137,26 +1115,37 @@ mod tests {
         use crate::export::{Exporter, Sink};
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let exporter = Exporter::new(vec![Sink::spawn("test", true, 1024, 1, |mut queue| async move {
-            while let Some(row) = queue.rx.recv().await {
-                queue.done(&row);
-                tx.send(row).unwrap();
-            }
-        })]);
+        let dir = tempfile::tempdir().unwrap();
+        let exporter = Exporter::new(
+            dir.path(),
+            1 << 30,
+            vec![Sink::new("test", true, |mut queue| async move {
+                while let Some(batch) = queue.next(1, usize::MAX).await {
+                    for ready in &batch {
+                        for row in &ready.rows {
+                            tx.send(row.as_ref().clone()).unwrap();
+                        }
+                    }
+                    queue.done(&batch);
+                }
+            })],
+        )
+        .unwrap();
         let compressed = encode("gzip", USAGE).await;
         let without_trailer = &compressed[..compressed.len() - 1];
         let refusal = br#"{"error":{"message":"upstream refused the upload"}}"#;
         for (direction, frame_lost, ended, forwarding_error, expected) in [
             (Direction::Request, false, true, None, "capture_error: could not decode the request Content-Encoding"),
             (Direction::Response, false, true, None, "capture_error: could not decode the response Content-Encoding"),
-            (Direction::Request, true, true, None, ""),
-            (Direction::Response, true, true, None, ""),
+            // A frame the reader lost: the export decodes the whole spooled body itself.
+            (Direction::Request, true, true, None, "capture_error: could not decode the request Content-Encoding \"gzip\""),
+            (Direction::Response, true, true, None, "capture_error: could not decode the response Content-Encoding \"gzip\""),
             (Direction::Response, false, true, Some("proxy_error: upstream read failed"), "proxy_error: upstream read failed"),
             (Direction::Request, false, false, None, "invalid_request_error: upstream refused the upload"),
         ] {
             let mut bodies = [BodyCapture::new(Direction::Request), BodyCapture::new(Direction::Response)];
             let head = Head::new(None, &headers(&[("content-encoding", "gzip")]));
-            let mut body = BodyInput::from_head(direction, head, Some(1024), 1024, 1024);
+            let mut body = BodyInput::from_head(direction, head, 1024, 1024);
             body.frame(without_trailer, 1024).await;
             if ended {
                 body.end();
@@ -1167,7 +1156,6 @@ mod tests {
                 200
             } else {
                 let response = &mut bodies[Direction::Response as usize];
-                response.head(false, true, Some(1024));
                 response.frame(refusal, 1024);
                 response.end();
                 400
@@ -1183,14 +1171,24 @@ mod tests {
                 Terminal { status, error: forwarding_error.map(str::to_owned), relayed, queued, started_at: Utc::now(), latency_ms: 0 };
             let admission =
                 Admission { client_id: "c".into(), host: "h.example".into(), path: MODEL_PATHS[1].into(), trace_id: String::new() };
-            let (row, cut) = forwarded(admission, bodies, &terminal);
+            let mut codings = [None, None];
+            codings[direction as usize] = Some("gzip".to_string());
+            let (row, cut) = forwarded(admission, bodies, codings, &terminal);
             assert!(cut && !row.observed.complete);
-            exporter.clone().hold().submit(row);
+            let hold = exporter.clone().hold("c", "h.example", MODEL_PATHS[1], "").unwrap();
+            // The bodies as relayed, which the export keeps whole.
+            if let Some(w) = hold.write(direction == Direction::Request, Bytes::copy_from_slice(without_trailer)) {
+                w.await.unwrap();
+            }
+            if !ended && let Some(w) = hold.write(false, Bytes::from_static(refusal)) {
+                w.await.unwrap();
+            }
+            hold.submit(row);
             let row =
                 tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.expect("capture enqueues an exchange").unwrap();
-            assert_eq!(row.error, expected);
-            assert_eq!(row.request_truncated, direction == Direction::Request);
-            assert_eq!(row.response_truncated, direction == Direction::Response);
+            assert!(row.error.starts_with(expected), "{} != {expected}", row.error);
+            let kept = if direction == Direction::Request { &row.request } else { &row.response };
+            assert!(!kept.is_empty(), "the body is kept whatever the decoder made of it");
         }
     }
 
@@ -1210,19 +1208,18 @@ mod tests {
         let body = input.into_capture().await;
         assert!(body.decode_error);
         assert!(!body.complete());
-        let (copy, _) = body.into_captured(false);
-        assert!(copy.sse && copy.truncated);
+        assert!(body.sse && body.cut);
     }
 
     #[tokio::test]
     async fn a_guard_dropped_without_an_outcome_reports_it() {
-        let (tap, mut rx) = admit(Some(1024));
+        let (tap, mut rx) = admit();
         drop(tap);
         let row = rx.recv().await.unwrap();
         assert_eq!(row.status, 499);
         assert_eq!(row.error.as_deref(), Some("incomplete: the request ended without an outcome"));
 
-        let (tap, mut rx) = admit(Some(1024));
+        let (tap, mut rx) = admit();
         tap.head(Direction::Response, Head::new(Some(200), &headers(&[])));
         tap.clone().finish(200, Some("proxy_error: first".into()));
         tap.finish(502, Some("second".into()));

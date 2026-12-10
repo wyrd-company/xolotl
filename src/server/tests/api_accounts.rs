@@ -112,8 +112,14 @@ async fn openai_api_accounts_serve_responses_and_chat() {
     let mut h = api_harness().await;
     let clickhouse = MockServer::start().await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&clickhouse).await;
+    crate::export::testing::clickhouse_columns(&clickhouse).await;
     let cfg = crate::config::ClickHouseConfig { url: clickhouse.uri(), create_table: false, flush_secs: 3600, ..Default::default() };
-    let export = crate::export::Exporter::new(vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]);
+    let export = crate::export::Exporter::new(
+        &crate::export::testing::spool(),
+        1 << 30,
+        vec![crate::export::clickhouse::start(cfg, None, None).unwrap()],
+    )
+    .unwrap();
     h.state.export = Some(export.clone());
     Mock::given(method("POST"))
         .and(path("/oai/v1/responses"))
@@ -154,13 +160,7 @@ async fn openai_api_accounts_serve_responses_and_chat() {
     // Exported like any other account, under its kind.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     export.shutdown().await;
-    let rows: Vec<Value> = clickhouse
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .flat_map(|r| String::from_utf8_lossy(&r.body).lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>())
-        .collect();
+    let rows = crate::export::testing::inserted_rows(&clickhouse).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows.iter().all(|r| r["account_kind"] == "openai" && r["provider"] == "oai"), "{rows:?}");
 }

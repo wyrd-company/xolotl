@@ -4,7 +4,8 @@ use async_nats::jetstream::stream;
 use serde_json::json;
 
 use super::*;
-use crate::export::{Captured, Exporter};
+use crate::export::tests::{collecting, next};
+use crate::export::{BodyInfo, Exporter};
 use crate::forward_proxy::capture::{CaptureSink, Forwarded, Observed};
 use crate::proxy::TokenUsage;
 
@@ -22,6 +23,29 @@ fn row(id: &str) -> Exchange {
         output_text: "ok".into(),
         ..Default::default()
     }
+}
+
+/// The row a destination reads back from a row's messages.
+fn joined(messages: &[Message]) -> Exchange {
+    let mut parts: Vec<Value> = messages.iter().map(|(_, p)| serde_json::from_slice(p).unwrap()).collect();
+    if parts.len() == 1 && parts[0].get("part").is_none() {
+        return serde_json::from_value(parts.remove(0)).unwrap();
+    }
+    let n = parts.len() as u64;
+    let mut row: Exchange = serde_json::from_value(parts[0].clone()).unwrap();
+    for field in ["request", "response", "output", "output_text"] {
+        let whole: String = parts.iter().map(|p| p[field].as_str().unwrap()).collect();
+        match field {
+            "request" => row.request = whole,
+            "response" => row.response = whole,
+            "output" => row.output = whole,
+            _ => row.output_text = whole,
+        }
+    }
+    for (i, p) in parts.iter().enumerate() {
+        assert_eq!((p["part"].as_u64(), p["parts"].as_u64()), (Some(i as u64 + 1), Some(n)));
+    }
+    row
 }
 
 #[test]
@@ -52,48 +76,55 @@ fn escaped_len_matches_serde_json() {
 }
 
 #[test]
-fn a_row_that_fits_is_sent_whole() {
+fn a_row_that_fits_is_one_message() {
     let r = row("1");
-    let (payload, cut) = encode(&r, 1 << 20).unwrap();
-    assert!(!cut);
-    assert_eq!(serde_json::from_slice::<Value>(&payload).unwrap(), serde_json::to_value(&r).unwrap());
+    let messages = encode(&r, 1 << 20).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, "1");
+    assert_eq!(serde_json::from_slice::<Value>(&messages[0].1).unwrap(), serde_json::to_value(&r).unwrap());
 }
 
 #[test]
-fn a_large_row_loses_its_response_first() {
-    let mut r = row("1");
-    r.request = format!("{{\"text\":\"{}\"}}", "é".repeat(3000));
-    r.response = "\"quoted\"\n".repeat(1000);
-    let fixed = serde_json::to_vec(&Exchange { request: String::new(), response: String::new(), ..r.clone() }).unwrap().len();
-    // Room for the whole request and some of the response.
-    let limit = fixed + escaped_len(&r.request) + 500;
-    let (payload, cut) = encode(&r, limit).unwrap();
-    assert!(cut && payload.len() <= limit, "{}", payload.len());
-    let sent: Exchange = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(sent.request, r.request);
-    assert!(!sent.request_truncated && sent.response_truncated);
-    assert!(r.response.starts_with(&sent.response) && !sent.response.is_empty());
-    // Room for only part of the request: the response goes entirely.
-    let limit = fixed + 1001;
-    let (payload, _) = encode(&r, limit).unwrap();
-    let sent: Exchange = serde_json::from_slice(&payload).unwrap();
-    assert!(payload.len() <= limit);
-    assert!(sent.request_truncated && sent.response_truncated && sent.response.is_empty());
-    assert!(r.request.starts_with(&sent.request) && !sent.request.is_empty());
-    // No room for the rest of the row.
-    assert_eq!(encode(&r, fixed - 1).unwrap_err(), serde_json::to_vec(&r).unwrap().len());
-}
-
-/// A destination that hands its rows to the test.
-fn collecting(bodies: bool, max: usize) -> (Sink, tokio::sync::mpsc::UnboundedReceiver<Exchange>) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let sink = Sink::spawn("test", bodies, max, 64, move |mut q: Queue| async move {
-        while let Some(row) = q.rx.recv().await {
-            q.done(&row);
-            let _ = tx.send(row.as_ref().clone());
+fn a_large_row_is_sent_in_parts_that_join_back_exactly() {
+    let mut r = row(&uuid::Uuid::now_v7().to_string());
+    r.request = format!("{{\"text\":\"{}\"}}", "é\"\n🦎".repeat(3000));
+    r.response = "\"quoted\"\n\u{1}".repeat(1000);
+    r.output = "[]".into();
+    r.output_text = "漢字".repeat(500);
+    for limit in [2048, 4000, 10_000, 40_000] {
+        let messages = encode(&r, limit).unwrap();
+        assert!(messages.len() > 1, "{limit}");
+        for (i, (id, payload)) in messages.iter().enumerate() {
+            assert!(
+                payload.len() <= limit,
+                "{limit}: part {i} is {}: {}",
+                payload.len(),
+                String::from_utf8_lossy(&payload[..200.min(payload.len())])
+            );
+            assert_eq!(id, &format!("{}.{}.{}", r.id, messages.len(), i + 1));
         }
-    });
-    (sink, rx)
+        assert_eq!(joined(&messages), r, "{limit}");
+    }
+    // A retry after the limit changed may split the row differently, but a
+    // message ID always names the same bytes: the stream drops a retried
+    // part as a duplicate, so different bytes under one ID would corrupt the row.
+    let mut seen = std::collections::HashMap::new();
+    for limit in (2048..40_000).step_by(997) {
+        for (id, payload) in encode(&r, limit).unwrap() {
+            assert_eq!(seen.entry(id.clone()).or_insert_with(|| payload.clone()), &payload, "{id} at {limit}");
+        }
+    }
+    // No room for the fields other than the bodies.
+    let fixed = serde_json::to_vec(&Exchange {
+        request: String::new(),
+        response: String::new(),
+        output: String::new(),
+        output_text: String::new(),
+        ..r.clone()
+    })
+    .unwrap()
+    .len();
+    assert!(encode(&r, fixed).is_err());
 }
 
 const CODE_ASSIST_REQUEST: &str = r#"{"model":"gemini","request":{"contents":[{"text":"éé"}]}}"#;
@@ -101,7 +132,7 @@ const FIRST_EVENT: &str = "data: {\"response\":{\"candidates\":[{\"content\":{\"
 const LAST_EVENT: &str =
     "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"NG!\"}]},\"finishReason\":\"STOP\"}]}}\n\n";
 
-fn forwarded() -> Forwarded {
+fn forwarded(response_coding: Option<&str>) -> Forwarded {
     let path = "/v1internal:streamGenerateContent";
     Forwarded {
         client_id: "team/laptop".into(),
@@ -111,8 +142,8 @@ fn forwarded() -> Forwarded {
         started_at: "2026-11-07T10:00:00.250Z".parse().unwrap(),
         latency_ms: 1500,
         trace_id: "0123456789abcdef0123456789abcdef".into(),
-        request: Captured { bytes: CODE_ASSIST_REQUEST.as_bytes().to_vec(), ..Default::default() },
-        response: Captured { bytes: [FIRST_EVENT, LAST_EVENT].concat().into_bytes(), sse: true, truncated: false },
+        request: BodyInfo { sse: false, coding: None },
+        response: BodyInfo { sse: true, coding: response_coding.map(str::to_string) },
         observed: Observed {
             model: Some("gemini".into()),
             session_key: Some("session-digest".into()),
@@ -124,26 +155,31 @@ fn forwarded() -> Forwarded {
     }
 }
 
-#[tokio::test]
-async fn a_forwarded_exchange_uses_the_jetstream_shape_with_each_destinations_limit() {
-    let limit = CODE_ASSIST_REQUEST.find('é').unwrap() + 1;
-    let (small, mut small_rx) = collecting(true, limit);
-    let (large, mut large_rx) = collecting(true, 1 << 20);
-    let (metadata, mut metadata_rx) = collecting(false, 1 << 20);
-    let exporter = Exporter::new(vec![small, large, metadata]);
-    exporter.clone().hold().submit(forwarded());
-    let mut payloads = Vec::new();
-    for rx in [&mut small_rx, &mut large_rx, &mut metadata_rx] {
-        let row = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
-        assert_eq!(subject(&row.client_id), "xolotl.exchanges.team/laptop");
-        let (payload, cut) = encode(&row, 1 << 20).unwrap();
-        assert!(!cut);
-        payloads.push(serde_json::from_slice::<Exchange>(&payload).unwrap());
-        assert!(rx.try_recv().is_err());
+/// A forward-proxy exchange through the hold: its frames, then its outcome.
+async fn forward(exporter: &Arc<Exporter>, response: &[u8], coding: Option<&str>) {
+    let hold = exporter.clone().hold("team/laptop", "daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent", "").unwrap();
+    if let Some(w) = hold.write(true, Bytes::from_static(CODE_ASSIST_REQUEST.as_bytes())) {
+        w.await.unwrap();
     }
-    let [small, large, bare] = payloads.as_slice() else { unreachable!() };
-    for row in [small, large, bare] {
-        assert_eq!(row.id, large.id);
+    for chunk in response.chunks(20) {
+        if let Some(w) = hold.write(false, Bytes::copy_from_slice(chunk)) {
+            w.await.unwrap();
+        }
+    }
+    hold.submit(forwarded(coding));
+}
+
+#[tokio::test]
+async fn a_forwarded_exchange_reaches_each_destination_with_one_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, mut full_rx) = collecting("full", true);
+    let (bare, mut bare_rx) = collecting("bare", false);
+    let exporter = Exporter::new(dir.path(), 1 << 30, vec![full, bare]).unwrap();
+    forward(&exporter, [FIRST_EVENT, LAST_EVENT].concat().as_bytes(), None).await;
+    let (full, bare) = (next(&mut full_rx).await, next(&mut bare_rx).await);
+    assert_eq!(full.id, bare.id);
+    for row in [&full, &bare] {
+        assert_eq!(subject(&row.client_id), "xolotl.exchanges.team/laptop");
         assert_eq!(row.account_kind, "forward-proxy");
         assert_eq!((row.started_at.as_str(), row.finished_at.as_str()), ("2026-11-07 10:00:00.250", "2026-11-07 10:00:01.750"));
         assert_eq!((row.input_tokens, row.output_tokens, row.cached_tokens), (Some(7), Some(3), Some(1)));
@@ -151,109 +187,37 @@ async fn a_forwarded_exchange_uses_the_jetstream_shape_with_each_destinations_li
         assert_eq!(row.model, "gemini");
         assert!(row.streamed);
     }
-    assert_eq!(large.request, CODE_ASSIST_REQUEST);
-    assert_eq!(large.response, [FIRST_EVENT, LAST_EVENT].concat());
-    assert!(!large.request_truncated && !large.response_truncated);
-    assert_eq!(large.output_text, "PONG!");
-    assert_eq!(large.stop_reason, "end");
-    assert_eq!(serde_json::from_str::<Value>(&large.output).unwrap(), json!([{"type": "text", "text": "PONG!"}]));
-    assert_eq!(small.request, &CODE_ASSIST_REQUEST[..limit - 1]);
-    assert!(small.request_truncated && small.response_truncated);
-    assert_eq!(small.response, &FIRST_EVENT[..limit]);
-    assert!(small.output_text.is_empty(), "the retained response stops within the first SSE event");
-    assert!(bare.request.is_empty() && bare.response.is_empty() && bare.output.is_empty() && bare.error.is_empty());
-    assert!(!bare.request_truncated && !bare.response_truncated);
-
-    let mut partial = forwarded();
-    partial.observed.complete = false;
-    partial.error = Some("incomplete: forwarding ended early".into());
-    exporter.hold().submit(partial);
-    let row = large_rx.recv().await.unwrap();
-    assert_eq!((row.input_tokens, row.output_tokens, row.cached_tokens), (None, None, None));
-    assert_eq!(row.error, "incomplete: forwarding ended early");
+    assert_eq!(full.request, CODE_ASSIST_REQUEST);
+    assert_eq!(full.response, [FIRST_EVENT, LAST_EVENT].concat());
+    assert_eq!(full.output_text, "PONG!");
+    assert_eq!(full.stop_reason, "end");
+    assert_eq!(serde_json::from_str::<Value>(&full.output).unwrap(), json!([{"type": "text", "text": "PONG!"}]));
+    assert!(bare.request.is_empty() && bare.response.is_empty() && bare.output_text.is_empty());
+    exporter.shutdown().await;
+    assert_eq!(exporter.spool().used(), 0);
 }
 
 #[tokio::test]
-#[ignore = "needs a NATS server"]
-async fn a_forwarded_exchange_reaches_jetstream_after_export_shutdown() {
-    let _turn = SERVER.lock().await;
-    let server = Server::new(&[SUBJECTS], -1).await.expect("set XOLOTL_TEST_NATS");
-    let exporter = Exporter::new(vec![start(server.cfg(), None).await.unwrap()]);
-    let hold = exporter.clone().hold();
-    let shutdown = tokio::spawn(async move { exporter.shutdown().await });
-    tokio::task::yield_now().await;
-    assert!(!shutdown.is_finished(), "shutdown waits for the capture hold");
-    hold.submit(forwarded());
-    shutdown.await.unwrap();
-    let messages = server.messages().await;
-    let [(subject, id, body)] = messages.as_slice() else { panic!("expected one JetStream message, got {messages:?}") };
-    assert_eq!(subject, "xolotl.exchanges.team/laptop");
-    assert_eq!(body["id"], json!(id));
-    assert_eq!(body["account_kind"], "forward-proxy");
-    assert_eq!(body["request"], CODE_ASSIST_REQUEST);
-    assert_eq!(body["response"], [FIRST_EVENT, LAST_EVENT].concat());
-    assert_eq!(body["output_text"], "PONG!");
-    server.delete().await;
-}
-
-#[tokio::test]
-async fn each_destination_gets_the_row_it_would_get_alone() {
-    let record = crate::db::RequestRecord { endpoint: "/v1/chat/completions".into(), status: 200, ..Default::default() };
-    let answer = "a".repeat(2000);
-    let body = json!({"choices": [{"message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}]}).to_string();
-    let request = Bytes::from(format!("{{\"pad\":\"{}\"}}", "p".repeat(3000)));
-    let submit = |exporter: &Arc<Exporter>| {
-        let capture = exporter.capture("/v1/chat/completions", Some(&request));
-        let mut response = Captured::default();
-        if let Some(limit) = capture.response_limit() {
-            response.push(body.as_bytes(), limit);
-        }
-        capture.submit(crate::export::Finished {
-            record: &record,
-            started_at: chrono::Utc::now(),
-            session_key: "abc",
-            session_source: "test",
-            account_kind: "codex",
-            upstream_model: "m",
-            usage: Default::default(),
-            tools: &[],
-            response: capture.response_limit().map(|_| response),
-        });
-    };
-    let alone = |bodies, max| async move {
-        let (sink, mut rx) = collecting(bodies, max);
-        submit(&Exporter::new(vec![sink]));
-        rx.recv().await.unwrap()
-    };
-    let (small, mut small_rx) = collecting(true, 256);
-    let (large, mut large_rx) = collecting(true, 1 << 20);
-    let (bare, mut bare_rx) = collecting(false, 1 << 20);
-    let (same, mut same_rx) = collecting(true, 1 << 20);
-    submit(&Exporter::new(vec![small, large, bare, same]));
-    let together =
-        [small_rx.recv().await.unwrap(), large_rx.recv().await.unwrap(), bare_rx.recv().await.unwrap(), same_rx.recv().await.unwrap()];
-    assert!(together.iter().all(|r| r.id == together[0].id), "one id for every destination");
-    let expected = [alone(true, 256).await, alone(true, 1 << 20).await, alone(false, 1 << 20).await, alone(true, 1 << 20).await];
-    for (got, want) in together.iter().zip(&expected) {
-        assert_eq!(
-            Exchange { id: String::new(), started_at: String::new(), finished_at: String::new(), ..got.clone() },
-            Exchange { id: String::new(), started_at: String::new(), finished_at: String::new(), ..want.clone() }
-        );
-    }
-    assert_eq!((together[0].request.len(), together[0].output_text.len()), (256, 0), "a cut response doesn't assemble");
-    assert_eq!(together[1].output_text, answer);
-    assert!(together[2].request.is_empty() && together[2].output_text.is_empty());
-}
-
-#[tokio::test]
-async fn the_capture_keeps_what_the_most_generous_destination_wants() {
-    let spawn = |bodies, max| Sink::spawn("test", bodies, max, 1, |q: Queue| async move { drop(q) });
-    let exporter = Exporter::new(vec![spawn(false, 0), spawn(true, 10), spawn(true, 20)]);
-    let capture = exporter.capture("/v1/messages", Some(&Bytes::from("y".repeat(30))));
-    assert_eq!(capture.response_limit(), Some(20));
-    assert_eq!(capture.request.len(), 20);
-    let exporter = Exporter::new(vec![spawn(false, 4096)]);
-    assert_eq!(exporter.capture("/", Some(&Bytes::from_static(b"{}"))).response_limit(), None);
+async fn a_forwarded_body_is_decoded_or_kept_as_sent() {
+    use async_compression::tokio::bufread::GzipEncoder;
+    use tokio::io::AsyncReadExt;
+    let plain = [FIRST_EVENT, LAST_EVENT].concat();
+    let mut gzip = Vec::new();
+    GzipEncoder::new(plain.as_bytes()).read_to_end(&mut gzip).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (sink, mut rx) = collecting("test", true);
+    let exporter = Exporter::new(dir.path(), 1 << 30, vec![sink]).unwrap();
+    forward(&exporter, &gzip, Some("gzip")).await;
+    let row = next(&mut rx).await;
+    assert_eq!(row.response, plain);
+    assert_eq!(row.output_text, "PONG!");
+    // A coding xolotl can't decode: the bytes as sent, and the error says so.
+    forward(&exporter, &gzip, Some("compress")).await;
+    let row = next(&mut rx).await;
+    assert_eq!(row.response_encoding, crate::export::BASE64);
+    assert_eq!(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &row.response).unwrap(), gzip);
+    assert!(row.error.contains("could not decode the response Content-Encoding"), "{}", row.error);
+    exporter.shutdown().await;
 }
 
 // Against a real server with JetStream: `XOLOTL_TEST_NATS=nats://host:4222 cargo test -- --ignored nats`.
@@ -286,7 +250,7 @@ impl Server {
     }
 
     fn cfg(&self) -> NatsConfig {
-        NatsConfig { url: self.url.clone(), stream: self.stream.clone(), ..Default::default() }
+        NatsConfig { url: self.url.clone(), stream: self.stream.clone(), schema: 2, ..Default::default() }
     }
 
     async fn messages(&self) -> Vec<(String, String, Value)> {
@@ -304,6 +268,21 @@ impl Server {
     async fn delete(self) {
         self.js.delete_stream(&self.stream).await.unwrap();
     }
+}
+
+/// An exporter with this NATS destination, on its own spool.
+async fn exporter(cfg: NatsConfig, dir: &std::path::Path) -> Arc<Exporter> {
+    Exporter::new(dir, 1 << 32, vec![start(cfg, None).await.unwrap()]).unwrap()
+}
+
+async fn drained(exporter: &Exporter, secs: u64) -> bool {
+    for _ in 0..secs * 20 {
+        if exporter.spool().used() == 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
 }
 
 #[tokio::test]
@@ -325,80 +304,92 @@ async fn nats_checks_the_stream_after_connecting() {
 async fn nats_publishes_each_row_once() {
     let _turn = SERVER.lock().await;
     let Some(s) = Server::new(&[SUBJECTS], -1).await else { return };
-    let publisher = check_stream(&s.cfg(), async_nats::connect(&s.url).await.unwrap()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = exporter(s.cfg(), dir.path()).await;
     let r = row(&uuid::Uuid::now_v7().to_string());
-    publisher.send(&r).await;
-    // A retry after a lost ack: the stream's duplicate window drops it.
-    publisher.send(&r).await;
+    exporter.enqueue_row(r.clone()).await;
+    assert!(drained(&exporter, 10).await);
+    // Published again, as after a lost ack or a restart: the stream's duplicate window drops it.
+    exporter.enqueue_row(r.clone()).await;
+    assert!(drained(&exporter, 10).await);
     let messages = s.messages().await;
     assert_eq!(messages.len(), 1);
     let (subject, id, body) = &messages[0];
     assert_eq!(subject, "xolotl.exchanges.team/laptop");
     assert_eq!(id, &r.id);
-    assert_eq!(body, &serde_json::to_value(&r).unwrap());
+    assert_eq!(body["request"], json!(r.request));
+    exporter.shutdown().await;
     s.delete().await;
 }
 
 #[tokio::test]
 #[ignore = "needs a NATS server"]
-async fn nats_cuts_or_refuses_rows_too_large_for_the_stream() {
+async fn nats_sends_rows_too_large_for_the_stream_in_parts() {
     let _turn = SERVER.lock().await;
     // The stream's own limit is lower than the server's `max_payload`.
     let Some(s) = Server::new(&[SUBJECTS], 64 * 1024).await else { return };
-    let publisher = check_stream(&s.cfg(), async_nats::connect(&s.url).await.unwrap()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut big = row(&uuid::Uuid::now_v7().to_string());
     big.request = "é".repeat(100 * 1024);
     big.response = "r".repeat(100 * 1024);
-    publisher.send(&big).await;
-    let mut huge = row(&uuid::Uuid::now_v7().to_string());
-    huge.output_text = "o".repeat(100 * 1024);
-    publisher.send(&huge).await;
-    let messages = s.messages().await;
-    assert_eq!(messages.len(), 1, "the row too large without its bodies is refused");
-    let (_, id, body) = &messages[0];
-    assert_eq!(id, &big.id);
-    assert_eq!((body["request_truncated"].as_bool(), body["response_truncated"].as_bool()), (Some(true), Some(true)));
-    assert!(serde_json::to_vec(body).unwrap().len() <= 64 * 1024);
-    assert!(body["request"].as_str().unwrap().starts_with("éé"));
+    big.output_text = "o".repeat(100 * 1024);
+    // Until the tables can join parts and read the encoding, those rows wait:
+    // tables made for an earlier version would lose parts and the encoding.
+    let binary = row(&uuid::Uuid::now_v7().to_string());
+    let binary_dir = tempfile::tempdir().unwrap();
+    for (dir, binary_body) in [(&dir, false), (&binary_dir, true)] {
+        let waiting = exporter(NatsConfig { schema: 1, ..s.cfg() }, dir.path()).await;
+        if binary_body {
+            waiting.enqueue_bodies(binary.clone(), vec![0, 0xff], Vec::new()).await;
+        } else {
+            waiting.enqueue_row(big.clone()).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        waiting.shutdown().await;
+        assert!(waiting.spool().used() > 0 && s.messages().await.is_empty(), "nothing is sent that old tables would mistake for rows");
+    }
+    let sent = exporter(s.cfg(), binary_dir.path()).await;
+    assert!(drained(&sent, 10).await);
+    sent.shutdown().await;
+    let published = s.messages().await;
+    assert_eq!(published.len(), 1);
+    assert_eq!((published[0].2["request"].as_str(), published[0].2["request_encoding"].as_str()), (Some("AP8="), Some("base64")));
+    let exporter = exporter(s.cfg(), dir.path()).await;
+    assert!(drained(&exporter, 10).await);
+    let messages = &s.messages().await[1..];
+    assert!(messages.len() > 4);
+    let parts: Vec<Message> = messages.iter().map(|(_, id, body)| (id.clone(), Bytes::from(serde_json::to_vec(body).unwrap()))).collect();
+    assert!(parts.iter().all(|(_, p)| p.len() <= 64 * 1024));
+    let back = joined(&parts);
+    assert_eq!((back.request, back.response, back.output_text), (big.request, big.response, big.output_text));
+    exporter.shutdown().await;
     s.delete().await;
 }
 
 #[tokio::test]
 #[ignore = "needs a NATS server"]
-async fn nats_export_sends_what_is_queued_on_shutdown() {
+async fn nats_rows_left_at_shutdown_are_published_after_a_restart() {
     let _turn = SERVER.lock().await;
     let Some(s) = Server::new(&[SUBJECTS], -1).await else { return };
-    let exporter = Exporter::new(vec![start(s.cfg(), None).await.unwrap()]);
-    let capture = exporter.capture("/v1/messages", Some(&Bytes::from_static(b"{\"model\":\"m\"}")));
-    let record = crate::db::RequestRecord {
-        client_id: Some("team/laptop".into()),
-        provider: "claude".into(),
-        endpoint: "/v1/messages".into(),
-        status: 200,
-        ..Default::default()
-    };
-    for _ in 0..50 {
-        capture.submit(crate::export::Finished {
-            record: &record,
-            started_at: chrono::Utc::now(),
-            session_key: "abc",
-            session_source: "test",
-            account_kind: "codex",
-            upstream_model: "m",
-            usage: Default::default(),
-            tools: &[],
-            response: None,
-        });
+    let dir = tempfile::tempdir().unwrap();
+    // Unreachable: the rows wait in the spool through shutdown.
+    let offline = NatsConfig { url: "nats://127.0.0.1:9".into(), ..s.cfg() };
+    let exporter1 = exporter(offline, dir.path()).await;
+    let ids: Vec<String> = (0..50).map(|_| uuid::Uuid::now_v7().to_string()).collect();
+    for id in &ids {
+        exporter1.enqueue_row(row(id)).await;
     }
-    exporter.shutdown().await;
-    assert_eq!(exporter.sinks()[0].queued(), 0);
-    let messages = s.messages().await;
-    assert_eq!(messages.len(), 50);
-    assert!(messages.iter().all(|(_, id, body)| body["id"] == json!(id) && body["request"] == "{\"model\":\"m\"}"));
+    exporter1.shutdown().await;
+    assert!(exporter1.spool().used() > 0);
+    let exporter2 = exporter(s.cfg(), dir.path()).await;
+    assert!(drained(&exporter2, 20).await);
+    let stored: Vec<String> = s.messages().await.into_iter().map(|(_, id, _)| id).collect();
+    assert_eq!(stored, ids);
+    exporter2.shutdown().await;
     s.delete().await;
 }
 
-/// The queue holds rows while NATS restarts. `XOLOTL_TEST_NATS_CONTAINER` names
+/// The spool holds rows while NATS restarts. `XOLOTL_TEST_NATS_CONTAINER` names
 /// the docker container of the server, which the test stops and starts.
 #[tokio::test]
 #[ignore = "needs a NATS server in docker"]
@@ -406,8 +397,8 @@ async fn nats_rows_wait_for_a_restart() {
     let _turn = SERVER.lock().await;
     let Ok(container) = std::env::var("XOLOTL_TEST_NATS_CONTAINER") else { return };
     let Some(s) = Server::new(&[SUBJECTS], -1).await else { return };
-    let sink = start(s.cfg(), None).await.unwrap();
-    let exporter = Exporter::new(vec![sink]);
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = exporter(s.cfg(), dir.path()).await;
     let docker = |verb: &str| {
         let ok = std::process::Command::new("docker").args([verb, &container]).status().unwrap().success();
         assert!(ok, "docker {verb} {container}");
@@ -415,18 +406,12 @@ async fn nats_rows_wait_for_a_restart() {
     docker("stop");
     let ids: Vec<String> = (0..20).map(|_| uuid::Uuid::now_v7().to_string()).collect();
     for id in &ids {
-        exporter.enqueue_row(row(id));
+        exporter.enqueue_row(row(id)).await;
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(exporter.sinks()[0].queued() > 0, "rows wait while NATS is down");
+    assert!(exporter.spool().used() > 0, "rows wait while NATS is down");
     docker("start");
-    for _ in 0..300 {
-        if exporter.sinks()[0].queued() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(exporter.sinks()[0].queued(), 0, "the queue drained after the restart");
+    assert!(drained(&exporter, 30).await, "the spool drained after the restart");
     // The test's client reconnects too.
     let s = Server { js: jetstream::new(async_nats::connect(&s.url).await.unwrap()), ..s };
     let stored: Vec<String> = s.messages().await.into_iter().map(|(_, id, _)| id).collect();
@@ -440,6 +425,7 @@ async fn nats_rows_wait_for_a_restart() {
 /// `XOLOTL_TEST_NATS_E2E=nats://host:4222`, `XOLOTL_TEST_NATS_USER`/`_PASSWORD`,
 /// `XOLOTL_TEST_CLICKHOUSE=http://user:password@host:8123`, and
 /// `XOLOTL_TEST_CLICKHOUSE_CONTAINER`, which the test stops while it publishes.
+/// `scripts/export-e2e.sh` sets all of this up.
 #[tokio::test]
 #[ignore = "needs NATS and ClickHouse in docker"]
 async fn nats_rows_reach_clickhouse_after_its_outage() {
@@ -455,8 +441,10 @@ async fn nats_rows_reach_clickhouse_after_its_outage() {
             secret.insert(k.into(), Value::String(v));
         }
     }
-    let cfg = NatsConfig { url, ..Default::default() };
-    let exporter = Exporter::new(vec![start(cfg, Some(secret)).await.unwrap()]);
+    let cfg_url = url.clone();
+    let cfg = NatsConfig { url, schema: 2, ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = Exporter::new(dir.path(), 1 << 32, vec![start(cfg, Some(secret)).await.unwrap()]).unwrap();
     let docker = |verb: &str| {
         let ok = std::process::Command::new("docker").args([verb, &container]).status().unwrap().success();
         assert!(ok, "docker {verb} {container}");
@@ -489,48 +477,59 @@ async fn nats_rows_reach_clickhouse_after_its_outage() {
         r.session_key = run.clone();
         r.request = format!("{{\"n\":{i},\"text\":\"{}\"}}", "héllo 漢字 🦎 ".repeat(200));
         ids.push(r.id.clone());
-        exporter.enqueue_row(r);
+        exporter.enqueue_row(r).await;
     }
-    // Too large for the server's 8 MB `max_payload`: cut, not lost.
+    // Larger than the server's `max_payload`: sent in parts, joined back whole.
     let mut big = row(&uuid::Uuid::now_v7().to_string());
     big.session_key = run.clone();
     big.request = "q".repeat(5 << 20);
     big.response = "r".repeat(5 << 20);
-    exporter.enqueue_row(big.clone());
-    for _ in 0..300 {
-        if exporter.sinks()[0].queued() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    exporter.enqueue_row(big.clone()).await;
+    // Not UTF-8: base64, with its encoding.
+    let binary: Vec<u8> = (0..300_000).map(|i| (i % 256) as u8).collect();
+    let mut bin = row(&uuid::Uuid::now_v7().to_string());
+    bin.session_key = run.clone();
+    let request = bin.request.clone().into_bytes();
+    exporter.enqueue_bodies(bin.clone(), request, binary.clone()).await;
+    // The same row split other ways, as when the message limit changed between
+    // tries: one split complete, another cut short. The view takes one whole row.
+    let js = jetstream::new(async_nats::connect(&cfg_url).await.unwrap());
+    let complete = encode(&big, 4 << 20).unwrap();
+    let partial = encode(&big, 1 << 20).unwrap();
+    assert!(complete.len() != partial.len() && partial.len() > 3);
+    for (id, payload) in complete.iter().chain(&partial[..3]) {
+        let publish = PublishMessage::build().payload(payload.clone()).message_id(id);
+        js.send_publish(subject(&big.client_id), publish).await.unwrap().await.unwrap();
     }
-    assert_eq!(exporter.sinks()[0].queued(), 0, "the stream took the rows while ClickHouse was down");
+    assert!(drained(&exporter, 30).await, "the stream took the rows while ClickHouse was down");
     docker("start");
-    let count = format!("SELECT count(), uniqExact(id) FROM xolotl.exchanges FINAL WHERE session_key = '{run}' FORMAT TSV");
+    let count = format!("SELECT count(), uniqExact(id) FROM xolotl.exchanges_all WHERE session_key = '{run}' FORMAT TSV");
     let mut seen = String::new();
     for _ in 0..600 {
         if let Some(t) = select(count.clone()).await {
             seen = t.trim().to_string();
-            if seen == "201\t201" {
+            if seen == "202\t202" {
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert_eq!(seen, "201\t201", "every row once, after ClickHouse came back");
+    assert_eq!(seen, "202\t202", "every row once, after ClickHouse came back");
+    let q = format!("SELECT JSONExtractString(request, 'text') FROM xolotl.exchanges_all WHERE id = '{}' FORMAT TSV", ids[0]);
+    assert_eq!(select(q).await.unwrap(), format!("{}\n", "héllo 漢字 🦎 ".repeat(200)));
+    use sha2::{Digest, Sha256};
+    let sha = |b: &[u8]| hex::encode_upper(Sha256::digest(b));
     let q = format!(
-        "SELECT toUInt8(request_truncated), toUInt8(response_truncated), JSONExtractString(request, 'text') \
-         FROM xolotl.exchanges FINAL WHERE id = '{}' FORMAT TSV",
-        ids[0]
-    );
-    let text = select(q).await.unwrap();
-    assert_eq!(text, format!("0\t0\t{}\n", "héllo 漢字 🦎 ".repeat(200)));
-    // To fit 8 MB, the response was cut and the request kept.
-    let q = format!(
-        "SELECT toUInt8(request_truncated), toUInt8(response_truncated), length(request), length(request) + length(response) <= 8388608 \
-         FROM xolotl.exchanges FINAL WHERE id = '{}' FORMAT TSV",
+        "SELECT length(request), hex(SHA256(request)), hex(SHA256(response)) FROM xolotl.exchanges_all WHERE id = '{}' FORMAT TSV",
         big.id
     );
-    assert_eq!(select(q).await.unwrap(), "0\t1\t5242880\t1\n");
+    let whole = format!("5242880\t{}\t{}\n", sha(big.request.as_bytes()), sha(big.response.as_bytes()));
+    assert_eq!(select(q).await.unwrap(), whole, "the row sent in parts is joined back exactly");
+    let q = format!(
+        "SELECT response_encoding, hex(SHA256(if(response_encoding = 'base64', base64Decode(response), response))) FROM xolotl.exchanges_all WHERE id = '{}' FORMAT TSV",
+        bin.id
+    );
+    assert_eq!(select(q).await.unwrap(), format!("base64\t{}\n", sha(&binary)));
     let errors = select("SELECT count() FROM xolotl.exchanges_errors FORMAT TSV".into()).await.unwrap();
     assert_eq!(errors.trim(), "0");
     exporter.shutdown().await;
@@ -548,11 +547,12 @@ async fn nats_rows_wait_for_stream_repair() {
         if missing {
             s.js.delete_stream(&s.stream).await.unwrap();
         }
-        let exporter = Exporter::new(vec![start(s.cfg(), None).await.unwrap()]);
+        let dir = tempfile::tempdir().unwrap();
+        let exporter = exporter(s.cfg(), dir.path()).await;
         let r = row(&uuid::Uuid::now_v7().to_string());
-        exporter.enqueue_row(r.clone());
+        exporter.enqueue_row(r.clone()).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(exporter.sinks()[0].queued() > 0, "invalid stream must keep rows queued");
+        assert!(exporter.spool().used() > 0, "invalid stream must keep rows in the spool");
         let config = stream::Config {
             name: s.stream.clone(),
             subjects: vec![SUBJECTS.into()],
@@ -564,13 +564,7 @@ async fn nats_rows_wait_for_stream_repair() {
         } else {
             s.js.update_stream(config).await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while exporter.sinks()[0].queued() > 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("repair must resume publishing without restarting xolotl");
+        assert!(drained(&exporter, 15).await, "repair must resume publishing without restarting xolotl");
         let messages = s.messages().await;
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].1, r.id);
@@ -580,7 +574,7 @@ async fn nats_rows_wait_for_stream_repair() {
 }
 
 /// Stop the server before sink initialization, then prove initial retry, first
-/// connection stream validation, queue delivery, and a later reconnect.
+/// connection stream validation, spool delivery, and a later reconnect.
 #[tokio::test]
 #[ignore = "needs a NATS server in docker"]
 async fn nats_initial_outage_preserves_rows_and_later_reconnects() {
@@ -593,22 +587,17 @@ async fn nats_initial_outage_preserves_rows_and_later_reconnects() {
     docker("stop");
     let sink =
         tokio::time::timeout(Duration::from_secs(1), start(s.cfg(), None)).await.expect("offline startup must return promptly").unwrap();
-    let exporter = Exporter::new(vec![sink]);
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = Exporter::new(dir.path(), 1 << 32, vec![sink]).unwrap();
     let mut ids = Vec::new();
     for _ in 0..2 {
         let id = uuid::Uuid::now_v7().to_string();
-        exporter.enqueue_row(row(&id));
+        exporter.enqueue_row(row(&id)).await;
         ids.push(id);
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(exporter.sinks()[0].queued() > 0, "rows wait through each outage");
+        assert!(exporter.spool().used() > 0, "rows wait through each outage");
         docker("start");
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while exporter.sinks()[0].queued() > 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("queue drains after NATS comes back");
+        assert!(drained(&exporter, 30).await, "the spool drains after NATS comes back");
         if ids.len() < 2 {
             docker("stop");
         }

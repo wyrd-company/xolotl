@@ -60,13 +60,55 @@ pub struct ForwardProxyTlsConfig {
 }
 
 /// Copies of LLM exchanges sent elsewhere for analysis.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportConfig {
     /// Each session request and its response as a row in a ClickHouse table.
     pub clickhouse: Option<ClickHouseConfig>,
     /// The same rows, published to a NATS JetStream stream that ClickHouse loads.
     pub nats: Option<NatsConfig>,
+    /// Where exchanges are kept on disk until every destination has stored
+    /// them. Defaults to `export-spool` beside the database. Use persistent
+    /// storage: what waits here survives a restart.
+    pub spool_dir: Option<PathBuf>,
+    /// Megabytes the spool may hold. Once it is full, new requests are
+    /// refused with 503 until the destinations catch up.
+    pub spool_mb: u64,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        Self { clickhouse: None, nats: None, spool_dir: None, spool_mb: 4096 }
+    }
+}
+
+impl ExportConfig {
+    /// The spool directory: `spool_dir`, or `export-spool` beside the database.
+    pub fn spool_dir(&self, database: &Path) -> PathBuf {
+        self.spool_dir.clone().unwrap_or_else(|| database.parent().unwrap_or(Path::new(".")).join("export-spool"))
+    }
+
+    /// Settings that no longer do anything, for a warning at startup.
+    pub fn ignored(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if let Some(c) = &self.clickhouse {
+            if c.max_body_bytes.is_some() {
+                out.push("export.clickhouse.max_body_bytes");
+            }
+            if c.queue_mb.is_some() {
+                out.push("export.clickhouse.queue_mb");
+            }
+        }
+        if let Some(n) = &self.nats {
+            if n.max_body_bytes.is_some() {
+                out.push("export.nats.max_body_bytes");
+            }
+            if n.queue_mb.is_some() {
+                out.push("export.nats.queue_mb");
+            }
+        }
+        out
+    }
 }
 
 /// A NATS JetStream stream. Each row is published to `xolotl.exchanges.<client_id>`.
@@ -86,17 +128,23 @@ pub struct NatsConfig {
     /// Include the request and response bodies. Without them a row holds the
     /// request log fields only.
     pub bodies: bool,
-    /// Longer request and response bodies are cut, and the row says so. A row
-    /// larger than the server's `max_payload` is cut further.
-    pub max_body_bytes: usize,
-    /// Megabytes of rows waiting to be published. Rows wait while NATS is
-    /// unreachable; rows past it are dropped and counted.
-    pub queue_mb: usize,
+    /// The version of the ClickHouse tables that load the stream. 1, the
+    /// default, is the tables of earlier xolotl versions: they would load each
+    /// part of a split row as a whole row and drop the encoding of a base64 body. A row that needs either waits
+    /// in the spool, with an error, until this is 2: the tables of the NATS
+    /// export docs, with the encoding columns, the part table and its views.
+    pub schema: u32,
+    /// Ignored: bodies are never cut. A row larger than a message is sent in parts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<usize>,
+    /// Ignored: rows wait in the export spool (`export.spool_mb`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_mb: Option<usize>,
 }
 
 impl Default for NatsConfig {
     fn default() -> Self {
-        Self { url: String::new(), stream: "XOLOTL".into(), ca_cert: None, bodies: true, max_body_bytes: 4 * 1024 * 1024, queue_mb: 32 }
+        Self { url: String::new(), stream: "XOLOTL".into(), ca_cert: None, bodies: true, schema: 1, max_body_bytes: None, queue_mb: None }
     }
 }
 
@@ -120,14 +168,16 @@ pub struct ClickHouseConfig {
     /// Include the request and response bodies. Without them a row holds the
     /// request log fields only.
     pub bodies: bool,
-    /// Longer request and response bodies are cut, and the row says so.
-    pub max_body_bytes: usize,
+    /// Ignored: bodies are never cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<usize>,
     /// Rows per insert.
     pub batch_rows: usize,
     /// Longest a row waits before it is inserted.
     pub flush_secs: u64,
-    /// Megabytes of rows waiting to be inserted; rows past it are dropped and counted.
-    pub queue_mb: usize,
+    /// Ignored: rows wait in the export spool (`export.spool_mb`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_mb: Option<usize>,
 }
 
 impl Default for ClickHouseConfig {
@@ -141,10 +191,10 @@ impl Default for ClickHouseConfig {
             create_table: true,
             ttl_days: 0,
             bodies: true,
-            max_body_bytes: 4 * 1024 * 1024,
+            max_body_bytes: None,
             batch_rows: 100,
             flush_secs: 5,
-            queue_mb: 256,
+            queue_mb: None,
         }
     }
 }
@@ -906,10 +956,10 @@ impl Config {
             let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             anyhow::ensure!(ident(&ch.database) && ident(&ch.table), "export.clickhouse.database and table must be alphanumeric or '_'");
             anyhow::ensure!(ch.batch_rows >= 1, "export.clickhouse.batch_rows must be >= 1");
-            anyhow::ensure!(ch.queue_mb >= 1, "export.clickhouse.queue_mb must be >= 1");
         }
         if let Some(n) = &self.export.nats {
             anyhow::ensure!(!n.url.trim().is_empty(), "export.nats.url must be set");
+            anyhow::ensure!(matches!(n.schema, 1 | 2), "export.nats.schema must be 1 or 2");
             for server in n.url.split(',') {
                 let url = url::Url::parse(server.trim()).context("export.nats.url: invalid url")?;
                 anyhow::ensure!(matches!(url.scheme(), "nats" | "tls"), "export.nats.url must be nats:// or tls://");
@@ -923,8 +973,8 @@ impl Config {
                 !n.stream.is_empty() && n.stream.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
                 "export.nats.stream must be alphanumeric, '-' or '_'"
             );
-            anyhow::ensure!(n.queue_mb >= 1, "export.nats.queue_mb must be >= 1");
         }
+        anyhow::ensure!(self.export.spool_mb >= 1, "export.spool_mb must be >= 1");
         anyhow::ensure!(self.subscription.max_attempts >= 1, "subscription.max_attempts must be >= 1");
         anyhow::ensure!(matches!(self.telemetry.log_format.as_str(), "pretty" | "json"), "telemetry.log_format must be pretty or json");
         Ok(())
@@ -997,15 +1047,11 @@ mod tests {
     fn nats_export_is_validated() {
         let cfg: Config = toml::from_str("[export.nats]\nurl = \"nats://n1:4222, nats://n2:4222\"\n").unwrap();
         cfg.validate().unwrap();
+        assert!(cfg.export.ignored().is_empty());
+        assert_eq!(cfg.export.spool_mb, 4096);
         let n = cfg.export.nats.unwrap();
-        assert_eq!((n.stream.as_str(), n.bodies, n.queue_mb), ("XOLOTL", true, 32));
-        for bad in [
-            "url = \"\"",
-            "url = \"http://n:4222\"",
-            "url = \"nats://u:p@n:4222\"",
-            "url = \"nats://n:4222\"\nstream = \"a.b\"",
-            "url = \"nats://n:4222\"\nqueue_mb = 0",
-        ] {
+        assert_eq!((n.stream.as_str(), n.bodies, n.queue_mb), ("XOLOTL", true, None));
+        for bad in ["url = \"\"", "url = \"http://n:4222\"", "url = \"nats://u:p@n:4222\"", "url = \"nats://n:4222\"\nstream = \"a.b\""] {
             let cfg: Config = toml::from_str(&format!("[export.nats]\n{bad}\n")).unwrap();
             assert!(cfg.validate().is_err(), "{bad}");
         }

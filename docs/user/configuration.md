@@ -151,10 +151,25 @@ metrics_interval_secs = 30
 
 See [Telemetry](telemetry.md).
 
+## `[export]`
+
+With either destination below, every exchange is written to a spool on disk
+before any of it moves on, and kept there until each destination has stored
+it. Nothing is cut or dropped; when the spool can't keep an exchange, the
+request is refused with `503`.
+
+```toml
+[export]
+spool_dir = "/data/export-spool"   # default: export-spool beside the database
+spool_mb = 4096                    # once full, new requests are refused with 503
+```
+
+See [The spool](clickhouse-export.md#the-spool).
+
 ## `[export.clickhouse]`
 
-Copies each session's requests and responses to a ClickHouse table. Off
-without this section.
+Copies each request to an account, and its response, to a ClickHouse table.
+Off without this section.
 
 ```toml
 [export.clickhouse]
@@ -169,12 +184,13 @@ See [ClickHouse export](clickhouse-export.md) for every setting and the table.
 ## `[export.nats]`
 
 Publishes the same rows to a NATS JetStream stream, which ClickHouse loads.
-Off without this section. Xolotl stops at startup when the stream is missing.
+Off without this section. While the stream is missing, rows wait in the spool.
 
 ```toml
 [export.nats]
 url = "nats://nats:4222"
 stream = "XOLOTL"
+schema = 2               # once ClickHouse has this version's tables
 ```
 
 See [NATS export](nats-export.md) for every setting, the stream and the tables.

@@ -37,6 +37,7 @@ use tracing::{Instrument, info};
 use super::capture::{Admission, CaptureSink, Direction, Head, Tap, is_model_request};
 use super::destination::{Destination, Dialer};
 use super::{Client, PHASE_TIMEOUT, allowed_client, tunnel};
+use crate::export::spool::Gate;
 use crate::keys::KeyManager;
 
 /// How long requests in flight get once the connection stops taking new ones.
@@ -176,7 +177,18 @@ impl Intercepted {
                     path: path.clone(),
                     trace_id: crate::telemetry::current_trace_id().unwrap_or_default(),
                 };
-                let tap = Tap::admit(sink.clone(), admission, interceptor.max_decoded, interceptor.requests.clone());
+                let tap = match Tap::admit(sink.clone(), admission, interceptor.max_decoded, interceptor.requests.clone()) {
+                    Ok(tap) => tap,
+                    Err(reason) => {
+                        // Nothing has been forwarded: refuse rather than lose the exchange.
+                        self.count(StatusCode::SERVICE_UNAVAILABLE.as_u16());
+                        return google_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "UNAVAILABLE",
+                            &format!("xolotl can't keep this exchange for export: {reason}"),
+                        );
+                    }
+                };
                 tap.head(Direction::Request, Head::new(None, request.headers()));
                 Some(tap)
             }
@@ -399,13 +411,15 @@ struct ForwardBody {
     direction: Direction,
     /// The longest wait for a frame, and its timer.
     idle: Option<(Duration, Pin<Box<Sleep>>)>,
+    /// The frame being spooled: it moves on once the export has it.
+    gate: Gate<Frame<Bytes>>,
     ended: bool,
 }
 
 impl ForwardBody {
     fn new(inner: Incoming, tap: Option<Tap>, direction: Direction, idle: Option<Duration>) -> Self {
         let idle = idle.map(|idle| (idle, Box::pin(tokio::time::sleep(idle))));
-        Self { inner, tap, direction, idle, ended: false }
+        Self { inner, tap, direction, idle, gate: Gate::default(), ended: false }
     }
 
     fn end(&mut self, error: Option<String>) {
@@ -428,10 +442,34 @@ impl Body for ForwardBody {
         if this.ended {
             return Poll::Ready(None);
         }
+        if this.gate.is_holding() {
+            return match ready!(this.gate.poll_release(cx)) {
+                Some((Ok(()), frame)) => {
+                    if let (Some(tap), Some(data)) = (&this.tap, frame.data_ref()) {
+                        tap.frame(this.direction, data);
+                    }
+                    Poll::Ready(Some(Ok(frame)))
+                }
+                Some((Err(error), _)) => {
+                    let reason = format!("export spool failed: {error}");
+                    this.end(Some(format!("proxy_error: {reason}")));
+                    Poll::Ready(Some(Err(reason.into())))
+                }
+                None => Poll::Ready(None),
+            };
+        }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some((idle, timer)) = &mut this.idle {
                     timer.as_mut().reset(Instant::now() + *idle);
+                }
+                let write = match (&this.tap, frame.data_ref()) {
+                    (Some(tap), Some(data)) if !data.is_empty() => tap.spool(this.direction, data.clone()),
+                    _ => None,
+                };
+                if let Some(write) = write {
+                    this.gate.hold(write, frame);
+                    return Pin::new(this).poll_frame(cx);
                 }
                 if let (Some(tap), Some(data)) = (&this.tap, frame.data_ref()) {
                     tap.frame(this.direction, data);

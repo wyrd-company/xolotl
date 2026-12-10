@@ -20,9 +20,11 @@ tables: this page gives the commands, and you run them once.
 ## How it works
 
 1. Xolotl publishes each row as one JSON message to
-   `xolotl.exchanges.<client_id>`, and waits until the stream has stored it.
-   The message ID (`Nats-Msg-Id`) is the row's `id`, so a publish that xolotl
-   retries after a lost acknowledgement is dropped by the stream.
+   `xolotl.exchanges.<client_id>`, or as several parts when it is larger than
+   a message, and waits until the stream has stored each. Until then the row
+   waits in xolotl's spool on disk. The message ID (`Nats-Msg-Id`) is the
+   row's `id`, so a publish that xolotl retries after a lost acknowledgement
+   is dropped by the stream.
 2. ClickHouse reads the stream through a durable pull consumer, and
    acknowledges each message after it has inserted it. Delivery is
    at-least-once. The target table is a `ReplacingMergeTree` with `id` in its
@@ -46,13 +48,14 @@ Needs:
 ### NATS server
 
 Messages carry the request and response bodies, and real rows reach several
-megabytes. The server default `max_payload` is 1 MB. Set it to 8 MB:
+megabytes. The server default `max_payload` is 1 MB. Set it to 8 MB, so that
+few rows need parts, and sync the stream to disk as it is written:
 
 ```text
 max_payload: 8MB
 jetstream {
   store_dir: /data/jetstream
-  # sync_interval: always   # see "Durability" below
+  sync_interval: always    # see "Durability" below
 }
 ```
 
@@ -71,8 +74,9 @@ seconds); 2 minutes is the NATS default. Use `--replicas 3` on a cluster.
 
 ### ClickHouse tables
 
-The target table, the NATS engine table that reads the consumer, and the views
-that move rows from one to the other:
+The target table, a table for rows too large for one message, the NATS engine
+table that reads the consumer, the views that move rows from one to the others,
+and the view `exchanges_all` that holds every row whole. Query `exchanges_all`:
 
 ```sql
 CREATE TABLE xolotl.exchanges (
@@ -104,15 +108,57 @@ CREATE TABLE xolotl.exchanges (
     stop_reason LowCardinality(String),
     error String,
     request String CODEC(ZSTD(3)),
-    request_truncated Bool,
+    request_encoding LowCardinality(String),
     response String CODEC(ZSTD(3)),
-    response_truncated Bool,
+    response_encoding LowCardinality(String),
     output String CODEC(ZSTD(3)),
     output_text String CODEC(ZSTD(3))
 )
 ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(started_at)
 ORDER BY (client_id, session_key, started_at, id);
+
+-- A row larger than a message arrives as parts, kept here until a query joins them.
+CREATE TABLE xolotl.exchange_parts (
+    id UUID,
+    started_at DateTime64(3, 'UTC'),
+    finished_at DateTime64(3, 'UTC'),
+    trace_id String,
+    client_id LowCardinality(String),
+    session_key String,
+    session_source LowCardinality(String),
+    provider LowCardinality(String),
+    account_id LowCardinality(String),
+    account_kind LowCardinality(String),
+    model LowCardinality(String),
+    upstream_model LowCardinality(String),
+    client_endpoint LowCardinality(String),
+    endpoint LowCardinality(String),
+    status UInt16,
+    latency_ms UInt64,
+    streamed Bool,
+    input_tokens Nullable(Int64),
+    output_tokens Nullable(Int64),
+    cached_tokens Nullable(Int64),
+    cache_write_tokens Nullable(Int64),
+    context_tokens Nullable(Int64),
+    context_window Nullable(Int64),
+    cost Nullable(Float64),
+    tool_calls Array(LowCardinality(String)),
+    stop_reason LowCardinality(String),
+    error String,
+    request String CODEC(ZSTD(3)),
+    request_encoding LowCardinality(String),
+    response String CODEC(ZSTD(3)),
+    response_encoding LowCardinality(String),
+    output String CODEC(ZSTD(3)),
+    output_text String CODEC(ZSTD(3)),
+    part UInt32,
+    parts UInt32
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(started_at)
+ORDER BY (id, parts, part);
 
 CREATE TABLE xolotl.exchanges_queue (
     id UUID,
@@ -143,11 +189,13 @@ CREATE TABLE xolotl.exchanges_queue (
     stop_reason String,
     error String,
     request String,
-    request_truncated Bool,
+    request_encoding String,
     response String,
-    response_truncated Bool,
+    response_encoding String,
     output String,
-    output_text String
+    output_text String,
+    part UInt32,
+    parts UInt32
 )
 ENGINE = NATS SETTINGS
     nats_url = 'nats:4222',
@@ -160,7 +208,53 @@ ENGINE = NATS SETTINGS
     nats_handle_error_mode = 'stream';
 
 CREATE MATERIALIZED VIEW xolotl.exchanges_mv TO xolotl.exchanges AS
-SELECT * FROM xolotl.exchanges_queue WHERE _error IS NULL;
+SELECT * EXCEPT (part, parts) FROM xolotl.exchanges_queue WHERE _error IS NULL AND parts = 0;
+
+CREATE MATERIALIZED VIEW xolotl.exchange_parts_mv TO xolotl.exchange_parts AS
+SELECT * FROM xolotl.exchanges_queue WHERE _error IS NULL AND parts > 0;
+
+-- Every row, whole: the rows that fit a message, and the rows joined from their parts.
+CREATE VIEW xolotl.exchanges_all AS
+SELECT * FROM xolotl.exchanges FINAL
+UNION ALL
+SELECT
+    id,
+    any(started_at) AS started_at,
+    any(finished_at) AS finished_at,
+    any(trace_id) AS trace_id,
+    any(client_id) AS client_id,
+    any(session_key) AS session_key,
+    any(session_source) AS session_source,
+    any(provider) AS provider,
+    any(account_id) AS account_id,
+    any(account_kind) AS account_kind,
+    any(model) AS model,
+    any(upstream_model) AS upstream_model,
+    any(client_endpoint) AS client_endpoint,
+    any(endpoint) AS endpoint,
+    any(status) AS status,
+    any(latency_ms) AS latency_ms,
+    any(streamed) AS streamed,
+    any(input_tokens) AS input_tokens,
+    any(output_tokens) AS output_tokens,
+    any(cached_tokens) AS cached_tokens,
+    any(cache_write_tokens) AS cache_write_tokens,
+    any(context_tokens) AS context_tokens,
+    any(context_window) AS context_window,
+    any(cost) AS cost,
+    any(tool_calls) AS tool_calls,
+    any(stop_reason) AS stop_reason,
+    any(error) AS error,
+    arrayStringConcat(arraySort((s, p) -> p, groupArray(request), groupArray(part))) AS request,
+    any(request_encoding) AS request_encoding,
+    arrayStringConcat(arraySort((s, p) -> p, groupArray(response), groupArray(part))) AS response,
+    any(response_encoding) AS response_encoding,
+    arrayStringConcat(arraySort((s, p) -> p, groupArray(output), groupArray(part))) AS output,
+    arrayStringConcat(arraySort((s, p) -> p, groupArray(output_text), groupArray(part))) AS output_text
+FROM xolotl.exchange_parts FINAL
+GROUP BY id, parts
+HAVING count() = parts
+LIMIT 1 BY id;
 
 -- Messages that don't parse are acknowledged and kept here, instead of being
 -- delivered again forever.
@@ -183,7 +277,14 @@ The NATS engine's `_error` is `Nullable(String)`, unlike the Kafka engine's
 the view drops them all, and the engine still acknowledges them.
 
 To add a TTL, add `TTL toDateTime(started_at) + INTERVAL 30 DAY` to the target
-table.
+table and the part table.
+
+A row larger than the largest message arrives as several messages, each with a
+slice of the bodies and its `part` and `parts`. The part table keeps them, and
+`exchanges_all` joins them back once they have all arrived. A whole row has no
+`part`, so `parts` is 0 for it. When the message limit changed while a row was
+being sent, the row can arrive split two ways, with a different `parts`:
+`exchanges_all` joins a split only once it is complete, and takes one.
 
 When NATS needs credentials, add `nats_username` and `nats_password`, or
 `nats_credential_file`, to the engine settings, and `nats_secure = 1` for TLS.
@@ -206,45 +307,65 @@ url = "nats://nats:4222"         # tls:// requires TLS. Several servers: comma-s
 stream = "XOLOTL"                # must exist, with subjects covering xolotl.exchanges.>
 # ca_cert = "/etc/xolotl/nats-ca.pem"  # PEM CA bundle for a server with a private CA
 bodies = true                    # false: no request, response or output
-max_body_bytes = 4194304         # longer bodies are cut, and the row says so
-queue_mb = 32                    # rows waiting while NATS is unreachable; rows past this are dropped
+schema = 2                       # the tables above; 1 for tables made by an earlier version
+
+[export]
+# spool_dir = "/data/export-spool"   # default: export-spool beside the database
+spool_mb = 4096                  # once full, new requests are refused with 503
 ```
+
+Set `schema = 2` once the tables above exist. The default, 1, is for tables
+made by an earlier version: they would load each part of a split row as if it
+were a whole row, and keep only one of them, and they drop the
+`request_encoding` and `response_encoding` that tell a base64 body from text.
+With `schema = 1`, a row that is too large for one message or has a base64
+body waits in xolotl's spool, and the rows behind it with it, and xolotl logs
+an error saying what to do.
+`max_body_bytes` and `queue_mb` are no longer used: xolotl logs a warning and
+ignores them.
 
 At startup xolotl validates the server URL, the CA file's presence and the
 vault credentials' format. An error in these local inputs stops startup.
 If NATS is unreachable, xolotl serves proxy and admin requests, logs a warning,
-and retries the connection while rows wait in its memory queue.
+and retries the connection while rows wait in its spool.
 
 After connecting, xolotl checks that the stream exists and that its subjects
-cover `xolotl.exchanges.>`, even when there are no queued rows. A missing stream
-or wrong subjects produces an error log. Rows stay queued while xolotl retries
-the check; fix the stream to resume publishing without restarting xolotl.
+cover `xolotl.exchanges.>`, even when no rows wait. A missing stream or wrong
+subjects produces an error log. Rows wait in the spool while xolotl retries the
+check; fix the stream to resume publishing without restarting xolotl.
 
-You can keep `[export.clickhouse]` too. Each destination then has its own
-queue, and gets the bodies its own `bodies` and `max_body_bytes` allow.
+You can keep `[export.clickhouse]` too. Each destination then gets every
+exchange, with the bodies its own `bodies` allows, and the spool keeps an
+exchange until both have it.
 
 ## Delivery
 
 - **ClickHouse down.** Rows wait in the stream, up to its `max-bytes` and
   `max-age`. ClickHouse inserts them when it is back, with no xolotl restart.
-- **NATS down.** Rows wait in xolotl's queue, in memory, up to `queue_mb`.
+- **NATS down.** Rows wait in xolotl's spool on disk, through a xolotl restart
+  too, as the [ClickHouse export](clickhouse-export.md#the-spool) describes.
   Xolotl retries the oldest row until NATS takes it, waiting up to 10 seconds
-  between tries, and then publishes the rest. Only when the queue is full are
-  new rows dropped. A xolotl restart loses what is queued, after up to 10
-  seconds spent publishing it.
+  between tries, and then publishes the rest. When the spool is full, xolotl
+  refuses new requests with `503` until NATS is back.
 - **A row too large for a message.** The largest message is the server's
-  `max_payload`, or the stream's `max-msg-size` when that is smaller. Xolotl
-  cuts the row's `response`, then its `request`, until the row fits, and sets
-  `response_truncated` or `request_truncated`. A row that doesn't fit even
-  without them, for example because of a very long `output`, is refused.
+  `max_payload`, or the stream's `max-msg-size` when that is smaller. With
+  `schema = 2`, xolotl sends the row in parts, and `exchanges_all` joins them
+  back. A row whose fields other than the bodies and the assembled output are
+  larger than a message waits in the spool, with an error, until you raise the
+  limits.
+- **Retries.** A message's ID (`Nats-Msg-Id`) is the row's `id`, or
+  `<id>.<parts>.<part>` for a part, so the stream drops a publish that xolotl
+  retries within its duplicate window. A part's bytes depend only on the row
+  and `parts`, so an ID never names two different slices. A row published
+  again later, for example after a restart, is merged by the tables'
+  `ReplacingMergeTree`. Give every server of a cluster the same `max_payload`:
+  a row stored whole by one server, whose acknowledgement was lost, and sent
+  again in parts to a server with a smaller limit, appears twice in
+  `exchanges_all`, with the same `id`.
 
-`xolotl.export.rows` with `sink = nats` counts rows by `outcome`:
-
-| Outcome | Meaning |
-| --- | --- |
-| `published` | The stream stored the row |
-| `dropped` | The queue was full |
-| `refused` | The row is too large for the stream, even without its bodies |
+`xolotl.export.rows` with `sink = nats` counts rows by `outcome`: `published`,
+once the stream has stored the row and every part of it. With `sink = spool`,
+`refused` counts requests refused because the spool was full or failed.
 
 `xolotl.export.connected` with `sink = nats` is 0 before a connection and while
 disconnected, and 1 while connected to NATS. It reports connectivity; the stream
@@ -263,8 +384,9 @@ Rows measured 50–150 KB with bodies. For example, 50 rows a second for a
 2-hour window at 100 KB is about 36 GB; set 50 GB. With `--discard old`, a full
 stream deletes its oldest rows to take new ones.
 
-`queue_mb` bounds the rows held in memory while NATS restarts. 32 MiB holds
-roughly 200–600 rows.
+`export.spool_mb` bounds the rows xolotl holds while NATS is down. Size it as
+`max-bytes`, for the longest NATS outage you want to ride out without refusing
+requests.
 
 ### Permissions
 
@@ -301,7 +423,7 @@ ClickHouse:
 
 ```sql
 SELECT toStartOfHour(started_at) AS hour, uniqExact(id) AS rows
-FROM xolotl.exchanges
+FROM xolotl.exchanges_all
 WHERE started_at > now() - INTERVAL 1 DAY
 GROUP BY hour ORDER BY hour;
 ```
@@ -312,7 +434,7 @@ Also check that `xolotl.exchanges_errors` stays empty.
 
 Delivery is at-least-once, so a row can be inserted twice, for example after
 ClickHouse is killed while it inserts. `ReplacingMergeTree` merges them in the
-background. For exact counts, use `FINAL` or `uniqExact(id)`.
+background. `exchanges_all` reads both tables with `FINAL`.
 
 ### Changing the table
 
@@ -335,6 +457,21 @@ ALTER TABLE xolotl.exchanges ADD COLUMN IF NOT EXISTS account_kind LowCardinalit
 In step 3, the queue table has `account_kind String` after `account_id`, as in
 [ClickHouse tables](#clickhouse-tables).
 
+Tables made for a version before the lossless export have neither the encoding
+columns nor the part table. Keep `schema = 1`, the default, until they do. Then, with the
+steps above, in step 2:
+
+```sql
+ALTER TABLE xolotl.exchanges ADD COLUMN IF NOT EXISTS request_encoding LowCardinality(String) AFTER request;
+ALTER TABLE xolotl.exchanges ADD COLUMN IF NOT EXISTS response_encoding LowCardinality(String) AFTER response;
+```
+
+and in step 3 create the queue table, the part table, the views and
+`exchanges_all` as in [ClickHouse tables](#clickhouse-tables). The old
+`request_truncated` and `response_truncated` columns can stay; they are false
+for new rows. Then set `schema = 2` and restart xolotl. A row that waited for
+it is published then.
+
 ### Replay
 
 To load rows again, for example after a wrong view:
@@ -348,12 +485,10 @@ To load rows again, for example after a wrong view:
 
 ### Durability
 
-JetStream writes to disk every 2 minutes by default. On a single server, a
-power loss or kernel crash (not a process crash) can lose up to the last 2
-minutes of rows that it had acknowledged. Replicas on a cluster cover this. On
-a single server, set `jetstream { sync_interval: always }` if that matters. Its
+Xolotl deletes a row from its spool once JetStream has acknowledged it, so its
+guarantee ends there. JetStream writes to disk every 2 minutes by default: on a
+single server, a power loss or kernel crash (not a process crash) can lose up
+to the last 2 minutes of rows it had acknowledged. Replicas on a cluster cover
+this. On a single server, set `jetstream { sync_interval: always }`; its
 throughput cost has not been measured. ClickHouse's equivalent is
-`fsync_after_insert = 1` on the target table.
-
-On a single server, a NATS restart is the outage that matters: rows wait only
-in xolotl's queue while it lasts.
+`fsync_after_insert = 1` on the target and part tables.

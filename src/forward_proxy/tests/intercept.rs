@@ -160,33 +160,53 @@ fn recording(seen: Arc<Mutex<Vec<Seen>>>) -> Handler {
     })
 }
 
-/// A capture sink that sends each [`Forwarded`] to the test, or panics.
+#[derive(Debug)]
+/// A captured request as the test sees it: what was submitted, and the
+/// bytes of each body the sink was given to spool.
+struct Captured {
+    forwarded: Forwarded,
+    request_bytes: Vec<u8>,
+    response_bytes: Vec<u8>,
+}
+
+impl std::ops::Deref for Captured {
+    type Target = Forwarded;
+    fn deref(&self) -> &Forwarded {
+        &self.forwarded
+    }
+}
+
+/// A capture sink that sends each capture to the test, or panics.
 struct TestSink {
-    limit: Option<usize>,
-    tx: mpsc::UnboundedSender<Forwarded>,
+    tx: mpsc::UnboundedSender<Captured>,
     holds: Arc<AtomicUsize>,
     panic: bool,
 }
 
 impl TestSink {
-    fn new(limit: Option<usize>, panic: bool) -> (Arc<Self>, mpsc::UnboundedReceiver<Forwarded>) {
+    fn new(panic: bool) -> (Arc<Self>, mpsc::UnboundedReceiver<Captured>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Arc::new(Self { limit, tx, holds: Default::default(), panic }), rx)
+        (Arc::new(Self { tx, holds: Default::default(), panic }), rx)
     }
 }
 
 impl CaptureSink for TestSink {
-    fn body_limit(&self) -> Option<usize> {
-        self.limit
-    }
-
-    fn hold(self: Arc<Self>) -> CaptureHold {
+    fn hold(self: Arc<Self>, _: &str, _: &str, _: &str, _: &str) -> Result<CaptureHold, String> {
         self.holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (tx, panic) = (self.tx.clone(), self.panic);
-        CaptureHold::new(move |forwarded| {
-            assert!(!panic, "the capture consumer failed");
-            tx.send(forwarded).unwrap();
-        })
+        let bodies: Arc<Mutex<[Vec<u8>; 2]>> = Default::default();
+        let spooled = bodies.clone();
+        Ok(CaptureHold::new(
+            move |request, data: bytes::Bytes| {
+                spooled.lock().unwrap()[usize::from(!request)].extend_from_slice(&data);
+                Some(Box::pin(async { Ok(()) }) as crate::export::spool::WriteFuture)
+            },
+            move |forwarded| {
+                assert!(!panic, "the capture consumer failed");
+                let [request_bytes, response_bytes] = std::mem::take(&mut *bodies.lock().unwrap());
+                tx.send(Captured { forwarded, request_bytes, response_bytes }).unwrap();
+            },
+        ))
     }
 }
 
@@ -247,7 +267,7 @@ fn model_request(client: &reqwest::Client) -> reqwest::RequestBuilder {
         .body(REQUEST_BODY)
 }
 
-async fn next_capture(rx: &mut mpsc::UnboundedReceiver<Forwarded>) -> Forwarded {
+async fn next_capture(rx: &mut mpsc::UnboundedReceiver<Captured>) -> Captured {
     timeout(TEST_TIMEOUT, rx.recv()).await.expect("a captured request").unwrap()
 }
 
@@ -257,7 +277,7 @@ async fn intercepts_a_capture_host_and_forwards_unchanged() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let alpn: &[&[u8]] = if http1 { &[b"http/1.1"] } else { &[b"h2", b"http/1.1"] };
         let origin = Origin::start(alpn, recording(seen.clone())).await;
-        let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+        let (sink, mut rows) = TestSink::new(false);
         let s = setup(&origin, Some(sink.clone()), TEST_TIMEOUT).await;
         // The client trusts the test PKI, not the origin's CA: the certificate it sees is xolotl's.
         let client = client(&s.proxy, &s.key, &[&s.pki.root], http1);
@@ -313,9 +333,9 @@ async fn intercepts_a_capture_host_and_forwards_unchanged() {
         assert_eq!((row.status, row.error.as_deref()), (200, None));
         assert!(row.started_at <= chrono::Utc::now() && row.latency_ms < TEST_TIMEOUT.as_millis() as u64);
         assert!(row.trace_id.is_empty() || row.trace_id.len() == 32, "{}", row.trace_id);
-        assert_eq!(row.request.bytes, REQUEST_BODY.as_bytes());
-        assert_eq!(row.response.bytes, SSE_BODY.as_bytes());
-        assert!(row.response.sse && !row.request.truncated && !row.response.truncated);
+        assert_eq!(row.request_bytes, REQUEST_BODY.as_bytes());
+        assert_eq!(row.response_bytes, SSE_BODY.as_bytes());
+        assert!(row.response.sse);
         assert_eq!(row.observed.model.as_deref(), Some("gemini-3-pro"));
         assert_eq!(row.observed.session_key, Some(SessionId::sent("cloud-code", "sess-1").key));
         assert_eq!(row.observed.usage, crate::proxy::TokenUsage { input: Some(10), output: Some(5), cached: Some(4), cache_write: None });
@@ -344,7 +364,7 @@ async fn an_http1_client_reaches_an_h2_upstream_with_its_host_as_the_authority()
     // agy speaks HTTP/1.1 to the proxy, and the capture host answers over HTTP/2.
     let seen = Arc::new(Mutex::new(Vec::new()));
     let origin = Origin::start_refusing(&[b"h2", b"http/1.1"], recording(seen.clone()), resets_host_over_h2).await;
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let s = setup(&origin, Some(sink), TEST_TIMEOUT).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], true);
 
@@ -378,8 +398,10 @@ async fn an_http1_client_reaches_an_h2_upstream_with_its_host_as_the_authority()
 async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     let clickhouse = wiremock::MockServer::start().await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).expect(1).mount(&clickhouse).await;
+    crate::export::testing::clickhouse_columns(&clickhouse).await;
     let cfg = crate::config::ClickHouseConfig { url: clickhouse.uri(), create_table: false, flush_secs: 3600, ..Default::default() };
-    let export = Exporter::new(vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]);
+    let spool = tempfile::tempdir().unwrap();
+    let export = Exporter::new(spool.path(), 1 << 30, vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let origin = Origin::start(&[b"h2", b"http/1.1"], recording(seen.clone())).await;
     let s = setup(&origin, Some(export.clone()), TEST_TIMEOUT).await;
@@ -401,7 +423,13 @@ async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     s.proxy.stop().await;
     export.shutdown().await;
 
-    let inserts = clickhouse.received_requests().await.unwrap();
+    let inserts: Vec<_> = clickhouse
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.query_pairs().any(|(k, v)| k == "query" && v.starts_with("INSERT")))
+        .collect();
     assert_eq!(inserts.len(), 1);
     let insert = &inserts[0];
     assert!(insert.url.query_pairs().any(|(key, value)| key == "query" && value.ends_with("FORMAT JSONEachRow")));
@@ -418,7 +446,7 @@ async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     assert_eq!((row.session_source.as_str(), row.session_key), ("cloud-code", SessionId::sent("cloud-code", "sess-1").key));
     assert_eq!((row.input_tokens, row.output_tokens, row.cached_tokens), (Some(10), Some(5), Some(4)));
     assert_eq!((row.request.as_str(), row.response.as_str()), (REQUEST_BODY, SSE_BODY));
-    assert!(row.streamed && !row.request_truncated && !row.response_truncated && row.error.is_empty());
+    assert!(row.streamed && row.error.is_empty());
     assert_eq!((row.output_text.as_str(), row.stop_reason.as_str()), ("PONG", "tool_use"));
     assert_eq!(row.tool_calls, ["read_file"]);
     let seen = seen.lock().unwrap();
@@ -455,7 +483,7 @@ async fn streamed_chunks_reach_the_client_as_they_arrive() {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let handler = two_chunks(release_rx);
     let origin = Origin::start(&[b"h2", b"http/1.1"], handler).await;
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let s = setup(&origin, Some(sink), TEST_TIMEOUT).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
     let mut response = model_request(&client).send().await.unwrap();
@@ -467,7 +495,7 @@ async fn streamed_chunks_reach_the_client_as_they_arrive() {
     while let Some(rest) = response.chunk().await.unwrap() {
         assert!(rest.is_empty(), "{rest:?}");
     }
-    assert_eq!(next_capture(&mut rows).await.response.bytes, b"data: {\"n\":1}\n\ndata: {\"n\":2}\n\n");
+    assert_eq!(next_capture(&mut rows).await.response_bytes, b"data: {\"n\":1}\n\ndata: {\"n\":2}\n\n");
     s.proxy.stop().await;
 }
 
@@ -487,10 +515,12 @@ async fn failed_export_does_not_interrupt_the_next_live_stream() {
     let refused = tokio::net::TcpSocket::new_v4().unwrap();
     refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let nats = crate::config::NatsConfig { url: format!("nats://{}", refused.local_addr().unwrap()), ..Default::default() };
-    let export = Exporter::new(vec![
-        crate::export::clickhouse::start(cfg, None, None).unwrap(),
-        crate::export::nats::start(nats, None).await.unwrap(),
-    ]);
+    let export = Exporter::new(
+        &crate::export::testing::spool(),
+        1 << 30,
+        vec![crate::export::clickhouse::start(cfg, None, None).unwrap(), crate::export::nats::start(nats, None).await.unwrap()],
+    )
+    .unwrap();
     let (release, wait) = oneshot::channel();
     let streaming = two_chunks(wait);
     let origin = Origin::start(
@@ -513,7 +543,7 @@ async fn failed_export_does_not_interrupt_the_next_live_stream() {
     let prime = client.post(format!("https://{CAPTURE}{MODEL_PATH}?prime=1")).body(REQUEST_BODY).send().await.unwrap();
     assert_eq!(prime.text().await.unwrap(), SSE_BODY);
     timeout(TEST_TIMEOUT, observed.recv()).await.unwrap().unwrap();
-    assert!(export.sinks()[1].queued() > 0, "the disconnected NATS destination holds the earlier row");
+    assert!(export.spool().ready("nats").unwrap().len() == 1, "the disconnected NATS destination holds the earlier row");
 
     release.send(()).unwrap();
     assert_eq!(live.bytes().await.unwrap(), "data: {\"n\":2}\n\n");
@@ -524,7 +554,7 @@ async fn failed_export_does_not_interrupt_the_next_live_stream() {
 async fn an_upstream_that_fails_validation_fails_the_request() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let origin = Origin::start(&[b"h2", b"http/1.1"], recording(seen.clone())).await;
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     // The upstream verifier trusts a third CA, not the origin's.
     let s = setup_with(&origin, Some(sink), TEST_TIMEOUT, ca("untrusted test CA").der().clone()).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
@@ -539,7 +569,7 @@ async fn an_upstream_that_fails_validation_fails_the_request() {
     assert_eq!(origin.handshakes.load(std::sync::atomic::Ordering::SeqCst), 0);
     let row = next_capture(&mut rows).await;
     assert_eq!(row.status, 502);
-    assert!(row.error.unwrap().starts_with("proxy_error: can't reach the upstream"));
+    assert!(row.error.clone().unwrap().starts_with("proxy_error: can't reach the upstream"));
     s.proxy.stop().await;
 }
 
@@ -547,7 +577,7 @@ async fn an_upstream_that_fails_validation_fails_the_request() {
 async fn a_failing_capture_consumer_leaves_the_request_working() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let origin = Origin::start(&[b"h2", b"http/1.1"], recording(seen.clone())).await;
-    let (sink, _rows) = TestSink::new(Some(1 << 20), true);
+    let (sink, _rows) = TestSink::new(true);
     let s = setup(&origin, Some(sink.clone()), TEST_TIMEOUT).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
     for _ in 0..3 {
@@ -568,7 +598,7 @@ async fn a_name_outside_the_pki_role_is_tunneled_not_intercepted() {
     let key = h.key(egress_policy()).await;
     // The role signs only another name, so the capture host gets no certificate.
     let pki = TestPki::start(&["other.example"], &["other.example"]).await;
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
     let interception = Interception {
         capture_hosts: vec![CAPTURE.into()],
@@ -670,7 +700,7 @@ async fn an_upgrade_is_joined_as_a_tunnel() {
         })
     });
     let origin = Origin::start(&[b"h2", b"http/1.1"], handler).await;
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let s = setup(&origin, Some(sink), TEST_TIMEOUT).await;
     let mut stream = s.proxy.stream().await;
     stream.write_all(connect_request(&format!("{CAPTURE}:443"), &s.key).as_bytes()).await.unwrap();
@@ -762,7 +792,7 @@ async fn misbehaving_origin() -> Origin {
 #[tokio::test]
 async fn each_failure_gives_its_answer_and_its_row() {
     let origin = misbehaving_origin().await;
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let s = setup(&origin, Some(sink), Duration::from_secs(1)).await;
     for http1 in [false, true] {
         let client = client(&s.proxy, &s.key, &[&s.pki.root], http1);
@@ -790,7 +820,7 @@ async fn each_failure_gives_its_answer_and_its_row() {
         assert_eq!(body["error"]["status"], "DEADLINE_EXCEEDED");
         let row = next_capture(&mut rows).await;
         assert_eq!(row.status, 504);
-        assert!(row.error.unwrap().contains("no response headers within 1 s"));
+        assert!(row.error.clone().unwrap().contains("no response headers within 1 s"));
 
         for (case, error) in [("cut", "proxy_error: upstream read failed"), ("stall", "proxy_error: no data from the upstream for 1 s")] {
             let response = call(case).await.unwrap();
@@ -799,7 +829,7 @@ async fn each_failure_gives_its_answer_and_its_row() {
             let row = next_capture(&mut rows).await;
             assert_eq!(row.status, 200, "{case}");
             assert!(row.error.as_deref().unwrap().starts_with(error), "{case}: {:?}", row.error);
-            assert_eq!(row.response.bytes, b"{\"a\":", "{case}: the partial copy");
+            assert_eq!(row.response_bytes, b"{\"a\":", "{case}: the partial copy");
         }
 
         // The client goes away after the status.
@@ -817,7 +847,7 @@ async fn each_failure_gives_its_answer_and_its_row() {
 async fn shutdown_lets_a_request_in_flight_finish() {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let origin = Origin::start(&[b"h2", b"http/1.1"], two_chunks(release_rx)).await;
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let s = setup(&origin, Some(sink), TEST_TIMEOUT).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
     let mut response = model_request(&client).send().await.unwrap();
@@ -827,7 +857,7 @@ async fn shutdown_lets_a_request_in_flight_finish() {
     release_tx.send(()).unwrap();
     assert_eq!(timeout(TEST_TIMEOUT, response.chunk()).await.unwrap().unwrap().as_deref(), Some(&b"data: {\"n\":2}\n\n"[..]));
     let row = next_capture(&mut rows).await;
-    assert_eq!((row.status, row.error), (200, None));
+    assert_eq!((row.status, row.error.clone()), (200, None));
     timeout(TEST_TIMEOUT, s.proxy.task).await.unwrap().unwrap().unwrap();
     // The listener has stopped.
     assert!(model_request(&client).send().await.is_err());
@@ -871,7 +901,7 @@ async fn each_upstream_connection_checks_the_address_again() {
     let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
     // The CONNECT sees a public address; the upstream connection's own lookup sees a private one.
     dialer.capture_answers.lock().unwrap().extend([vec![PUBLIC.parse().unwrap()], vec!["10.0.0.1:443".parse().unwrap()]]);
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let s = setup_dialer(dialer.clone(), Some(sink), TEST_TIMEOUT, origin.ca.clone(), vec![]).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
     let response = model_request(&client).send().await.unwrap();
@@ -889,7 +919,7 @@ async fn a_capture_host_on_another_port_is_tunneled() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let origin = Origin::start(&[b"h2", b"http/1.1"], recording(seen.clone())).await;
     let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
-    let (sink, mut rows) = TestSink::new(Some(1 << 20), false);
+    let (sink, mut rows) = TestSink::new(false);
     let s = setup_dialer(dialer, Some(sink), TEST_TIMEOUT, origin.ca.clone(), vec![8443]).await;
     // Trusting only the origin's CA works only through a tunnel.
     let client = client(&s.proxy, &s.key, &[&origin.ca], false);

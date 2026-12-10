@@ -23,3 +23,7 @@ Run `cargo test --locked --test cli_parity` to check command and option coverage
 The check detects added or removed commands and option names; review the inventory
 when defaults, accepted values, response fields or behavior change because those
 need a human assessment of equivalent browser behavior and feedback.
+
+## Export
+
+For changes to `src/export/` or the export docs, run `scripts/export-e2e.sh`. It starts ClickHouse and NATS in docker, sets them up from `docs/user/nats-export.md`, and runs the ignored tests that stop and restart them.

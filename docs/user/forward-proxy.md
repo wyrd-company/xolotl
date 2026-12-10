@@ -164,23 +164,24 @@ Every other request on a capture host, such as `loadCodeAssist`,
 captured. One turn of a CLI makes several model requests, and each is captured
 on its own.
 
-For each captured request, xolotl keeps the request and response bodies, up to
-the export's body limit, and reads the model, the session, the token counts
-and the names of the tools called. It never copies a header, so
+For each captured request, xolotl keeps the request and response bodies whole,
+and reads the model, the session, the token counts and the names of the tools
+called. It never copies a header, so
 `authorization`, cookies and `x-goog-*` headers stay out, and it records the
 path without its query string. Sign-in traffic to `oauth2.googleapis.com`,
 `accounts.google.com` or any other host off the list is a tunnel that xolotl
 can't read. The proxy forwards coded bodies as sent and decodes a single
-gzip, x-gzip, deflate, Brotli or zstd coding for the export. An unsupported or
-stacked coding skips the body copy and its metadata. Capture marks the copy
-as cut when decoded bytes exceed `server.max_body_bytes` or compressed input
-exceeds that limit plus 64 KiB for compression framing. Rows carry the
+gzip, x-gzip, deflate, Brotli or zstd coding for the export. A body in another
+coding, or in a stack of codings, is exported as it was sent, in base64, and
+its metadata is not read. Rows carry the
 [`forward-proxy` account kind](clickhouse-export.md#forward-proxy-exchanges).
 
-The capture works beside forwarding: a slow or failing export never holds up
-or breaks a request. It reads at most 8 MiB of a request's frames that it has
-not processed yet; past that, it stops copying that request, which is marked
-as cut, and forwarding goes on.
+Each frame, in either direction, is written to the export's
+[spool](clickhouse-export.md#the-spool) before xolotl passes it on, so the row
+has every byte that passed. When the spool is full, xolotl refuses the request
+with `503` before forwarding any of it. Reading metadata works beside
+forwarding: it reads at most 8 MiB of a request's frames that it has not
+processed yet; past that, it stops, and the row's token columns stay empty.
 
 ## When something fails
 

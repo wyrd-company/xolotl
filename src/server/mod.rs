@@ -430,7 +430,10 @@ async fn route_json(state: &AppState, principal: Principal, path: &str, headers:
     // What the session may keep: a target the policy allows by name, or one it keeps now.
     let keepable = |t: &Target| principal.policy.allows_model_keeping(&t.provider, &t.model, &kept);
     let session = session_for(state, &principal, path, &headers, &json, &model, true).await;
-    let capture = capture_for(state, &principal, path, Some(&body));
+    let capture = match capture_for(state, &principal, path, Some(&body)).await {
+        Ok(c) => c,
+        Err(msg) => return err(StatusCode::SERVICE_UNAVAILABLE, "api_error", msg),
+    };
     let mut usable = usable;
     if let Some(s) = session.as_ref().filter(|s| s.locks_requested_name())
         && let Some(lock) = s.lock()
@@ -529,6 +532,11 @@ async fn route_json(state: &AppState, principal: Principal, path: &str, headers:
         }
         if i < last && failed && !holds(target) {
             tracing::info!(target = %target.qualified(), status, "falling back to next alias target");
+            if capture.is_some() {
+                // Read the answer in the background, so that the export keeps it
+                // without holding up the next target.
+                tokio::spawn(axum::body::to_bytes(resp.into_body(), usize::MAX));
+            }
             continue;
         }
         let resp = match translation {
@@ -616,13 +624,18 @@ async fn session_for(
 /// The export of a request ([`crate::export`]): every request of a client key
 /// to an account, of any kind, with or without a session. Counting tokens is
 /// not an exchange. `body` is the bytes the client sent, without serializing
-/// them again, or `None` for a body that streams to the upstream unread.
-fn capture_for(state: &AppState, principal: &Principal, path: &str, body: Option<&Bytes>) -> Option<Arc<Capture>> {
+/// them again, or `None` for a body that streams to the upstream through the
+/// capture. `Err` is the message of a 503: the export can't keep the
+/// exchange, so the request must not go on.
+async fn capture_for(state: &AppState, principal: &Principal, path: &str, body: Option<&Bytes>) -> Result<Option<Arc<Capture>>, String> {
+    let (Some(export), Some(client)) = (state.export.as_ref(), principal.client_id()) else { return Ok(None) };
     if path == "/v1/messages/count_tokens" {
-        return None;
+        return Ok(None);
     }
-    principal.client_id()?;
-    Some(state.export.as_ref()?.capture(path, body))
+    match export.capture(path, client, body).await {
+        Ok(capture) => Ok(Some(capture)),
+        Err(e) => Err(format!("xolotl can't keep this exchange for export, so it was not sent: {e}")),
+    }
 }
 
 /// The session of a passthrough request, whose body is only parsed here.
@@ -889,11 +902,16 @@ async fn passthrough(State(state): State<AppState>, Path((provider, rest)): Path
     let label = model.map(|m| format!("{provider}/{m}"));
     // Nothing routes a passthrough, so there is nothing for a lock to pin.
     let session = passthrough_session(&state, &principal, &rest, &parts.headers, bytes.as_ref(), label.as_deref(), false).await;
-    let capture = capture_for(&state, &principal, &format!("/{rest}"), bytes.as_ref());
-    let upstream = match (bytes, stream) {
-        (Some(b), _) => reqwest::Body::from(b),
-        (None, Some(s)) => reqwest::Body::wrap_stream(s.into_data_stream()),
-        (None, None) => reqwest::Body::from(Vec::new()),
+    let capture = match capture_for(&state, &principal, &format!("/{rest}"), bytes.as_ref()).await {
+        Ok(c) => c,
+        Err(msg) => return json_error(StatusCode::SERVICE_UNAVAILABLE, msg),
+    };
+    let upstream = match (bytes, stream, &capture) {
+        (Some(b), _, _) => reqwest::Body::from(b),
+        // Each chunk is spooled before it is sent on.
+        (None, Some(s), Some(c)) if c.bodies() => reqwest::Body::wrap_stream(c.tee_request(s.into_data_stream())),
+        (None, Some(s), _) => reqwest::Body::wrap_stream(s.into_data_stream()),
+        (None, None, _) => reqwest::Body::from(Vec::new()),
     };
     let resp = state
         .gateway
@@ -947,7 +965,10 @@ async fn opencode_go_passthrough(State(state): State<AppState>, Path(rest): Path
     }
     let mut charge = Charge::new(&meters);
     let session = passthrough_session(&state, &principal, &rest, &parts.headers, Some(&bytes), label.as_deref(), true).await;
-    let capture = capture_for(&state, &principal, &format!("/{rest}"), Some(&bytes));
+    let capture = match capture_for(&state, &principal, &format!("/{rest}"), Some(&bytes)).await {
+        Ok(c) => c,
+        Err(msg) => return json_error(StatusCode::SERVICE_UNAVAILABLE, msg),
+    };
     let resp = state
         .subs
         .execute(
