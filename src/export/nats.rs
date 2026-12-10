@@ -1,9 +1,9 @@
-//! The NATS JetStream destination: each row is published as one message and
-//! counts as sent once the stream has stored it. ClickHouse loads the stream
+//! The NATS JetStream destination: each row is published as one message, or
+//! as numbered parts when it is larger than a message may be, and counts as
+//! sent once the stream has stored every message. ClickHouse loads the stream
 //! with its NATS table engine, so rows published while ClickHouse is down wait
-//! in the stream. While NATS itself is unreachable, rows wait in the queue,
-//! and the head row is retried until NATS takes it: rows are dropped only when
-//! the queue is full.
+//! in the stream. While NATS itself is unreachable, rows wait in the spool,
+//! and the oldest is retried until NATS takes it.
 // ---
 // relationships:
 //   implements: ../../docs/design/export.md
@@ -16,6 +16,7 @@ use async_nats::jetstream::{self, ErrorCode, context::PublishErrorKind, message:
 use async_nats::{ConnectOptions, Event, ServerAddr};
 use bytes::Bytes;
 use opentelemetry::KeyValue;
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{Exchange, Queue, Sink, count};
@@ -39,21 +40,15 @@ const RETRY_MAX: Duration = Duration::from_secs(10);
 pub async fn start(cfg: NatsConfig, secret: Option<Map<String, Value>>) -> Result<Sink> {
     let (opts, servers) = options(&cfg, secret)?;
     connected(false);
-    Ok(Sink::spawn(SINK, cfg.bodies, cfg.max_body_bytes, cfg.queue_mb, |mut q| async move {
+    Ok(Sink::new(SINK, cfg.bodies, |mut q| async move {
         let connection = connect(&cfg, opts, servers);
         tokio::pin!(connection);
-        let (publisher, stopping) = tokio::select! {
-            publisher = &mut connection => (publisher, false),
-            _ = &mut q.stop => {
-                q.rx.close();
-                if q.rx.is_empty() {
-                    return;
-                }
-                // Give queued rows the same bounded shutdown grace as a publish.
-                (connection.await, true)
-            }
+        let publisher = tokio::select! {
+            publisher = &mut connection => publisher,
+            // Rows wait in the spool for the next start.
+            _ = &mut q.stop => return,
         };
-        publisher.run(q, stopping).await;
+        publisher.run(q).await;
     }))
 }
 
@@ -70,7 +65,7 @@ fn options(cfg: &NatsConfig, secret: Option<Map<String, Value>>) -> Result<(Conn
         .collect::<Result<_>>()?;
     let mut opts = ConnectOptions::new()
         .name("xolotl")
-        // Keep reconnecting for as long as xolotl runs: rows wait in the queue meanwhile.
+        // Keep reconnecting for as long as xolotl runs: rows wait in the spool meanwhile.
         .max_reconnects(None)
         .event_callback(|event| async move {
             match event {
@@ -80,7 +75,7 @@ fn options(cfg: &NatsConfig, secret: Option<Map<String, Value>>) -> Result<(Conn
                 }
                 Event::Disconnected | Event::Closed => {
                     connected(false);
-                    tracing::warn!("NATS export disconnected; rows wait in the queue");
+                    tracing::warn!("NATS export disconnected; rows wait in the spool");
                 }
                 Event::SlowConsumer(_) => {}
                 other => tracing::warn!(event = %other, "NATS export"),
@@ -111,7 +106,7 @@ async fn connect(cfg: &NatsConfig, opts: ConnectOptions, servers: Vec<ServerAddr
         match opts.clone().connect(servers.clone()).await {
             Ok(client) => break client,
             Err(error) => {
-                tracing::warn!(error = %error, "NATS export unreachable; rows wait in the queue; retrying");
+                tracing::warn!(error = %error, "NATS export unreachable; rows wait in the spool; retrying");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(RETRY_MAX);
             }
@@ -122,7 +117,7 @@ async fn connect(cfg: &NatsConfig, opts: ConnectOptions, servers: Vec<ServerAddr
         match check_stream(cfg, client.clone()).await {
             Ok(publisher) => return publisher,
             Err(error) => {
-                tracing::error!(error = %format!("{error:#}"), "NATS export stream check failed; rows wait in the queue; retrying");
+                tracing::error!(error = %format!("{error:#}"), "NATS export stream check failed; rows wait in the spool; retrying");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(RETRY_MAX);
             }
@@ -156,7 +151,7 @@ async fn check_stream(cfg: &NatsConfig, client: async_nats::Client) -> Result<Pu
         bodies = cfg.bodies,
         "NATS export enabled"
     );
-    Ok(Publisher { client, js, stream_max })
+    Ok(Publisher { client, js, stream_max, shrunk: Default::default() })
 }
 
 /// Whether the stream subject `pattern` takes every subject that `subject` matches.
@@ -209,41 +204,83 @@ fn escaped_prefix(s: &str, room: usize) -> &str {
     s
 }
 
-/// A row as one message of at most `limit` bytes. A row that doesn't fit has
-/// its response cut, then its request, and is marked as cut. `Err` holds the
-/// size of a row that doesn't fit even without them.
-fn encode(row: &Exchange, limit: usize) -> Result<(Bytes, bool), usize> {
+/// A message of a row: its message ID and payload.
+type Message = (String, Bytes);
+
+/// A row as messages of at most `limit` bytes each. A row that fits is one
+/// message, with the row's `id` as its message ID. A larger row is split into
+/// parts: each carries the row's fields with a slice of its large strings
+/// (`request`, `response`, `output`, `output_text`, in that order), `part`
+/// from 1 and `parts`, and the message ID `<id>.<part>`. Joined in part
+/// order, the slices are the strings. `Err` holds the size of a row whose
+/// other fields alone don't fit.
+fn encode(row: &Exchange, limit: usize) -> Result<Vec<Message>, usize> {
     let whole = serde_json::to_vec(row).map_err(|_| 0usize)?;
     if whole.len() <= limit {
-        return Ok((Bytes::from(whole), false));
+        return Ok(vec![(row.id.clone(), Bytes::from(whole))]);
     }
-    let request = escaped_len(&row.request);
-    let response = escaped_len(&row.response);
-    // The rest of the row, with both bodies empty.
-    let fixed = whole.len() - request - response;
-    let room = limit.checked_sub(fixed).ok_or(whole.len())?;
-    drop(whole);
-    // The response is cut first: `output` keeps what it said.
-    let request_room = room.min(request);
-    let response_room = room - request_room;
-    let cut = |s: &str, room: usize| -> (String, bool) {
-        let kept = escaped_prefix(s, room);
-        (kept.to_string(), kept.len() < s.len())
+    let bare = Part {
+        row: Exchange { request: String::new(), response: String::new(), output: String::new(), output_text: String::new(), ..row.clone() },
+        part: u32::MAX,
+        parts: u32::MAX,
     };
-    let (req, req_cut) = cut(&row.request, request_room);
-    let (resp, resp_cut) = cut(&row.response, response_room);
-    let fitted = Exchange {
-        request: req,
-        request_truncated: row.request_truncated || req_cut,
-        response: resp,
-        response_truncated: row.response_truncated || resp_cut,
-        ..row.clone()
-    };
-    let body = serde_json::to_vec(&fitted).map_err(|_| 0usize)?;
-    if body.len() > limit {
-        return Err(body.len());
+    let fixed = serde_json::to_vec(&bare).map_err(|_| 0usize)?.len();
+    // Leave room for a few characters' escapes past the cut.
+    let room = limit.checked_sub(fixed + 16).filter(|r| *r >= 64).ok_or(fixed)?;
+    let fields = [&row.request, &row.response, &row.output, &row.output_text];
+    // Each part takes the next `room` escaped bytes, across the fields in order.
+    let mut slices: Vec<[&str; 4]> = Vec::new();
+    let (mut field, mut at) = (0, 0);
+    while field < fields.len() {
+        let mut part = [""; 4];
+        let mut left = room;
+        while field < fields.len() && left > 0 {
+            let rest = &fields[field][at..];
+            let taken = escaped_prefix(rest, left);
+            if taken.is_empty() && !rest.is_empty() {
+                break;
+            }
+            part[field] = taken;
+            left -= escaped_len(taken);
+            at += taken.len();
+            if at == fields[field].len() {
+                field += 1;
+                at = 0;
+            }
+        }
+        slices.push(part);
     }
-    Ok((Bytes::from(body), true))
+    let parts = slices.len() as u32;
+    let mut out = Vec::with_capacity(slices.len());
+    for (i, [request, response, output, output_text]) in slices.into_iter().enumerate() {
+        let part = Part {
+            row: Exchange {
+                request: request.to_string(),
+                response: response.to_string(),
+                output: output.to_string(),
+                output_text: output_text.to_string(),
+                ..bare.row.clone()
+            },
+            part: i as u32 + 1,
+            parts,
+        };
+        let payload = serde_json::to_vec(&part).map_err(|_| 0usize)?;
+        if payload.len() > limit {
+            return Err(payload.len());
+        }
+        out.push((format!("{}.{}", row.id, i + 1), Bytes::from(payload)));
+    }
+    Ok(out)
+}
+
+/// One part of a row too large for one message.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+struct Part {
+    #[serde(flatten)]
+    row: Exchange,
+    part: u32,
+    parts: u32,
 }
 
 /// Whether the stream will never take this message, however often it is sent.
@@ -261,32 +298,23 @@ struct Publisher {
     js: jetstream::Context,
     /// The stream's own limit on a message, when it has one.
     stream_max: Option<usize>,
+    /// A lower limit learned from a refused message; 0 when none.
+    shrunk: std::sync::atomic::AtomicUsize,
 }
 
 impl Publisher {
-    async fn run(self, mut q: Queue, mut stopping: bool) {
-        loop {
-            let row = if stopping {
-                match q.rx.try_recv() {
-                    Ok(row) => row,
-                    Err(_) => break,
-                }
-            } else {
-                tokio::select! {
-                    row = q.rx.recv() => match row {
-                        Some(row) => row,
-                        None => break,
-                    },
-                    _ = &mut q.stop => {
-                        // Publish what is queued, until shutdown gives up.
-                        stopping = true;
-                        q.rx.close();
-                        continue;
+    async fn run(self, mut q: Queue) {
+        while let Some(batch) = q.next(1, usize::MAX).await {
+            for ready in &batch {
+                for row in &ready.rows {
+                    if !self.send(&mut q, row).await {
+                        // Stopped: the exchange waits in the spool for the next start.
+                        let _ = self.client.flush().await;
+                        return;
                     }
                 }
-            };
-            self.send(&row).await;
-            q.done(&row);
+            }
+            q.done(&batch);
         }
         let _ = self.client.flush().await;
     }
@@ -294,68 +322,90 @@ impl Publisher {
     /// The largest message the server and the stream take.
     fn limit(&self) -> usize {
         let max = self.client.max_payload();
-        self.stream_max.map_or(max, |s| s.min(max)).saturating_sub(HEADER_ROOM)
+        let limit = self.stream_max.map_or(max, |s| s.min(max)).saturating_sub(HEADER_ROOM);
+        match self.shrunk.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => limit,
+            shrunk => shrunk.min(limit),
+        }
     }
 
-    /// Publish `row` and wait for the stream to store it, retrying until it
-    /// does. A row too large for the stream is refused and counted.
-    async fn send(&self, row: &Exchange) {
+    /// Publish `row` and wait for the stream to store every message, retrying
+    /// until it does. `false` when the exporter stopped first.
+    async fn send(&self, q: &mut Queue, row: &Exchange) -> bool {
         let subject = subject(&row.client_id);
         let mut delay = RETRY_MIN;
         let mut failures = 0u32;
-        let mut encoded: Option<(usize, Bytes)> = None;
+        let mut encoded: Option<(usize, Vec<Message>)> = None;
+        // Parts the stream has stored, kept across retries.
+        let mut sent = 0;
         loop {
             // The server's limit can change when the client reconnects to another server.
             let limit = self.limit();
-            let payload = match &encoded {
-                Some((l, payload)) if *l == limit => payload.clone(),
-                _ => match encode(row, limit) {
-                    Ok((payload, cut)) => {
-                        if cut {
-                            tracing::debug!(id = %row.id, limit, "NATS export: row bodies cut to fit the message size");
+            if encoded.as_ref().is_none_or(|(l, _)| *l != limit) {
+                match encode(row, limit) {
+                    Ok(messages) => {
+                        if messages.len() > 1 {
+                            tracing::debug!(id = %row.id, parts = messages.len(), limit, "NATS export: row sent in parts");
                         }
-                        encoded = Some((limit, payload.clone()));
-                        payload
+                        encoded = Some((limit, messages));
+                        sent = 0;
                     }
                     Err(size) => {
-                        count(SINK, "refused", 1);
-                        tracing::warn!(id = %row.id, size, limit, "NATS export: row too large even without its bodies; refused");
-                        return;
+                        tracing::error!(id = %row.id, size, limit, "NATS export: the row's fields other than its bodies are larger than a message; it waits in the spool. Raise the server's max_payload or the stream's max_msg_size");
+                        failures += 1;
+                        if q.pause(delay).await {
+                            return false;
+                        }
+                        delay = (delay * 2).min(RETRY_MAX);
+                        continue;
                     }
-                },
-            };
-            let publish = PublishMessage::build().payload(payload).message_id(&row.id);
-            let result = match self.js.send_publish(subject.clone(), publish).await {
-                Ok(ack) => ack.await,
-                Err(e) => Err(e),
-            };
-            match result {
-                Ok(ack) => {
-                    count(SINK, "published", 1);
-                    if failures > 0 {
-                        tracing::info!(failures, duplicate = ack.duplicate, "NATS export: publishing again");
-                    }
-                    return;
-                }
-                // The server's limit fell since the row was encoded: encode it again.
-                Err(e) if e.kind() == PublishErrorKind::MaxPayloadExceeded && self.limit() != limit => encoded = None,
-                Err(e) if too_large(&e) => {
-                    count(SINK, "refused", 1);
-                    tracing::warn!(id = %row.id, error = %e, "NATS export: the row is too large for the stream; refused");
-                    return;
-                }
-                Err(e) => {
-                    failures += 1;
-                    if failures == 1 {
-                        tracing::warn!(error = %e, "NATS export publish failed; retrying while rows wait in the queue");
-                    } else {
-                        tracing::debug!(error = %e, failures, "NATS export publish failed again");
-                    }
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(RETRY_MAX);
                 }
             }
+            let (_, messages) = encoded.as_ref().expect("encoded");
+            let mut failed = None;
+            for (id, payload) in &messages[sent..] {
+                let publish = PublishMessage::build().payload(payload.clone()).message_id(id);
+                let result = match self.js.send_publish(subject.clone(), publish).await {
+                    Ok(ack) => ack.await,
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(_) => sent += 1,
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            let Some(e) = failed else {
+                count(SINK, "published", 1);
+                if failures > 0 {
+                    tracing::info!(failures, "NATS export: publishing again");
+                }
+                return true;
+            };
+            failures += 1;
+            if e.kind() == PublishErrorKind::MaxPayloadExceeded || too_large(&e) {
+                // The limits fell since the row was encoded: encode it again, smaller.
+                tracing::warn!(id = %row.id, error = %e, "NATS export: a message was too large; splitting the row again");
+                encoded = None;
+                self.shrink();
+            } else if failures == 1 {
+                tracing::warn!(error = %e, "NATS export publish failed; retrying while rows wait in the spool");
+            } else {
+                tracing::debug!(error = %e, failures, "NATS export publish failed again");
+            }
+            if q.pause(delay).await {
+                return false;
+            }
+            delay = (delay * 2).min(RETRY_MAX);
         }
+    }
+
+    /// After a message was refused as too large, aim lower next time.
+    fn shrink(&self) {
+        let limit = self.limit();
+        self.shrunk.store(limit / 2, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

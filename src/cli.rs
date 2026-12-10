@@ -481,7 +481,19 @@ async fn serve(config: Option<PathBuf>) -> Result<()> {
         let secret = secrets.get("nats").await.context("reading the nats secret from the vault")?;
         sinks.push(crate::export::nats::start(n.clone(), secret).await.context("starting the NATS export")?);
     }
-    let export = (!sinks.is_empty()).then(|| crate::export::Exporter::new(sinks));
+    for setting in cfg.export.ignored() {
+        tracing::warn!(
+            setting,
+            "ignored: the export no longer cuts bodies or drops rows; exchanges wait in the export spool (export.spool_dir, export.spool_mb)"
+        );
+    }
+    let export = if sinks.is_empty() {
+        None
+    } else {
+        let dir = cfg.export.spool_dir(&cfg.database.path);
+        let limit = cfg.export.spool_mb.saturating_mul(1024 * 1024);
+        Some(crate::export::Exporter::new(&dir, limit, sinks).with_context(|| format!("opening the export spool {}", dir.display()))?)
+    };
     let state = AppState {
         cfg: Arc::new(cfg),
         db,

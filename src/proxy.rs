@@ -4,7 +4,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Instant;
 
 use axum::body::Body;
@@ -19,7 +19,8 @@ use crate::accounts::AccountKind;
 use crate::context::SessionTrack;
 use crate::context::tools::{ToolCalls, mentions_tool};
 use crate::db::{Db, RequestRecord};
-use crate::export::{Capture, Captured, Finished};
+use crate::export::spool::Gate;
+use crate::export::{Capture, Finished};
 use crate::limits::Limiter;
 use crate::telemetry::metrics;
 
@@ -156,16 +157,17 @@ pub struct Accounting {
     limiter: Option<Arc<Limiter>>,
     prices: Option<crate::metadata::Resolved>,
     session: Option<SessionTrack>,
-    /// The request's export, when exporting is on and the request has a client key.
-    capture: Option<Arc<Capture>>,
+    /// The request's export, when exporting is on and the request has a client
+    /// key, and the number of this attempt at serving it.
+    capture: Option<(Arc<Capture>, u16)>,
     /// The kind of the account that serves the request.
     account_kind: Option<AccountKind>,
     /// The model the upstream is asked for.
     upstream_model: String,
     /// Tool calls the response named.
     tools: Vec<String>,
-    /// The response body, when the request is exported with its bodies.
-    response: Option<Captured>,
+    /// Whether the response was an SSE stream.
+    sse: bool,
 }
 
 impl Accounting {
@@ -190,7 +192,7 @@ impl Accounting {
             account_kind: None,
             upstream_model: String::new(),
             tools: Vec::new(),
-            response: None,
+            sse: false,
         }
     }
 
@@ -211,7 +213,10 @@ impl Accounting {
 
     /// Export the request and its response ([`crate::export`]).
     pub fn with_capture(mut self, capture: Option<Arc<Capture>>) -> Self {
-        self.capture = capture;
+        self.capture = capture.map(|c| {
+            let attempt = c.attempt();
+            (c, attempt)
+        });
         self
     }
 
@@ -228,10 +233,10 @@ impl Accounting {
         self.account_kind = Some(kind);
     }
 
-    /// The most response bytes to keep for the export, or `None` when the
-    /// request isn't exported with its bodies.
-    pub fn capture_limit(&self) -> Option<usize> {
-        self.capture.as_ref()?.response_limit()
+    /// Where response chunks are spooled before they move on, when the
+    /// request is exported with its bodies.
+    pub fn response_capture(&self) -> Option<(Arc<Capture>, u16)> {
+        self.capture.as_ref().filter(|(c, _)| c.bodies()).cloned()
     }
 
     pub fn finish(mut self, status: u16, usage: TokenUsage) {
@@ -309,26 +314,28 @@ impl Accounting {
         }
         let record = self.record;
         let db = self.db;
-        let export = self.capture.as_ref().map(|c| {
+        let export = self.capture.as_ref().map(|(c, attempt)| {
             let (key, source) = self.session.as_ref().map(|s| (s.key().to_string(), s.source())).unwrap_or_default();
-            (c.pending(), key, source, self.account_kind.map(AccountKind::as_str).unwrap_or_default(), self.upstream_model)
+            (c.pending(*attempt), key, source, self.account_kind.map(AccountKind::as_str).unwrap_or_default(), self.upstream_model)
         });
         let session = self.session.filter(|_| success);
         let tools = if success { self.tools } else { Vec::new() };
-        let (started_at, response) = (self.started_at, self.response);
+        let (started_at, sse) = (self.started_at, self.sse);
         tokio::spawn(async move {
             if let Some((pending, key, source, kind, model)) = export {
-                pending.submit(Finished {
-                    record: &record,
-                    started_at,
-                    session_key: &key,
-                    session_source: source,
-                    account_kind: kind,
-                    upstream_model: &model,
-                    usage,
-                    tools: &tools,
-                    response,
-                });
+                pending
+                    .submit(Finished {
+                        record: &record,
+                        started_at,
+                        session_key: &key,
+                        session_source: source,
+                        account_kind: kind,
+                        upstream_model: &model,
+                        usage,
+                        tools: &tools,
+                        sse,
+                    })
+                    .await;
             }
             if let Err(e) = db.log_request(&record).await {
                 tracing::warn!(error = %e, "failed to write request log");
@@ -379,14 +386,18 @@ pub struct TapStream<S> {
     usage: TokenUsage,
     tools: ToolCalls,
     status: u16,
-    /// The response body for the export, and how much of it to keep.
-    capture: Option<(Captured, usize)>,
+    /// Where the export spools each chunk before it moves on, and the attempt.
+    capture: Option<(Arc<Capture>, u16)>,
+    /// The chunk being spooled.
+    gate: Gate<Bytes>,
+    /// The spool failed: the stream has ended with an error.
+    failed: bool,
     accounting: Option<Accounting>,
 }
 
 impl<S> TapStream<S> {
     pub fn new(inner: S, sse: bool, status: u16, accounting: Option<Accounting>) -> Self {
-        let capture = accounting.as_ref().and_then(Accounting::capture_limit).map(|limit| (Captured { sse, ..Default::default() }, limit));
+        let capture = accounting.as_ref().and_then(Accounting::response_capture);
         Self {
             inner,
             sse,
@@ -396,23 +407,15 @@ impl<S> TapStream<S> {
             tools: ToolCalls::default(),
             status,
             capture,
+            gate: Gate::default(),
+            failed: false,
             accounting,
-        }
-    }
-
-    /// Export the response without its body: the row says it was cut.
-    fn keep_no_body(&mut self) {
-        if let Some((_, limit)) = &mut self.capture {
-            *limit = 0;
         }
     }
 
     fn feed(&mut self, chunk: &[u8]) {
         if self.accounting.is_none() {
             return;
-        }
-        if let Some((captured, limit)) = &mut self.capture {
-            captured.push(chunk, *limit);
         }
         if !self.sse {
             if self.json_buf.len() + chunk.len() <= MAX_JSON_SCAN {
@@ -445,7 +448,8 @@ impl<S> TapStream<S> {
     fn settle(&mut self) {
         if let Some(mut acc) = self.accounting.take() {
             acc.tools = std::mem::take(&mut self.tools).into_names();
-            acc.response = self.capture.take().map(|(c, _)| c);
+            acc.sse = self.sse;
+            self.capture = None;
             acc.finish(self.status, self.usage);
         }
     }
@@ -467,20 +471,51 @@ impl<S> TapStream<S> {
 impl<S, E> Stream for TapStream<S>
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Into<axum::BoxError>,
 {
-    type Item = Result<Bytes, E>;
+    type Item = Result<Bytes, axum::BoxError>;
 
+    /// A chunk moves on once the export's spool has it. When the spool fails,
+    /// the client's stream ends with an error there: every byte the client
+    /// got is in the spool.
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let polled = Pin::new(&mut self.inner).poll_next(cx);
-        match &polled {
-            Poll::Ready(Some(Ok(chunk))) => {
-                let chunk = chunk.clone();
-                self.feed(&chunk);
-            }
-            Poll::Ready(None) => self.finish(),
-            _ => {}
+        if self.failed {
+            return Poll::Ready(None);
         }
-        polled
+        if self.gate.is_holding() {
+            return match ready!(self.gate.poll_release(cx)) {
+                Some((Ok(()), chunk)) => {
+                    self.feed(&chunk);
+                    Poll::Ready(Some(Ok(chunk)))
+                }
+                Some((Err(e), _)) => {
+                    self.failed = true;
+                    tracing::error!(error = %e, "export spool failed; the response stream is cut off here");
+                    self.settle();
+                    Poll::Ready(Some(Err(format!("export spool failed: {e}").into())))
+                }
+                None => Poll::Ready(None),
+            };
+        }
+        let polled = ready!(Pin::new(&mut self.inner).poll_next(cx));
+        match polled {
+            Some(Ok(chunk)) => match &self.capture {
+                Some((capture, attempt)) if !chunk.is_empty() => {
+                    let write = capture.write_response(*attempt, chunk.clone());
+                    self.gate.hold(write, chunk);
+                    self.as_mut().poll_next(cx)
+                }
+                _ => {
+                    self.feed(&chunk);
+                    Poll::Ready(Some(Ok(chunk)))
+                }
+            },
+            Some(Err(e)) => Poll::Ready(Some(Err(e.into()))),
+            None => {
+                self.finish();
+                Poll::Ready(None)
+            }
+        }
     }
 }
 
@@ -495,25 +530,12 @@ pub fn is_sse(headers: &reqwest::header::HeaderMap) -> bool {
     headers.get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.starts_with("text/event-stream"))
 }
 
-/// Whether a body is text, as its `Content-Type` says. A body without one
-/// counts as text.
-pub(crate) fn is_text(headers: &reqwest::header::HeaderMap) -> bool {
-    let Some(ct) = headers.get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else { return true };
-    let ct = ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    ct.starts_with("text/") || ct.ends_with("json") || ct.ends_with("xml") || ct.is_empty()
-}
-
 /// Relay an upstream response to the client, streaming the body.
 pub fn relay(resp: reqwest::Response, accounting: Option<Accounting>) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let headers = forward_response_headers(resp.headers());
     let sse = is_sse(resp.headers());
-    let text = is_text(resp.headers());
-    let mut stream = TapStream::new(Box::pin(resp.bytes_stream()), sse, status.as_u16(), accounting);
-    if !text {
-        // Audio, images and files: the export keeps none of it, and says so.
-        stream.keep_no_body();
-    }
+    let stream = TapStream::new(Box::pin(resp.bytes_stream()), sse, status.as_u16(), accounting);
     let mut out = Response::new(Body::from_stream(stream));
     *out.status_mut() = status;
     *out.headers_mut() = headers;
@@ -544,13 +566,19 @@ where
 
 /// Relay an already-buffered upstream response.
 pub fn relay_buffered(status: u16, headers: &reqwest::header::HeaderMap, body: Bytes, accounting: Option<Accounting>) -> Response {
+    if let Some(acc) = accounting.as_ref().filter(|a| a.response_capture().is_some()) {
+        // The body moves on once the export's spool has it.
+        let _ = acc;
+        let chunks = futures::stream::iter([Ok::<_, std::convert::Infallible>(body)]);
+        let stream = TapStream::new(chunks, is_sse(headers), status, accounting);
+        let mut out = Response::new(Body::from_stream(stream));
+        *out.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+        *out.headers_mut() = forward_response_headers(headers);
+        return out;
+    }
     if let Some(mut acc) = accounting {
         let mut usage = TokenUsage::default();
-        if let Some(limit) = acc.capture_limit() {
-            let mut captured = Captured { sse: is_sse(headers), ..Default::default() };
-            captured.push(&body, limit);
-            acc.response = Some(captured);
-        }
+        acc.sse = is_sse(headers);
         if is_sse(headers) {
             for line in body.split(|b| *b == b'\n') {
                 if let Some(d) = line.strip_prefix(b"data:")
@@ -625,6 +653,27 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let s = db.usage_summary("client", 0, &Default::default()).await.unwrap();
         assert_eq!(s[0].output_tokens, 4);
+    }
+
+    #[tokio::test]
+    async fn a_chunk_moves_on_only_once_the_export_spool_has_it() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sink = crate::export::Sink::new("t", true, |_q| futures::future::pending::<()>());
+        let exporter = crate::export::Exporter::new(dir.path(), 1 << 30, vec![sink]).unwrap();
+        let capture = exporter.capture("/v1/responses", "c", Some(&Bytes::from_static(b"{}"))).await.unwrap();
+        let db = Db::in_memory().await.unwrap();
+        let acc = Accounting::new(db, "codex", "/v1/responses", Some("c"), Some("m")).with_capture(Some(capture.clone()));
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::from_static(b"one")), Ok(Bytes::from_static(b"two"))];
+        let mut tap = TapStream::new(futures::stream::iter(chunks), false, 200, Some(acc));
+        assert_eq!(tap.next().await.unwrap().unwrap(), "one");
+        // The spool broke: the client's stream ends with an error before the next chunk.
+        let file = capture.break_spool();
+        let stored = crate::export::spool::read(&file).unwrap();
+        assert_eq!(stored.attempts[&1].response, b"one", "what the client got is on disk");
+        let err = tap.next().await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("export spool failed"), "{err}");
+        assert!(tap.next().await.is_none());
     }
 
     #[test]

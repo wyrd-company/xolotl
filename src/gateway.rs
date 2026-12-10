@@ -841,8 +841,14 @@ mod tests {
         let (upstream, clickhouse) = (MockServer::start().await, MockServer::start().await);
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []}))).mount(&upstream).await;
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&clickhouse).await;
+        crate::export::testing::clickhouse_columns(&clickhouse).await;
         let cfg = crate::config::ClickHouseConfig { url: clickhouse.uri(), create_table: false, flush_secs: 3600, ..Default::default() };
-        let export = crate::export::Exporter::new(vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]);
+        let export = crate::export::Exporter::new(
+            &crate::export::testing::spool(),
+            1 << 30,
+            vec![crate::export::clickhouse::start(cfg, None, None).unwrap()],
+        )
+        .unwrap();
         let secrets: Secrets = Arc::new(MemoryStore::default());
         let g = Gateway::new(
             &GatewayConfig { providers: BTreeMap::new() },
@@ -857,16 +863,16 @@ mod tests {
         secrets.put("providers/p", changed.as_object().unwrap().clone()).await.unwrap();
         assert_eq!(g.kind("p"), Some(ProviderKind::OpenaiCompatible));
         let body = bytes::Bytes::from_static(b"{\"model\":\"m\",\"input\":\"a\"}");
-        let capture = export.capture("/v1/embeddings", Some(&body));
+        let capture = export.capture("/v1/embeddings", "c", Some(&body)).await.unwrap();
         let resp = g
             .passthrough("p", Method::POST, "/v1/embeddings", HeaderMap::new(), body.into(), Some("c"), Some("p/m"), None, Some(&capture))
             .await;
         axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        drop(capture);
         tokio::time::sleep(Duration::from_millis(50)).await;
         export.shutdown().await;
-        let inserted = clickhouse.received_requests().await.unwrap();
-        let row: Value = serde_json::from_slice(&inserted[0].body).unwrap();
-        assert_eq!(row["account_kind"], "mistral");
+        let rows = crate::export::testing::inserted_rows(&clickhouse).await;
+        assert_eq!(rows[0]["account_kind"], "mistral");
     }
 
     #[tokio::test]

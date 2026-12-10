@@ -179,24 +179,18 @@ async fn https_proxy_tunnels_without_an_exchange() {
 
     let mut h = harness().await;
     let (rows, mut records) = tokio::sync::mpsc::unbounded_channel();
-    let sink = Sink::spawn("forward-proxy-test", true, 4096, 1, |mut queue| async move {
-        loop {
-            tokio::select! {
-                Some(row) = queue.rx.recv() => {
-                    queue.done(&row);
-                    rows.send(row).unwrap();
-                }
-                _ = &mut queue.stop => {
-                    while let Ok(row) = queue.rx.try_recv() {
-                        queue.done(&row);
-                        rows.send(row).unwrap();
-                    }
-                    break;
+    let sink = Sink::new("forward-proxy-test", true, |mut queue| async move {
+        while let Some(batch) = queue.next(100, usize::MAX).await {
+            for ready in &batch {
+                for row in &ready.rows {
+                    rows.send(row.clone()).unwrap();
                 }
             }
+            queue.done(&batch);
         }
     });
-    let exporter = Exporter::new(vec![sink]);
+    let spool = tempfile::tempdir().unwrap();
+    let exporter = Exporter::new(spool.path(), 1 << 30, vec![sink]).unwrap();
     h.state.export = Some(exporter.clone());
     let dedicated = h.key(egress_policy()).await;
     let shared = h

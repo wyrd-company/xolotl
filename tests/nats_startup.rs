@@ -44,10 +44,13 @@ async fn local_errors_are_fatal_but_unreachable_nats_warns_and_retries() {
             .await
             .expect("no network work on the startup path")
             .unwrap();
+        // The worker starts with the exporter, which opens the spool.
+        let spool = tempfile::tempdir().unwrap();
+        let export = xolotl::export::Exporter::new(spool.path(), 1 << 30, vec![sink]).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-                if text.matches("NATS export unreachable; rows wait in the queue; retrying").count() >= 2 {
+                if text.matches("NATS export unreachable; rows wait in the spool; retrying").count() >= 2 {
                     assert!(text.contains("WARN"), "{text}");
                     break;
                 }
@@ -56,7 +59,6 @@ async fn local_errors_are_fatal_but_unreachable_nats_warns_and_retries() {
         })
         .await
         .expect("failed connections warn and keep retrying");
-        let export = xolotl::export::Exporter::new(vec![sink]);
         tokio::time::timeout(Duration::from_secs(1), export.shutdown()).await.expect("empty offline sink stops promptly");
     }
     // ClickHouse builds its HTTP client without attempting a connection.
@@ -66,5 +68,6 @@ async fn local_errors_are_fatal_but_unreachable_nats_warns_and_retries() {
         None,
     )
     .expect("unreachable ClickHouse does not prevent startup");
-    xolotl::export::Exporter::new(vec![ch]).shutdown().await;
+    let spool = tempfile::tempdir().unwrap();
+    xolotl::export::Exporter::new(spool.path(), 1 << 30, vec![ch]).unwrap().shutdown().await;
 }

@@ -3602,8 +3602,14 @@ async fn session_exchanges_are_exported_to_clickhouse() {
     let mut h = harness().await;
     let clickhouse = MockServer::start().await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&clickhouse).await;
+    crate::export::testing::clickhouse_columns(&clickhouse).await;
     let cfg = crate::config::ClickHouseConfig { url: clickhouse.uri(), create_table: false, flush_secs: 3600, ..Default::default() };
-    let export = crate::export::Exporter::new(vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]);
+    let export = crate::export::Exporter::new(
+        &crate::export::testing::spool(),
+        1 << 30,
+        vec![crate::export::clickhouse::start(cfg, None, None).unwrap()],
+    )
+    .unwrap();
     h.state.export = Some(export.clone());
     // A Messages client on a Chat-only provider: the request is translated and streamed back.
     let sse = concat!(
@@ -3629,10 +3635,7 @@ async fn session_exchanges_are_exported_to_clickhouse() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     export.shutdown().await;
 
-    let inserts: Vec<String> =
-        clickhouse.received_requests().await.unwrap().iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect();
-    let rows: Vec<Value> =
-        inserts.iter().flat_map(|b| b.lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>()).collect();
+    let rows = crate::export::testing::inserted_rows(&clickhouse).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = &rows[0];
     let (logged,): (String,) =
@@ -3658,8 +3661,14 @@ async fn every_account_kind_is_exported_with_or_without_a_session() {
     let mut h = harness().await;
     let clickhouse = MockServer::start().await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&clickhouse).await;
+    crate::export::testing::clickhouse_columns(&clickhouse).await;
     let cfg = crate::config::ClickHouseConfig { url: clickhouse.uri(), create_table: false, flush_secs: 3600, ..Default::default() };
-    let export = crate::export::Exporter::new(vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]);
+    let export = crate::export::Exporter::new(
+        &crate::export::testing::spool(),
+        1 << 30,
+        vec![crate::export::clickhouse::start(cfg, None, None).unwrap()],
+    )
+    .unwrap();
     h.state.export = Some(export.clone());
     let account = h.codex_account().await;
     let completed =
@@ -3712,10 +3721,7 @@ async fn every_account_kind_is_exported_with_or_without_a_session() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     export.shutdown().await;
 
-    let inserts: Vec<String> =
-        clickhouse.received_requests().await.unwrap().iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect();
-    let rows: Vec<Value> =
-        inserts.iter().flat_map(|b| b.lines().map(|l| serde_json::from_str(l).unwrap()).collect::<Vec<Value>>()).collect();
+    let rows = crate::export::testing::inserted_rows(&clickhouse).await;
     let row = |endpoint: &str| rows.iter().find(|r| r["client_endpoint"] == endpoint).unwrap_or_else(|| panic!("{endpoint}: {rows:?}"));
     assert_eq!(rows.len(), 4, "{rows:?}");
 
@@ -3733,13 +3739,16 @@ async fn every_account_kind_is_exported_with_or_without_a_session() {
     assert_eq!(serde_json::from_str::<Value>(embeddings["request"].as_str().unwrap()).unwrap()["input"], "a sample");
     assert_eq!(serde_json::from_str::<Value>(embeddings["response"].as_str().unwrap()).unwrap(), embedding);
 
+    // Audio: the exact bytes, in base64.
     let speech = row("/v1/audio/speech");
     assert_eq!(speech["account_kind"], "openai-compatible");
-    assert_eq!((speech["response"].as_str(), speech["response_truncated"].as_bool()), (Some(""), Some(true)));
-    assert_eq!(speech["request_truncated"], false);
+    let audio = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0xff, 0xfb, 0x90, 0x00]);
+    assert_eq!((speech["response"].as_str(), speech["response_encoding"].as_str()), (Some(audio.as_str()), Some("base64")));
+    assert_eq!(serde_json::from_str::<Value>(speech["request"].as_str().unwrap()).unwrap()["input"], "a sample");
 
+    // A request that streams to the upstream: kept as it streamed.
     let transcription = row("/v1/audio/transcriptions");
-    assert_eq!((transcription["request"].as_str(), transcription["request_truncated"].as_bool()), (Some(""), Some(true)));
+    assert_eq!(transcription["request"], "--x\r\n\r\nbytes\r\n--x--\r\n");
     assert_eq!(transcription["response"], r#"{"text":"hello"}"#);
 }
 
@@ -3761,7 +3770,7 @@ async fn unreachable_nats_does_not_block_proxy_or_admin() {
             .await
             .expect("unreachable export must not delay gateway startup")
             .unwrap();
-        let export = Exporter::new(vec![sink]);
+        let export = Exporter::new(&crate::export::testing::spool(), 1 << 30, vec![sink]).unwrap();
         h.state.export = Some(export.clone());
         Mock::given(method("POST"))
             .and(path("/llama/v1/chat/completions"))
@@ -3776,12 +3785,12 @@ async fn unreachable_nats_does_not_block_proxy_or_admin() {
         };
         tokio::time::timeout(Duration::from_secs(2), requests).await.expect("requests remain available");
         tokio::time::timeout(Duration::from_secs(2), async {
-            while export.sinks()[0].queued() == 0 {
+            while export.spool().used() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the proxy exchange waits in the export queue");
+        .expect("the proxy exchange waits in the export spool");
         export.shutdown().await;
     }
 }

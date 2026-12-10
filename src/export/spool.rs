@@ -24,7 +24,7 @@
 // ---
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -192,19 +192,15 @@ impl Spool {
         }
         let id = uuid::Uuid::now_v7().to_string();
         let path = self.root.join("active").join(&id);
-        let file = OpenOptions::new().create_new(true).append(true).open(&path)?;
-        let entry = Arc::new(Entry {
+        let head = serde_json::to_vec(head).map_err(io::Error::other)?;
+        Ok(Arc::new(Entry {
             spool: self.clone(),
             id,
             path,
-            file: Mutex::new(Some(file)),
+            file: Mutex::new(File::Unopened(head)),
             failed: AtomicBool::new(false),
             sealed: AtomicBool::new(false),
-        });
-        let head = serde_json::to_vec(head).map_err(io::Error::other)?;
-        entry.write_sync(Kind::Head, 0, &head)?;
-        sync_dir(&self.root.join("active"))?;
-        Ok(entry)
+        }))
     }
 
     /// Hand a finished file to every destination, then remove it from `active`.
@@ -269,7 +265,7 @@ impl Spool {
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    fs::File::open(dir)?.sync_all()
 }
 
 /// One exchange being written.
@@ -277,7 +273,7 @@ pub struct Entry {
     spool: Arc<Spool>,
     id: String,
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    file: Mutex<File>,
     /// A write failed: nothing more is accepted for this exchange.
     failed: AtomicBool,
     sealed: AtomicBool,
@@ -289,9 +285,36 @@ impl std::fmt::Debug for Entry {
     }
 }
 
+/// An entry's file: not created until its first write.
+enum File {
+    Unopened(Vec<u8>),
+    Open(fs::File),
+    Sealed,
+}
+
+fn frame(buf: &mut Vec<u8>, kind: Kind, attempt: u16, data: &[u8]) {
+    buf.push(kind as u8);
+    buf.push(0);
+    buf.extend_from_slice(&attempt.to_le_bytes());
+    buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+    buf.extend_from_slice(data);
+}
+
 impl Entry {
+    fn root_active(&self) -> PathBuf {
+        self.spool.root.join("active")
+    }
+
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Make every later write fail, as a full or broken disk would.
+    #[cfg(test)]
+    pub fn break_for_test(&self) -> &Path {
+        self.failed.store(true, Ordering::Release);
+        &self.path
     }
 
     /// Append a record and sync it, on this thread.
@@ -301,16 +324,22 @@ impl Entry {
         }
         let result = (|| {
             let mut guard = self.file.lock();
-            let file = guard.as_mut().ok_or_else(|| io::Error::other("the exchange's spool file is already finished"))?;
+            let mut buf = Vec::new();
+            if let File::Unopened(head) = &*guard {
+                // The file is created by its first write, which begins with the head.
+                let head = head.clone();
+                frame(&mut buf, Kind::Head, 0, &head);
+                let file = OpenOptions::new().create_new(true).append(true).open(&self.path)?;
+                *guard = File::Open(file);
+                sync_dir(&self.root_active())?;
+            }
+            let File::Open(file) = &mut *guard else {
+                return Err(io::Error::other("the exchange's spool file is already finished"));
+            };
             let pieces: Vec<&[u8]> = if data.is_empty() { vec![data] } else { data.chunks(MAX_RECORD).collect() };
-            let mut buf = Vec::with_capacity(data.len() + HEADER * pieces.len());
+            buf.reserve(data.len() + HEADER * pieces.len());
             for piece in pieces {
-                buf.push(kind as u8);
-                buf.push(0);
-                buf.extend_from_slice(&attempt.to_le_bytes());
-                buf.extend_from_slice(&(piece.len() as u32).to_le_bytes());
-                buf.extend_from_slice(&crc32fast::hash(piece).to_le_bytes());
-                buf.extend_from_slice(piece);
+                frame(&mut buf, kind, attempt, piece);
             }
             file.write_all(&buf)?;
             file.sync_data()?;
@@ -334,7 +363,11 @@ impl Entry {
         if self.sealed.swap(true, Ordering::AcqRel) {
             return;
         }
-        drop(self.file.lock().take());
+        let opened = matches!(std::mem::replace(&mut *self.file.lock(), File::Sealed), File::Open(_));
+        if !opened {
+            // Nothing was written: there is nothing to export.
+            return;
+        }
         if let Err(e) = self.spool.seal(&self.path) {
             // The file stays in `active`; the next start exports it as interrupted.
             tracing::error!(id = %self.id, error = %e, "export spool: could not hand a finished exchange to the destinations; it is exported after a restart");
@@ -378,7 +411,7 @@ impl<T: Unpin> Gate<T> {
 /// Read an exchange's file.
 pub fn read(path: &Path) -> io::Result<Stored> {
     let mut data = Vec::new();
-    File::open(path)?.read_to_end(&mut data)?;
+    fs::File::open(path)?.read_to_end(&mut data)?;
     let (records, valid) = parse(&data);
     if valid < data.len() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("torn or corrupt record at byte {valid}")));
@@ -423,7 +456,7 @@ fn parse(data: &[u8]) -> (Vec<Record<'_>>, usize) {
 /// Cut a torn record off an unfinished file and mark it interrupted.
 fn recover(path: &Path) -> io::Result<()> {
     let mut data = Vec::new();
-    File::open(path)?.read_to_end(&mut data)?;
+    fs::File::open(path)?.read_to_end(&mut data)?;
     let (_, valid) = parse(&data);
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(valid as u64)?;
