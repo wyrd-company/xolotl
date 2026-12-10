@@ -434,6 +434,53 @@ async fn a_failed_insert_waits_in_the_spool_and_is_retried_with_one_token_across
 }
 
 #[tokio::test]
+async fn a_batch_cleaned_up_halfway_is_retried_with_its_token() {
+    let s = clickhouse().await;
+    // Stored, but the answer was lost.
+    Mock::given(method("POST"))
+        .and(body_string_contains("\"request\""))
+        .respond_with(ResponseTemplate::new(500).set_body_string("Code: 999. DB::Exception: lost"))
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ch = ClickHouseConfig { create_table: false, batch_rows: 2, flush_secs: 5, ..cfg(&s.uri()) };
+    let exporter = Exporter::new(dir.path(), 1 << 30, vec![clickhouse::start(ch.clone(), None, None).unwrap()]).unwrap();
+    for q in 0..2 {
+        let capture = exporter.capture("/v1/messages", "c", Some(&bytes_of(&json!({"q": q})))).await.unwrap();
+        let n = capture.attempt();
+        capture.pending(n).submit(finished(&record("/v1/messages", 200), &[], false)).await;
+    }
+    wait_for_inserts(&s, 2).await;
+    exporter.shutdown().await;
+    // Killed while removing the stored batch's files: one is gone, one is left.
+    let waiting = exporter.spool().ready("clickhouse").unwrap();
+    assert_eq!(waiting.len(), 2);
+    exporter.spool().release(&waiting[0]).unwrap();
+    s.reset().await;
+    columns(&s, &["id", "request", "request_encoding", "response", "response_encoding"]).await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&s).await;
+    let first = std::fs::read_to_string(dir.path().join("batch-clickhouse")).unwrap();
+    let exporter = Exporter::new(dir.path(), 1 << 30, vec![clickhouse::start(ch, None, None).unwrap()]).unwrap();
+    wait_for_inserts(&s, 1).await;
+    exporter.shutdown().await;
+    let token = s
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|r| r.url.query_pairs().find(|(k, _)| k == "insert_deduplication_token").map(|(_, v)| v.into_owned()))
+        .unwrap();
+    use sha2::{Digest, Sha256};
+    let mut ids = Sha256::new();
+    for name in first.lines() {
+        ids.update(name.as_bytes());
+        ids.update(b"\n");
+    }
+    assert_eq!(token, hex::encode(ids.finalize()), "the rest of the batch carries the token the stored batch had");
+    assert_eq!(exporter.spool().used(), 0);
+}
+
+#[tokio::test]
 async fn a_table_without_the_body_columns_holds_the_rows_in_the_spool() {
     let s = MockServer::start().await;
     columns(&s, &["id", "request", "response"]).await;

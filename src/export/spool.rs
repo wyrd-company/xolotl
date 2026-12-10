@@ -234,8 +234,7 @@ impl Spool {
     /// Record the exchanges of the batch `sink` is about to deliver, so that
     /// after a restart it tries the same batch again: a destination that
     /// drops a repeated batch knows it only by its exchanges.
-    pub fn pin(&self, sink: &str, batch: &[PathBuf]) -> io::Result<()> {
-        let names: Vec<&str> = batch.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+    pub fn pin(&self, sink: &str, names: &[String]) -> io::Result<()> {
         let path = self.root.join(format!("batch-{sink}"));
         let tmp = path.with_extension("tmp");
         let mut file =
@@ -246,15 +245,19 @@ impl Spool {
         sync_dir(&self.root)
     }
 
-    /// The pinned batch of `sink`: those of its exchanges still waiting.
-    pub fn pinned(&self, sink: &str) -> io::Result<Vec<PathBuf>> {
+    /// The pinned batch of `sink`: every exchange it was pinned with, which
+    /// names it to the destination even when some were released since, and
+    /// those still waiting.
+    pub fn pinned(&self, sink: &str) -> io::Result<(Vec<String>, Vec<PathBuf>)> {
         let text = match fs::read_to_string(self.root.join(format!("batch-{sink}"))) {
             Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(e) => return Err(e),
         };
         let dir = self.root.join(format!("sink-{sink}"));
-        Ok(text.lines().filter(|n| !n.is_empty() && !n.contains('/')).map(|n| dir.join(n)).filter(|p| p.exists()).collect())
+        let names: Vec<String> = text.lines().filter(|n| !n.is_empty() && !n.contains('/')).map(str::to_string).collect();
+        let waiting = names.iter().map(|n| dir.join(n)).filter(|p| p.exists()).collect();
+        Ok((names, waiting))
     }
 
     /// `sink` delivered its pinned batch.

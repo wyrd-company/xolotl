@@ -621,6 +621,8 @@ pub struct Queue {
     /// Fires when the exporter shuts down: deliver what waits, then stop.
     pub stop: oneshot::Receiver<()>,
     pub stopping: bool,
+    /// The names a pinned batch was pinned with, when `next` returned one.
+    pub pinned: Option<Vec<String>>,
 }
 
 impl Queue {
@@ -630,13 +632,15 @@ impl Queue {
     pub async fn next(&mut self, max_rows: usize, max_bytes: usize) -> Option<Vec<Ready>> {
         let notify = self.spool.notified(self.name);
         // A batch pinned before a restart goes first, as it was.
+        self.pinned = None;
         match self.spool.pinned(self.name) {
-            Ok(files) if !files.is_empty() => {
+            Ok((names, files)) if !files.is_empty() => {
                 let mut batch = Vec::new();
                 for path in files {
                     batch.extend(self.load(path).await);
                 }
                 if !batch.is_empty() {
+                    self.pinned = Some(names);
                     return Some(batch);
                 }
             }
@@ -709,16 +713,23 @@ impl Queue {
 
     /// Keep `batch` together across a restart, until `done`. For a
     /// destination that knows a repeated batch by its exchanges.
-    pub fn pin(&self, batch: &[Ready]) -> std::io::Result<()> {
-        self.spool.pin(self.name, &batch.iter().map(|r| r.path.clone()).collect::<Vec<_>>())
+    pub fn pin(&self, names: &[String]) -> std::io::Result<()> {
+        self.spool.pin(self.name, names)
     }
 
     /// The destination has stored these exchanges.
     pub fn done(&self, batch: &[Ready]) {
+        let mut released = true;
         for ready in batch {
             if let Err(e) = self.spool.release(&ready.path) {
-                tracing::error!(sink = self.name, file = %ready.path.display(), error = %e, "export spool: could not remove a delivered exchange; it may be delivered again");
+                released = false;
+                tracing::error!(sink = self.name, file = %ready.path.display(), error = %e, "export spool: could not remove a delivered exchange; it is delivered again, as part of the same batch");
             }
+        }
+        // A pin outlives a release that failed or a restart midway, so what is
+        // left is tried again as part of the batch it was stored with.
+        if !released {
+            return;
         }
         if let Err(e) = self.spool.unpin(self.name) {
             tracing::error!(sink = self.name, error = %e, "export spool: could not remove the delivered batch's pin");
@@ -788,7 +799,7 @@ impl Exporter {
             let (tx, rx) = oneshot::channel();
             *sink.stop.lock() = Some(tx);
             if let Some(run) = sink.run.lock().take() {
-                let q = Queue { spool: spool.clone(), name: sink.name, bodies: sink.bodies, stop: rx, stopping: false };
+                let q = Queue { spool: spool.clone(), name: sink.name, bodies: sink.bodies, stop: rx, stopping: false, pinned: None };
                 *sink.task.lock() = Some(tokio::spawn(run(q)));
             }
         }

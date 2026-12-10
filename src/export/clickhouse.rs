@@ -209,10 +209,16 @@ impl Worker {
         let body = Bytes::from(body);
         let query = format!("INSERT INTO {}.{} FORMAT JSONEachRow", self.cfg.database, self.cfg.table);
         // The same exchanges make the same token, even after a restart: a
-        // retry of an insert that landed but wasn't acknowledged is dropped by ClickHouse.
+        // retry of an insert that landed but wasn't acknowledged is dropped by
+        // ClickHouse. A batch pinned before a restart keeps the names it was
+        // pinned with, even those released since.
+        let names = q
+            .pinned
+            .take()
+            .unwrap_or_else(|| batch.iter().map(|r| r.path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string()).collect());
         let mut ids = Sha256::new();
-        for ready in batch {
-            ids.update(ready.path.file_name().map(|n| n.as_encoded_bytes()).unwrap_or_default());
+        for name in &names {
+            ids.update(name.as_bytes());
             ids.update(b"\n");
         }
         let token = hex::encode(ids.finalize());
@@ -223,7 +229,7 @@ impl Worker {
             // Pinned, the batch is tried again whole after a restart, with the same token.
             let tried = match pinned {
                 true => self.insert(&query, body.clone(), &token).await,
-                false => match q.pin(batch) {
+                false => match q.pin(&names) {
                     Ok(()) => {
                         pinned = true;
                         self.insert(&query, body.clone(), &token).await
