@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4
+
+### Features
+
+- The ClickHouse and NATS exports no longer lose request or response data. Every exchange is written to a spool on disk, `export.spool_dir` (by default `export-spool` beside the database), before any of it moves on, and stays there until each destination has stored it, through outages, retries and restarts. Bodies are no longer cut at 4 MiB, and audio, images and non-JSON uploads are kept; a body that is not UTF-8 is stored in base64, with the new `request_encoding` and `response_encoding` columns saying so. When the spool is full (`export.spool_mb`, 4096 by default) or failing, xolotl refuses new requests with 503 instead of losing them. ClickHouse batches are retried until stored instead of dropped after three tries. NATS sends a row too large for one message as parts, which a new ClickHouse part table and the `exchanges_all` view join back. `max_body_bytes` and `queue_mb` are now ignored with a warning. Upgrade note: add the encoding columns to an existing ClickHouse table and set its `non_replicated_deduplication_window`, so a retried batch isn't stored twice; until then xolotl holds the rows and logs the `ALTER TABLE` statements to run. For NATS, add the columns, the part table and the views from the NATS export page, then set `export.nats.schema = 2`; until then a row larger than a message or with a base64 body waits in the spool with an error. Give the spool persistent storage: the container image keeps it on the `/data` volume.
+
 ## 0.1.3
 
 ### Features
