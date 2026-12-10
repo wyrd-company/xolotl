@@ -128,7 +128,8 @@ impl Spool {
     /// directories, and finish the exchanges an earlier run left unfinished.
     pub fn open(root: &Path, limit: u64, sinks: &[&'static str]) -> io::Result<Arc<Self>> {
         for dir in ["active", "unreadable"].into_iter().map(str::to_string).chain(sinks.iter().map(|s| format!("sink-{s}"))) {
-            fs::create_dir_all(root.join(dir))?;
+            // The spool holds prompts: only xolotl's user may read it.
+            std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700).create(root.join(dir))?;
         }
         let notify = sinks.iter().map(|s| (*s, Arc::new(tokio::sync::Notify::new()))).collect();
         let spool = Arc::new(Self { root: root.to_path_buf(), limit, used: AtomicU64::new(0), release: Mutex::new(()), notify });
@@ -329,7 +330,8 @@ impl Entry {
                 // The file is created by its first write, which begins with the head.
                 let head = head.clone();
                 frame(&mut buf, Kind::Head, 0, &head);
-                let file = OpenOptions::new().create_new(true).append(true).open(&self.path)?;
+                let file =
+                    std::os::unix::fs::OpenOptionsExt::mode(OpenOptions::new().create_new(true).append(true), 0o600).open(&self.path)?;
                 *guard = File::Open(file);
                 sync_dir(&self.root_active())?;
             }
@@ -493,6 +495,9 @@ mod tests {
         assert_eq!((a.len(), b.len()), (1, 1));
         let stored = read(&a[0]).unwrap();
         assert_eq!(stored.head, Some(head()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&a[0]).unwrap().permissions().mode() & 0o777, 0o600, "prompts are for xolotl's user only");
+        assert_eq!(fs::metadata(dir.path().join("sink-a")).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(stored.request, binary);
         assert_eq!(stored.attempts[&1].response, b"hello");
         assert!(!stored.interrupted);
