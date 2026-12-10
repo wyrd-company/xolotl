@@ -73,7 +73,7 @@ metrics_interval_secs = 30
 # stream = "XOLOTL"
 # ca_cert = "/etc/xolotl/nats-ca.pem"   # TLS with a private CA
 # bodies = true
-# parts = true                     # rows larger than a message go in parts; needs the part table
+# schema = 2                       # 2 once ClickHouse has this version's tables (see the NATS export docs)
 
 # Every exchange is kept on disk until each destination has stored it.
 # [export]

@@ -151,7 +151,7 @@ async fn check_stream(cfg: &NatsConfig, client: async_nats::Client) -> Result<Pu
         bodies = cfg.bodies,
         "NATS export enabled"
     );
-    Ok(Publisher { client, js, stream_max, shrunk: Default::default(), parts: cfg.parts })
+    Ok(Publisher { client, js, stream_max, shrunk: Default::default(), schema: cfg.schema })
 }
 
 /// Whether the stream subject `pattern` takes every subject that `subject` matches.
@@ -211,9 +211,11 @@ type Message = (String, Bytes);
 /// message, with the row's `id` as its message ID. A larger row is split into
 /// parts: each carries the row's fields with a slice of its large strings
 /// (`request`, `response`, `output`, `output_text`, in that order), `part`
-/// from 1 and `parts`, and the message ID `<id>.<part>`. Joined in part
-/// order, the slices are the strings. `Err` holds the size of a row whose
-/// other fields alone don't fit.
+/// from 1 and `parts`, and the message ID `<id>.<parts>.<part>`. Joined in
+/// part order, the slices are the strings. The slices are a function of the
+/// row and the number of parts alone, so a message ID always names the same
+/// bytes, even when the limit changed between tries. `Err` holds the size of
+/// a row whose other fields alone don't fit.
 fn encode(row: &Exchange, limit: usize) -> Result<Vec<Message>, usize> {
     let whole = serde_json::to_vec(row).map_err(|_| 0usize)?;
     if whole.len() <= limit {
@@ -228,7 +230,47 @@ fn encode(row: &Exchange, limit: usize) -> Result<Vec<Message>, usize> {
     // Leave room for a few characters' escapes past the cut.
     let room = limit.checked_sub(fixed + 16).filter(|r| *r >= 64).ok_or(fixed)?;
     let fields = [&row.request, &row.response, &row.output, &row.output_text];
-    // Each part takes the next `room` escaped bytes, across the fields in order.
+    let total: usize = fields.iter().map(|f| escaped_len(f)).sum();
+    // The fewest parts that could hold the strings. Each takes an even share,
+    // plus room for one escaped character (at most 6 bytes) at the cut, so
+    // `parts` slices always hold the strings; a short split ends with empty parts.
+    let mut parts = total.div_ceil(room).max(1);
+    loop {
+        let mut slices = slice(&fields, total.div_ceil(parts) + 6);
+        slices.resize(parts.max(slices.len()), [""; 4]);
+        if slices.len() == parts {
+            let mut out = Vec::with_capacity(parts);
+            for (i, [request, response, output, output_text]) in slices.into_iter().enumerate() {
+                let part = Part {
+                    row: Exchange {
+                        request: request.to_string(),
+                        response: response.to_string(),
+                        output: output.to_string(),
+                        output_text: output_text.to_string(),
+                        ..bare.row.clone()
+                    },
+                    part: i as u32 + 1,
+                    parts: parts as u32,
+                };
+                let payload = serde_json::to_vec(&part).map_err(|_| 0usize)?;
+                if payload.len() > limit {
+                    break;
+                }
+                out.push((format!("{}.{parts}.{}", row.id, i + 1), Bytes::from(payload)));
+            }
+            if out.len() == parts {
+                return Ok(out);
+            }
+        }
+        parts += 1;
+        if parts > total {
+            return Err(fixed);
+        }
+    }
+}
+
+/// `fields`, in order, cut into slices of at most `room` escaped bytes each.
+fn slice<'a>(fields: &[&'a String; 4], room: usize) -> Vec<[&'a str; 4]> {
     let mut slices: Vec<[&str; 4]> = Vec::new();
     let (mut field, mut at) = (0, 0);
     while field < fields.len() {
@@ -248,29 +290,12 @@ fn encode(row: &Exchange, limit: usize) -> Result<Vec<Message>, usize> {
                 at = 0;
             }
         }
+        if part.iter().all(|p| p.is_empty()) && field < fields.len() {
+            break;
+        }
         slices.push(part);
     }
-    let parts = slices.len() as u32;
-    let mut out = Vec::with_capacity(slices.len());
-    for (i, [request, response, output, output_text]) in slices.into_iter().enumerate() {
-        let part = Part {
-            row: Exchange {
-                request: request.to_string(),
-                response: response.to_string(),
-                output: output.to_string(),
-                output_text: output_text.to_string(),
-                ..bare.row.clone()
-            },
-            part: i as u32 + 1,
-            parts,
-        };
-        let payload = serde_json::to_vec(&part).map_err(|_| 0usize)?;
-        if payload.len() > limit {
-            return Err(payload.len());
-        }
-        out.push((format!("{}.{}", row.id, i + 1), Bytes::from(payload)));
-    }
-    Ok(out)
+    slices
 }
 
 /// One part of a row too large for one message.
@@ -300,8 +325,9 @@ struct Publisher {
     stream_max: Option<usize>,
     /// A lower limit learned from a refused message; 0 when none.
     shrunk: std::sync::atomic::AtomicUsize,
-    /// Whether ClickHouse has the part table that joins parts back.
-    parts: bool,
+    /// `export.nats.schema`: 2 when ClickHouse has the encoding columns and
+    /// the part table that joins parts back.
+    schema: u32,
 }
 
 impl Publisher {
@@ -364,9 +390,12 @@ impl Publisher {
                 }
             }
             let (_, messages) = encoded.as_ref().expect("encoded");
-            if messages.len() > 1 && !self.parts {
-                // Tables made for an earlier version would load each part as a whole row.
-                tracing::error!(id = %row.id, size = row.size(), limit, "NATS export: the row is larger than a message and must be sent in parts, which export.nats.parts doesn't allow yet; it waits in the spool, and so do the rows behind it. Create the part table and views (see the NATS export docs), then set export.nats.parts = true");
+            let encoded_body = !row.request_encoding.is_empty() || !row.response_encoding.is_empty();
+            if self.schema < 2 && (messages.len() > 1 || encoded_body) {
+                // Tables made for an earlier version would load each part as a
+                // whole row, and drop the encoding that tells base64 from text.
+                let why = if encoded_body { "has a base64 body" } else { "is larger than a message and must be sent in parts" };
+                tracing::error!(id = %row.id, size = row.size(), limit, "NATS export: the row {why}, which the tables of export.nats.schema = 1 can't hold; it waits in the spool, and so do the rows behind it. Add the encoding columns, the part table and the views (see the NATS export docs), then set export.nats.schema = 2");
                 failures += 1;
                 if q.pause(delay).await {
                     return false;

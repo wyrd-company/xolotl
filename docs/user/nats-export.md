@@ -158,7 +158,7 @@ CREATE TABLE xolotl.exchange_parts (
 )
 ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(started_at)
-ORDER BY (id, part);
+ORDER BY (id, parts, part);
 
 CREATE TABLE xolotl.exchanges_queue (
     id UUID,
@@ -252,8 +252,9 @@ SELECT
     arrayStringConcat(arraySort((s, p) -> p, groupArray(output), groupArray(part))) AS output,
     arrayStringConcat(arraySort((s, p) -> p, groupArray(output_text), groupArray(part))) AS output_text
 FROM xolotl.exchange_parts FINAL
-GROUP BY id
-HAVING count() = any(parts);
+GROUP BY id, parts
+HAVING count() = parts
+LIMIT 1 BY id;
 
 -- Messages that don't parse are acknowledged and kept here, instead of being
 -- delivered again forever.
@@ -281,7 +282,9 @@ table and the part table.
 A row larger than the largest message arrives as several messages, each with a
 slice of the bodies and its `part` and `parts`. The part table keeps them, and
 `exchanges_all` joins them back once they have all arrived. A whole row has no
-`part`, so `parts` is 0 for it.
+`part`, so `parts` is 0 for it. When the message limit changed while a row was
+being sent, the row can arrive split two ways, with a different `parts`:
+`exchanges_all` joins a split only once it is complete, and takes one.
 
 When NATS needs credentials, add `nats_username` and `nats_password`, or
 `nats_credential_file`, to the engine settings, and `nats_secure = 1` for TLS.
@@ -304,17 +307,20 @@ url = "nats://nats:4222"         # tls:// requires TLS. Several servers: comma-s
 stream = "XOLOTL"                # must exist, with subjects covering xolotl.exchanges.>
 # ca_cert = "/etc/xolotl/nats-ca.pem"  # PEM CA bundle for a server with a private CA
 bodies = true                    # false: no request, response or output
-parts = true                     # send rows larger than a message in parts; needs the part table above
+schema = 2                       # the tables above; 1 for tables made by an earlier version
 
 [export]
 # spool_dir = "/data/export-spool"   # default: export-spool beside the database
 spool_mb = 4096                  # once full, new requests are refused with 503
 ```
 
-Set `parts = true` once the part table and views exist. Without it, a row too
-large for one message waits in xolotl's spool, and the rows behind it with it,
-and xolotl logs an error saying what to do: tables made for an earlier version
-would load each part as if it were a whole row, and keep only one of them.
+Set `schema = 2` once the tables above exist. The default, 1, is for tables
+made by an earlier version: they would load each part of a split row as if it
+were a whole row, and keep only one of them, and they drop the
+`request_encoding` and `response_encoding` that tell a base64 body from text.
+With `schema = 1`, a row that is too large for one message or has a base64
+body waits in xolotl's spool, and the rows behind it with it, and xolotl logs
+an error saying what to do.
 `max_body_bytes` and `queue_mb` are no longer used: xolotl logs a warning and
 ignores them.
 
@@ -343,14 +349,19 @@ exchange until both have it.
   refuses new requests with `503` until NATS is back.
 - **A row too large for a message.** The largest message is the server's
   `max_payload`, or the stream's `max-msg-size` when that is smaller. With
-  `parts = true`, xolotl sends the row in parts, and `exchanges_all` joins them
+  `schema = 2`, xolotl sends the row in parts, and `exchanges_all` joins them
   back. A row whose fields other than the bodies and the assembled output are
   larger than a message waits in the spool, with an error, until you raise the
   limits.
 - **Retries.** A message's ID (`Nats-Msg-Id`) is the row's `id`, or
-  `<id>.<part>` for a part, so the stream drops a publish that xolotl retries
-  within its duplicate window. A row published again later, for example after a
-  restart, is merged by the tables' `ReplacingMergeTree`.
+  `<id>.<parts>.<part>` for a part, so the stream drops a publish that xolotl
+  retries within its duplicate window. A part's bytes depend only on the row
+  and `parts`, so an ID never names two different slices. A row published
+  again later, for example after a restart, is merged by the tables'
+  `ReplacingMergeTree`. Give every server of a cluster the same `max_payload`:
+  a row stored whole by one server, whose acknowledgement was lost, and sent
+  again in parts to a server with a smaller limit, appears twice in
+  `exchanges_all`, with the same `id`.
 
 `xolotl.export.rows` with `sink = nats` counts rows by `outcome`: `published`,
 once the stream has stored the row and every part of it. With `sink = spool`,
@@ -447,7 +458,7 @@ In step 3, the queue table has `account_kind String` after `account_id`, as in
 [ClickHouse tables](#clickhouse-tables).
 
 Tables made for a version before the lossless export have neither the encoding
-columns nor the part table. Keep `parts = false` until they do. Then, with the
+columns nor the part table. Keep `schema = 1`, the default, until they do. Then, with the
 steps above, in step 2:
 
 ```sql
@@ -458,7 +469,7 @@ ALTER TABLE xolotl.exchanges ADD COLUMN IF NOT EXISTS response_encoding LowCardi
 and in step 3 create the queue table, the part table, the views and
 `exchanges_all` as in [ClickHouse tables](#clickhouse-tables). The old
 `request_truncated` and `response_truncated` columns can stay; they are false
-for new rows. Then set `parts = true` and restart xolotl. A row that waited for
+for new rows. Then set `schema = 2` and restart xolotl. A row that waited for
 it is published then.
 
 ### Replay

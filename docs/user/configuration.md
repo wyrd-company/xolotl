@@ -190,7 +190,7 @@ Off without this section. While the stream is missing, rows wait in the spool.
 [export.nats]
 url = "nats://nats:4222"
 stream = "XOLOTL"
-parts = true             # once ClickHouse has the part table
+schema = 2               # once ClickHouse has this version's tables
 ```
 
 See [NATS export](nats-export.md) for every setting, the stream and the tables.

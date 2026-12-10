@@ -128,11 +128,12 @@ pub struct NatsConfig {
     /// Include the request and response bodies. Without them a row holds the
     /// request log fields only.
     pub bodies: bool,
-    /// Send a row larger than a message in parts, which ClickHouse joins back
-    /// with the part table and views of the NATS export docs. Set it once they
-    /// exist: tables made for an earlier version would load each part as a
-    /// whole row. Until then such a row waits in the spool, with an error.
-    pub parts: bool,
+    /// The version of the ClickHouse tables that load the stream. 1, the
+    /// default, is the tables of earlier xolotl versions: they would load each
+    /// part of a split row as a whole row and drop the encoding of a base64 body. A row that needs either waits
+    /// in the spool, with an error, until this is 2: the tables of the NATS
+    /// export docs, with the encoding columns, the part table and its views.
+    pub schema: u32,
     /// Ignored: bodies are never cut. A row larger than a message is sent in parts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_body_bytes: Option<usize>,
@@ -143,15 +144,7 @@ pub struct NatsConfig {
 
 impl Default for NatsConfig {
     fn default() -> Self {
-        Self {
-            url: String::new(),
-            stream: "XOLOTL".into(),
-            ca_cert: None,
-            bodies: true,
-            parts: false,
-            max_body_bytes: None,
-            queue_mb: None,
-        }
+        Self { url: String::new(), stream: "XOLOTL".into(), ca_cert: None, bodies: true, schema: 1, max_body_bytes: None, queue_mb: None }
     }
 }
 
@@ -966,6 +959,7 @@ impl Config {
         }
         if let Some(n) = &self.export.nats {
             anyhow::ensure!(!n.url.trim().is_empty(), "export.nats.url must be set");
+            anyhow::ensure!(matches!(n.schema, 1 | 2), "export.nats.schema must be 1 or 2");
             for server in n.url.split(',') {
                 let url = url::Url::parse(server.trim()).context("export.nats.url: invalid url")?;
                 anyhow::ensure!(matches!(url.scheme(), "nats" | "tls"), "export.nats.url must be nats:// or tls://");

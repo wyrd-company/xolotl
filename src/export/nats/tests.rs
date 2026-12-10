@@ -101,9 +101,18 @@ fn a_large_row_is_sent_in_parts_that_join_back_exactly() {
                 payload.len(),
                 String::from_utf8_lossy(&payload[..200.min(payload.len())])
             );
-            assert_eq!(id, &format!("{}.{}", r.id, i + 1));
+            assert_eq!(id, &format!("{}.{}.{}", r.id, messages.len(), i + 1));
         }
         assert_eq!(joined(&messages), r, "{limit}");
+    }
+    // A retry after the limit changed may split the row differently, but a
+    // message ID always names the same bytes: the stream drops a retried
+    // part as a duplicate, so different bytes under one ID would corrupt the row.
+    let mut seen = std::collections::HashMap::new();
+    for limit in (2048..40_000).step_by(997) {
+        for (id, payload) in encode(&r, limit).unwrap() {
+            assert_eq!(seen.entry(id.clone()).or_insert_with(|| payload.clone()), &payload, "{id} at {limit}");
+        }
     }
     // No room for the fields other than the bodies.
     let fixed = serde_json::to_vec(&Exchange {
@@ -241,7 +250,7 @@ impl Server {
     }
 
     fn cfg(&self) -> NatsConfig {
-        NatsConfig { url: self.url.clone(), stream: self.stream.clone(), parts: true, ..Default::default() }
+        NatsConfig { url: self.url.clone(), stream: self.stream.clone(), schema: 2, ..Default::default() }
     }
 
     async fn messages(&self) -> Vec<(String, String, Value)> {
@@ -324,15 +333,22 @@ async fn nats_sends_rows_too_large_for_the_stream_in_parts() {
     big.request = "é".repeat(100 * 1024);
     big.response = "r".repeat(100 * 1024);
     big.output_text = "o".repeat(100 * 1024);
-    // Until the tables can join parts, the row waits.
-    let waiting = exporter(NatsConfig { parts: false, ..s.cfg() }, dir.path()).await;
-    waiting.enqueue_row(big.clone()).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    waiting.shutdown().await;
-    assert!(waiting.spool().used() > 0 && s.messages().await.is_empty(), "nothing is sent that old tables would mistake for rows");
+    // Until the tables can join parts and read the encoding, those rows wait:
+    // tables made for an earlier version would lose parts and the encoding.
+    let mut binary = row(&uuid::Uuid::now_v7().to_string());
+    (binary.request, binary.request_encoding) = crate::export::encode_body(vec![0, 0xff]);
+    for waits in [big.clone(), binary.clone()] {
+        let waiting = exporter(NatsConfig { schema: 1, ..s.cfg() }, dir.path()).await;
+        waiting.enqueue_row(waits).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        waiting.shutdown().await;
+        assert!(waiting.spool().used() > 0 && s.messages().await.is_empty(), "nothing is sent that old tables would mistake for rows");
+    }
     let exporter = exporter(s.cfg(), dir.path()).await;
     assert!(drained(&exporter, 10).await);
-    let messages = s.messages().await;
+    let mut messages = s.messages().await;
+    let whole = messages.iter().position(|(_, id, _)| *id == binary.id).expect("the binary row is published");
+    assert_eq!(messages.remove(whole).2["request_encoding"], "base64");
     assert!(messages.len() > 4);
     let parts: Vec<Message> = messages.iter().map(|(_, id, body)| (id.clone(), Bytes::from(serde_json::to_vec(body).unwrap()))).collect();
     assert!(parts.iter().all(|(_, p)| p.len() <= 64 * 1024));
@@ -417,7 +433,8 @@ async fn nats_rows_reach_clickhouse_after_its_outage() {
             secret.insert(k.into(), Value::String(v));
         }
     }
-    let cfg = NatsConfig { url, parts: true, ..Default::default() };
+    let cfg_url = url.clone();
+    let cfg = NatsConfig { url, schema: 2, ..Default::default() };
     let dir = tempfile::tempdir().unwrap();
     let exporter = Exporter::new(dir.path(), 1 << 32, vec![start(cfg, Some(secret)).await.unwrap()]).unwrap();
     let docker = |verb: &str| {
@@ -466,6 +483,16 @@ async fn nats_rows_reach_clickhouse_after_its_outage() {
     bin.session_key = run.clone();
     let request = bin.request.clone().into_bytes();
     exporter.enqueue_bodies(bin.clone(), request, binary.clone()).await;
+    // The same row split other ways, as when the message limit changed between
+    // tries: one split complete, another cut short. The view takes one whole row.
+    let js = jetstream::new(async_nats::connect(&cfg_url).await.unwrap());
+    let complete = encode(&big, 4 << 20).unwrap();
+    let partial = encode(&big, 1 << 20).unwrap();
+    assert!(complete.len() != partial.len() && partial.len() > 3);
+    for (id, payload) in complete.iter().chain(&partial[..3]) {
+        let publish = PublishMessage::build().payload(payload.clone()).message_id(id);
+        js.send_publish(subject(&big.client_id), publish).await.unwrap().await.unwrap();
+    }
     assert!(drained(&exporter, 30).await, "the stream took the rows while ClickHouse was down");
     docker("start");
     let count = format!("SELECT count(), uniqExact(id) FROM xolotl.exchanges_all WHERE session_key = '{run}' FORMAT TSV");
