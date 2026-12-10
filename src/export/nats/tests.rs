@@ -241,7 +241,7 @@ impl Server {
     }
 
     fn cfg(&self) -> NatsConfig {
-        NatsConfig { url: self.url.clone(), stream: self.stream.clone(), ..Default::default() }
+        NatsConfig { url: self.url.clone(), stream: self.stream.clone(), parts: true, ..Default::default() }
     }
 
     async fn messages(&self) -> Vec<(String, String, Value)> {
@@ -320,12 +320,17 @@ async fn nats_sends_rows_too_large_for_the_stream_in_parts() {
     // The stream's own limit is lower than the server's `max_payload`.
     let Some(s) = Server::new(&[SUBJECTS], 64 * 1024).await else { return };
     let dir = tempfile::tempdir().unwrap();
-    let exporter = exporter(s.cfg(), dir.path()).await;
     let mut big = row(&uuid::Uuid::now_v7().to_string());
     big.request = "é".repeat(100 * 1024);
     big.response = "r".repeat(100 * 1024);
     big.output_text = "o".repeat(100 * 1024);
-    exporter.enqueue_row(big.clone()).await;
+    // Until the tables can join parts, the row waits.
+    let waiting = exporter(NatsConfig { parts: false, ..s.cfg() }, dir.path()).await;
+    waiting.enqueue_row(big.clone()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    waiting.shutdown().await;
+    assert!(waiting.spool().used() > 0 && s.messages().await.is_empty(), "nothing is sent that old tables would mistake for rows");
+    let exporter = exporter(s.cfg(), dir.path()).await;
     assert!(drained(&exporter, 10).await);
     let messages = s.messages().await;
     assert!(messages.len() > 4);
@@ -412,7 +417,7 @@ async fn nats_rows_reach_clickhouse_after_its_outage() {
             secret.insert(k.into(), Value::String(v));
         }
     }
-    let cfg = NatsConfig { url, ..Default::default() };
+    let cfg = NatsConfig { url, parts: true, ..Default::default() };
     let dir = tempfile::tempdir().unwrap();
     let exporter = Exporter::new(dir.path(), 1 << 32, vec![start(cfg, Some(secret)).await.unwrap()]).unwrap();
     let docker = |verb: &str| {

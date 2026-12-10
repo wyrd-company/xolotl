@@ -151,7 +151,7 @@ async fn check_stream(cfg: &NatsConfig, client: async_nats::Client) -> Result<Pu
         bodies = cfg.bodies,
         "NATS export enabled"
     );
-    Ok(Publisher { client, js, stream_max, shrunk: Default::default() })
+    Ok(Publisher { client, js, stream_max, shrunk: Default::default(), parts: cfg.parts })
 }
 
 /// Whether the stream subject `pattern` takes every subject that `subject` matches.
@@ -300,6 +300,8 @@ struct Publisher {
     stream_max: Option<usize>,
     /// A lower limit learned from a refused message; 0 when none.
     shrunk: std::sync::atomic::AtomicUsize,
+    /// Whether ClickHouse has the part table that joins parts back.
+    parts: bool,
 }
 
 impl Publisher {
@@ -362,6 +364,17 @@ impl Publisher {
                 }
             }
             let (_, messages) = encoded.as_ref().expect("encoded");
+            if messages.len() > 1 && !self.parts {
+                // Tables made for an earlier version would load each part as a whole row.
+                tracing::error!(id = %row.id, size = row.size(), limit, "NATS export: the row is larger than a message and must be sent in parts, which export.nats.parts doesn't allow yet; it waits in the spool, and so do the rows behind it. Create the part table and views (see the NATS export docs), then set export.nats.parts = true");
+                failures += 1;
+                if q.pause(delay).await {
+                    return false;
+                }
+                delay = (delay * 2).min(RETRY_MAX);
+                encoded = None;
+                continue;
+            }
             let mut failed = None;
             for (id, payload) in &messages[sent..] {
                 let publish = PublishMessage::build().payload(payload.clone()).message_id(id);

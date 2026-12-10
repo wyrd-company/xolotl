@@ -128,6 +128,11 @@ pub struct NatsConfig {
     /// Include the request and response bodies. Without them a row holds the
     /// request log fields only.
     pub bodies: bool,
+    /// Send a row larger than a message in parts, which ClickHouse joins back
+    /// with the part table and views of the NATS export docs. Set it once they
+    /// exist: tables made for an earlier version would load each part as a
+    /// whole row. Until then such a row waits in the spool, with an error.
+    pub parts: bool,
     /// Ignored: bodies are never cut. A row larger than a message is sent in parts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_body_bytes: Option<usize>,
@@ -138,7 +143,15 @@ pub struct NatsConfig {
 
 impl Default for NatsConfig {
     fn default() -> Self {
-        Self { url: String::new(), stream: "XOLOTL".into(), ca_cert: None, bodies: true, max_body_bytes: None, queue_mb: None }
+        Self {
+            url: String::new(),
+            stream: "XOLOTL".into(),
+            ca_cert: None,
+            bodies: true,
+            parts: false,
+            max_body_bytes: None,
+            queue_mb: None,
+        }
     }
 }
 
