@@ -497,8 +497,9 @@ pub async fn rows(id: &str, stored: &Stored, bodies: bool) -> Vec<Exchange> {
         }
         rows.push(row);
     }
-    if rows.is_empty() && stored.interrupted {
-        // Stopped before any attempt answered: the request is all there is.
+    if rows.is_empty() {
+        // No attempt answered, because xolotl stopped or the spool failed
+        // first: the request is all there is, and it was accepted.
         let mut row = interrupted_row(&head, stored);
         row.id = id.to_string();
         if bodies {

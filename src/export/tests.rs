@@ -309,6 +309,24 @@ async fn a_full_spool_refuses_the_request_before_it_moves_on() {
 }
 
 #[tokio::test]
+async fn a_request_is_exported_when_the_spool_fails_before_the_first_response_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sink, mut rx) = collecting("test", true);
+    let exporter = Exporter::new(dir.path(), 1 << 30, vec![sink]).unwrap();
+    let capture = exporter.capture("/v1/messages", "team/laptop", Some(&Bytes::from_static(b"{\"q\":1}"))).await.unwrap();
+    let n = capture.attempt();
+    capture.break_spool();
+    assert!(capture.write_response(n, Bytes::from_static(b"event: message_start\n")).await.is_err());
+    capture.pending(n).submit(finished(&record("/v1/messages", 200), &[], false)).await;
+    drop(capture);
+    let row = next(&mut rx).await;
+    assert_eq!(row.request, "{\"q\":1}");
+    assert_eq!(row.status, 499);
+    assert!(row.error.starts_with("incomplete"), "{}", row.error);
+    exporter.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_exchange_interrupted_by_a_crash_is_exported_after_the_restart() {
     let dir = tempfile::tempdir().unwrap();
     {
