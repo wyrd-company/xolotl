@@ -231,6 +231,40 @@ impl Spool {
         Ok(files)
     }
 
+    /// Record the exchanges of the batch `sink` is about to deliver, so that
+    /// after a restart it tries the same batch again: a destination that
+    /// drops a repeated batch knows it only by its exchanges.
+    pub fn pin(&self, sink: &str, batch: &[PathBuf]) -> io::Result<()> {
+        let names: Vec<&str> = batch.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+        let path = self.root.join(format!("batch-{sink}"));
+        let tmp = path.with_extension("tmp");
+        let mut file =
+            std::os::unix::fs::OpenOptionsExt::mode(OpenOptions::new().write(true).create(true).truncate(true), 0o600).open(&tmp)?;
+        file.write_all(names.join("\n").as_bytes())?;
+        file.sync_data()?;
+        fs::rename(&tmp, &path)?;
+        sync_dir(&self.root)
+    }
+
+    /// The pinned batch of `sink`: those of its exchanges still waiting.
+    pub fn pinned(&self, sink: &str) -> io::Result<Vec<PathBuf>> {
+        let text = match fs::read_to_string(self.root.join(format!("batch-{sink}"))) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let dir = self.root.join(format!("sink-{sink}"));
+        Ok(text.lines().filter(|n| !n.is_empty() && !n.contains('/')).map(|n| dir.join(n)).filter(|p| p.exists()).collect())
+    }
+
+    /// `sink` delivered its pinned batch.
+    pub fn unpin(&self, sink: &str) -> io::Result<()> {
+        match fs::remove_file(self.root.join(format!("batch-{sink}"))) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Wakes when an exchange is handed to `sink`.
     pub fn notified(&self, sink: &str) -> Arc<tokio::sync::Notify> {
         self.notify.iter().find(|(s, _)| *s == sink).map(|(_, n)| n.clone()).unwrap_or_default()

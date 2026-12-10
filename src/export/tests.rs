@@ -139,9 +139,13 @@ async fn clickhouse() -> MockServer {
 }
 
 async fn columns(s: &MockServer, names: &[&str]) {
+    columns_and_engine(s, names, "ReplacingMergeTree SETTINGS non_replicated_deduplication_window = 1000").await;
+}
+
+async fn columns_and_engine(s: &MockServer, names: &[&str], engine: &str) {
     Mock::given(method("POST"))
         .and(body_string_contains("system.columns"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(names.join("\n")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!("{}\nengine:{engine}", names.join("\n"))))
         .mount(s)
         .await;
 }
@@ -380,6 +384,11 @@ async fn creates_the_table_then_inserts_batches() {
 
 #[tokio::test]
 async fn a_failed_insert_waits_in_the_spool_and_is_retried_with_one_token_across_a_restart() {
+    let submit = async |exporter: &Arc<Exporter>, q: u32| {
+        let capture = exporter.capture("/v1/messages", "team/laptop", Some(&bytes_of(&json!({"q": q})))).await.unwrap();
+        let n = capture.attempt();
+        capture.pending(n).submit(finished(&record("/v1/messages", 200), &[], false)).await;
+    };
     let s = clickhouse().await;
     // ClickHouse may have stored the first insert before it failed: the retry must be recognisable.
     Mock::given(method("POST"))
@@ -389,12 +398,9 @@ async fn a_failed_insert_waits_in_the_spool_and_is_retried_with_one_token_across
         .mount(&s)
         .await;
     let dir = tempfile::tempdir().unwrap();
-    let ch = ClickHouseConfig { create_table: false, batch_rows: 1, ..cfg(&s.uri()) };
+    let ch = ClickHouseConfig { create_table: false, batch_rows: 10, flush_secs: 1, ..cfg(&s.uri()) };
     let exporter = Exporter::new(dir.path(), 1 << 30, vec![clickhouse::start(ch.clone(), None, None).unwrap()]).unwrap();
-    let capture = exporter.capture("/v1/messages", "team/laptop", Some(&bytes_of(&json!({"q": 1})))).await.unwrap();
-    let n = capture.attempt();
-    capture.pending(n).submit(finished(&record("/v1/messages", 200), &[], false)).await;
-    drop(capture);
+    submit(&exporter, 1).await;
     // Stop while the batch waits for its retry: it stays in the spool.
     for _ in 0..100 {
         if received(&s).await.iter().any(|(q, _)| q.starts_with("INSERT")) {
@@ -402,11 +408,14 @@ async fn a_failed_insert_waits_in_the_spool_and_is_retried_with_one_token_across
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Another exchange arrives meanwhile: after the restart it must not join
+    // the batch, or the batch would carry another token and be stored twice.
+    submit(&exporter, 2).await;
     exporter.shutdown().await;
     assert!(exporter.spool().used() > 0, "the failed batch waits in the spool");
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&s).await;
     let exporter = Exporter::new(dir.path(), 1 << 30, vec![clickhouse::start(ch, None, None).unwrap()]).unwrap();
-    wait_for_inserts(&s, 2).await;
+    wait_for_inserts(&s, 3).await;
     exporter.shutdown().await;
     assert_eq!(exporter.spool().used(), 0);
     let reqs = s.received_requests().await.unwrap();
@@ -414,8 +423,9 @@ async fn a_failed_insert_waits_in_the_spool_and_is_retried_with_one_token_across
         .iter()
         .filter_map(|r| r.url.query_pairs().find(|(k, _)| k == "insert_deduplication_token").map(|(_, v)| v.into_owned()))
         .collect();
-    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens.len(), 3);
     assert_eq!(tokens[0], tokens[1], "the retry after the restart carries the same token");
+    assert_ne!(tokens[1], tokens[2]);
     assert!(
         reqs.iter()
             .filter(|r| r.url.query().is_some_and(|q| q.contains("INSERT")))
@@ -437,6 +447,42 @@ async fn a_table_without_the_body_columns_holds_the_rows_in_the_spool() {
     exporter.shutdown().await;
     assert!(inserted(&s).await.is_empty(), "nothing is inserted into a table that would drop the encodings");
     assert!(exporter.spool().used() > 0);
+}
+
+#[tokio::test]
+async fn a_table_that_keeps_repeated_inserts_holds_the_rows_in_the_spool() {
+    let s = MockServer::start().await;
+    // A table made by an earlier version.
+    columns_and_engine(
+        &s,
+        &["id", "request", "request_encoding", "response", "response_encoding"],
+        "MergeTree PARTITION BY toYYYYMM(started_at) ORDER BY (client_id, started_at)",
+    )
+    .await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&s).await;
+    let (_dir, exporter) = start(ClickHouseConfig { create_table: false, ..cfg(&s.uri()) }, None, None).unwrap();
+    let capture = exporter.capture("/v1/messages", "c", Some(&bytes_of(&json!({})))).await.unwrap();
+    let n = capture.attempt();
+    capture.pending(n).submit(finished(&record("/v1/messages", 200), &[], false)).await;
+    drop(capture);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    exporter.shutdown().await;
+    assert!(inserted(&s).await.is_empty(), "nothing is inserted into a table that could store a retried batch twice");
+    assert!(exporter.spool().used() > 0);
+}
+
+#[test]
+fn a_table_dedupes_when_replicated_or_given_a_window() {
+    for (engine, dedupes) in [
+        ("ReplicatedReplacingMergeTree('/t', '{replica}') ORDER BY id", true),
+        ("SharedMergeTree ORDER BY id", true),
+        ("ReplacingMergeTree ORDER BY id SETTINGS non_replicated_deduplication_window = 1000, index_granularity = 8192", true),
+        ("MergeTree ORDER BY id SETTINGS non_replicated_deduplication_window = 0", false),
+        ("MergeTree ORDER BY id SETTINGS index_granularity = 8192", false),
+        ("", false),
+    ] {
+        assert_eq!(clickhouse::dedupes(engine), dedupes, "{engine}");
+    }
 }
 
 #[test]

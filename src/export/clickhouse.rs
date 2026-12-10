@@ -152,6 +152,22 @@ SETTINGS non_replicated_deduplication_window = 1000",
     )
 }
 
+/// Marks the engine line in the answer of the column check.
+const ENGINE: &str = "engine:";
+
+/// Whether a table with this `engine_full` drops an insert repeated with the
+/// same `insert_deduplication_token`: a replicated table always does, any
+/// other only with `non_replicated_deduplication_window`.
+pub(super) fn dedupes(engine: &str) -> bool {
+    if engine.starts_with("Replicated") || engine.starts_with("Shared") {
+        return true;
+    }
+    engine.split("non_replicated_deduplication_window").nth(1).is_some_and(|rest| {
+        let n: String = rest.trim_start_matches([' ', '=']).chars().take_while(char::is_ascii_digit).collect();
+        n.parse::<u64>().is_ok_and(|n| n > 0)
+    })
+}
+
 struct Worker {
     cfg: ClickHouseConfig,
     client: Client,
@@ -202,8 +218,20 @@ impl Worker {
         let token = hex::encode(ids.finalize());
         let mut delay = RETRY_MIN;
         let mut failures = 0u32;
+        let mut pinned = false;
         loop {
-            match self.insert(&query, body.clone(), &token).await {
+            // Pinned, the batch is tried again whole after a restart, with the same token.
+            let tried = match pinned {
+                true => self.insert(&query, body.clone(), &token).await,
+                false => match q.pin(batch) {
+                    Ok(()) => {
+                        pinned = true;
+                        self.insert(&query, body.clone(), &token).await
+                    }
+                    Err(e) => Err(anyhow::Error::new(e).context("pinning the batch in the export spool")),
+                },
+            };
+            match tried {
                 Ok(()) => {
                     q.done(batch);
                     count(SINK, "inserted", rows.len());
@@ -240,13 +268,13 @@ impl Worker {
     /// The table must have every column whose loss would lose data: inserts
     /// skip a field the table has no column for.
     async fn check_columns(&self) -> Result<()> {
+        let (db, table) = (self.cfg.database.replace('\'', "\\'"), self.cfg.table.replace('\'', "\\'"));
         let sql = format!(
-            "SELECT name FROM system.columns WHERE database = '{}' AND table = '{}' FORMAT TSV",
-            self.cfg.database.replace('\'', "\\'"),
-            self.cfg.table.replace('\'', "\\'")
+            "SELECT name FROM system.columns WHERE database = '{db}' AND table = '{table}' \
+             UNION ALL SELECT concat('{ENGINE}', engine_full) FROM system.tables WHERE database = '{db}' AND name = '{table}' FORMAT TSV"
         );
         let text = self.client.select(&sql).await.context("reading the export table's columns")?;
-        let have: Vec<&str> = text.lines().collect();
+        let (engine, have): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| l.starts_with(ENGINE));
         anyhow::ensure!(
             !have.is_empty(),
             "the export table {}.{} doesn't exist; create it, or set create_table",
@@ -263,6 +291,13 @@ impl Worker {
             missing.is_empty(),
             "the export table lacks columns that hold the bodies, so rows wait in the spool until they are added: {}",
             missing.join("; ")
+        );
+        let engine = engine.first().map(|e| &e[ENGINE.len()..]).unwrap_or_default();
+        anyhow::ensure!(
+            dedupes(engine),
+            "the export table doesn't drop a repeated insert, so a batch retried after a lost answer would be stored twice; rows wait in the spool until it does: ALTER TABLE {}.{} MODIFY SETTING non_replicated_deduplication_window = 1000",
+            self.cfg.database,
+            self.cfg.table
         );
         Ok(())
     }

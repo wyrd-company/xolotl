@@ -97,7 +97,7 @@ CREATE USER xolotl IDENTIFIED BY '...';
 GRANT CREATE TABLE, INSERT ON xolotl.* TO xolotl;
 ```
 
-Before its first insert, xolotl reads the table's columns from `system.columns`,
+Before its first insert, xolotl reads the table's columns and engine from `system.columns` and `system.tables`,
 which these grants allow.
 
 For an `https` url signed by a private CA, point `ca_cert` at the CA's PEM
@@ -163,13 +163,18 @@ batch again, waiting up to 30 seconds between tries, until ClickHouse stores it.
 Rows wait in the spool meanwhile, and after a restart too. On shutdown xolotl
 inserts what waits for up to ten seconds, and leaves the rest for the next start.
 
-Every try of a batch carries the same `insert_deduplication_token`, even after a
-restart, so a batch that ClickHouse stored but did not acknowledge is not stored
-twice. That needs `non_replicated_deduplication_window` on the table, which the
-table xolotl creates has. A row can still be stored twice in rare cases, for
-example when xolotl is killed between an insert and removing its file. The
-table is a `ReplacingMergeTree` with `id` in its sort key, so ClickHouse merges
-the copies: for exact counts, use `FINAL` or `uniqExact(id)`.
+Every try of a batch carries the same `insert_deduplication_token`, so a batch
+that ClickHouse stored but did not acknowledge is not stored twice. Xolotl
+records which exchanges a batch holds in the spool before it first tries it,
+and after a restart tries that batch first, as it was, even if xolotl was
+killed between the insert and removing its files. The token needs a table that
+drops a repeated insert: a replicated table, or one with
+`non_replicated_deduplication_window`, which the table xolotl creates has.
+Xolotl checks this before its first insert, and while the table lacks it, rows
+wait in the spool and the error log gives the `ALTER TABLE` that sets it. The
+table xolotl creates is also a `ReplacingMergeTree` with `id` in its sort key,
+so a copy that got past the token anyway, for example from an insert more than
+1000 inserts old, is merged: for exact counts, use `FINAL`.
 
 Before its first insert, xolotl checks that the table has the `request`,
 `response`, `request_encoding` and `response_encoding` columns, unless
@@ -246,15 +251,18 @@ the body columns above when `bodies = true`.
 ### Upgrade a table
 
 Xolotl creates a table only when it is missing, so a table made by an earlier
-version lacks the newer columns. Until it has `request_encoding` and
-`response_encoding`, xolotl holds the rows in the spool and logs the statements
-to run:
+version lacks the newer columns and the deduplication window. Until it has
+`request_encoding`, `response_encoding` and the window, xolotl holds the rows in
+the spool and logs the statements to run:
 
 ```sql
 ALTER TABLE xolotl.llm_exchanges ADD COLUMN IF NOT EXISTS account_kind LowCardinality(String) AFTER account_id;
 ALTER TABLE xolotl.llm_exchanges ADD COLUMN IF NOT EXISTS request_encoding LowCardinality(String) AFTER request;
 ALTER TABLE xolotl.llm_exchanges ADD COLUMN IF NOT EXISTS response_encoding LowCardinality(String) AFTER response;
+ALTER TABLE xolotl.llm_exchanges MODIFY SETTING non_replicated_deduplication_window = 1000;
 ```
+
+A replicated table needs only the columns.
 
 Within a minute of the change, xolotl inserts what waited. Rows inserted before
 the change have empty new columns. Their `request_truncated` and
@@ -262,9 +270,10 @@ the change have empty new columns. Their `request_truncated` and
 stay false for new rows; a row an earlier version cut or dropped can't be
 recovered.
 
-A table made by an earlier version is a `MergeTree`, which keeps a row stored
-twice. Count those rows by distinct `id`, or move the data to a table made as
-above.
+A table made by an earlier version is a `MergeTree`, which doesn't merge a
+row stored twice. The window keeps a retried batch from being stored twice;
+rows an earlier version stored twice stay so. Count them by distinct `id`, or
+move the data to a table made as above.
 
 ## Example queries
 

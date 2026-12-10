@@ -629,6 +629,20 @@ impl Queue {
     /// exporter is stopping and nothing waits.
     pub async fn next(&mut self, max_rows: usize, max_bytes: usize) -> Option<Vec<Ready>> {
         let notify = self.spool.notified(self.name);
+        // A batch pinned before a restart goes first, as it was.
+        match self.spool.pinned(self.name) {
+            Ok(files) if !files.is_empty() => {
+                let mut batch = Vec::new();
+                for path in files {
+                    batch.extend(self.load(path).await);
+                }
+                if !batch.is_empty() {
+                    return Some(batch);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(sink = self.name, error = %e, "export spool: could not read the batch pinned before the restart"),
+        }
         loop {
             let waiting = notify.notified();
             let files = match self.spool.ready(self.name) {
@@ -693,12 +707,21 @@ impl Queue {
         }
     }
 
+    /// Keep `batch` together across a restart, until `done`. For a
+    /// destination that knows a repeated batch by its exchanges.
+    pub fn pin(&self, batch: &[Ready]) -> std::io::Result<()> {
+        self.spool.pin(self.name, &batch.iter().map(|r| r.path.clone()).collect::<Vec<_>>())
+    }
+
     /// The destination has stored these exchanges.
     pub fn done(&self, batch: &[Ready]) {
         for ready in batch {
             if let Err(e) = self.spool.release(&ready.path) {
                 tracing::error!(sink = self.name, file = %ready.path.display(), error = %e, "export spool: could not remove a delivered exchange; it may be delivered again");
             }
+        }
+        if let Err(e) = self.spool.unpin(self.name) {
+            tracing::error!(sink = self.name, error = %e, "export spool: could not remove the delivered batch's pin");
         }
     }
 
@@ -971,7 +994,7 @@ pub(crate) mod testing {
     pub async fn clickhouse_columns(s: &MockServer) {
         Mock::given(method("POST"))
             .and(body_string_contains("system.columns"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("id\nrequest\nrequest_encoding\nresponse\nresponse_encoding"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("id\nrequest\nrequest_encoding\nresponse\nresponse_encoding\nengine:ReplacingMergeTree SETTINGS non_replicated_deduplication_window = 1000"))
             .with_priority(1)
             .mount(s)
             .await;
