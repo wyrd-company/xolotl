@@ -118,7 +118,7 @@ pub struct Spool {
     limit: u64,
     /// Bytes of the files in the spool, each counted once.
     used: AtomicU64,
-    /// Serializes releases so that the last link's size is subtracted once.
+    /// Serializes link removals so that the last link's size is subtracted once.
     release: Mutex<()>,
     notify: Vec<(&'static str, Arc<tokio::sync::Notify>)>,
 }
@@ -216,8 +216,8 @@ impl Spool {
             sync_dir(&dir)?;
             notify.notify_one();
         }
-        fs::remove_file(path)?;
-        sync_dir(&self.root.join("active"))
+        // A destination may have delivered the exchange before the active link is removed.
+        self.release(path)
     }
 
     /// The finished exchanges waiting for `sink`, oldest first.
@@ -273,8 +273,7 @@ impl Spool {
         self.notify.iter().find(|(s, _)| *s == sink).map(|(_, n)| n.clone()).unwrap_or_default()
     }
 
-    /// `sink` has stored the exchange at `path`: remove its link, and free
-    /// the file once no destination still needs it.
+    /// Remove a link to an exchange and free its bytes once the last link is gone.
     pub fn release(&self, path: &Path) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let _guard = self.release.lock();
