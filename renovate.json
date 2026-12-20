@@ -2,5 +2,13 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>wyrd-company/.github:renovate-config"
+  ],
+  "packageRules": [
+    {
+      "description": "Hold chrono at 0.4.45 while 0.4.46 has no upstream release notes.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["chrono"],
+      "allowedVersions": "<=0.4.45"
+    }
   ]
 }
