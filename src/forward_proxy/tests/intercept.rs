@@ -46,7 +46,7 @@ fn ca(name: &str) -> CertifiedIssuer<'static, KeyPair> {
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.distinguished_name.push(DnType::CommonName, name);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+    CertifiedIssuer::self_signed(params, generate_p256_key()).unwrap()
 }
 
 /// What the origin received.
@@ -81,7 +81,7 @@ impl Origin {
     async fn start_refusing(alpn: &[&[u8]], handler: Handler, refuse: Refuse) -> Self {
         let ca = ca("origin test CA");
         let leaf = CertificateParams::new(vec![CAPTURE.to_owned(), OAUTH.to_owned()]).unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = generate_p256_key();
         let leaf = leaf.signed_by(&key, &ca).unwrap();
         let mut tls = tokio_rustls::rustls::ServerConfig::builder()
             .with_no_client_auth()
@@ -739,7 +739,7 @@ async fn an_upgrade_is_joined_as_a_tunnel() {
 /// short, or `stall` in the body.
 async fn misbehaving_origin() -> Origin {
     let ca = ca("origin test CA");
-    let key = KeyPair::generate().unwrap();
+    let key = generate_p256_key();
     let leaf = CertificateParams::new(vec![CAPTURE.to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
     let mut tls = tokio_rustls::rustls::ServerConfig::builder()
         .with_no_client_auth()

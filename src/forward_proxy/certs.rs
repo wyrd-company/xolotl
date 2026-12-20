@@ -402,7 +402,7 @@ mod tests {
                 permitted_subtrees: permitted.iter().map(|n| rcgen::GeneralSubtree::DnsName((*n).into())).collect(),
                 excluded_subtrees: excluded.iter().map(|n| rcgen::GeneralSubtree::DnsName((*n).into())).collect(),
             });
-            let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+            let cert = params.self_signed(&testpki::generate_p256_key()).unwrap();
             permits(&X509Certificate::from_der(cert.der()).unwrap().1, host).unwrap()
         };
         assert!(check(&["capture.example"], &[], "capture.example"));

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, CertifiedIssuer, DnType, GeneralSubtree, IsCa, KeyPair,
-    NameConstraints, SanType,
+    NameConstraints, PKCS_ECDSA_P256_SHA256, SanType,
 };
 use serde_json::{Value, json};
 use tokio_rustls::rustls::pki_types::CertificateDer;
@@ -17,6 +17,11 @@ use crate::vault::VaultClient;
 
 pub const MOUNT: &str = "pki_xolotl_proxy";
 pub const ROLE: &str = "xolotl-forward-proxy";
+
+/// Match the ECDSA P-256 keys in the documented proxy PKI setup.
+pub(super) fn generate_p256_key() -> KeyPair {
+    KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap()
+}
 
 /// Changes the test PKI makes to a certificate before signing it.
 pub type Tamper = Box<dyn Fn(&mut CertificateSigningRequestParams) + Send + Sync>;
@@ -67,7 +72,7 @@ impl TestPki {
         let mut root = CertificateParams::new(Vec::<String>::new()).unwrap();
         root.distinguished_name.push(DnType::CommonName, "xolotl test root");
         root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let root = CertifiedIssuer::self_signed(root, KeyPair::generate().unwrap()).unwrap();
+        let root = CertifiedIssuer::self_signed(root, generate_p256_key()).unwrap();
         let mut intermediate = CertificateParams::new(Vec::<String>::new()).unwrap();
         intermediate.distinguished_name.push(DnType::CommonName, "xolotl forward proxy");
         intermediate.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -75,7 +80,7 @@ impl TestPki {
             permitted_subtrees: permitted.iter().map(|name| GeneralSubtree::DnsName((*name).to_owned())).collect(),
             excluded_subtrees: vec![],
         });
-        let intermediate = CertifiedIssuer::signed_by(intermediate, KeyPair::generate().unwrap(), &root).unwrap();
+        let intermediate = CertifiedIssuer::signed_by(intermediate, generate_p256_key(), &root).unwrap();
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -114,7 +119,7 @@ impl TestPki {
 
 /// The public key of a key pair other than the CSR's.
 pub fn other_public_key() -> rcgen::PublicKey {
-    let key = KeyPair::generate().unwrap();
+    let key = generate_p256_key();
     let csr = CertificateParams::new(vec!["other.example".to_owned()]).unwrap().serialize_request(&key).unwrap();
     CertificateSigningRequestParams::from_pem(&csr.pem().unwrap()).unwrap().public_key
 }

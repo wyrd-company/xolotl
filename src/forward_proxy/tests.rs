@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
-use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinHandle;
@@ -10,6 +10,7 @@ use tokio_rustls::{TlsConnector, client};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
 
+use super::testpki::generate_p256_key;
 use super::*;
 use crate::config::Config;
 use crate::export::{Exporter, Sink};
@@ -24,6 +25,12 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_ENV: &str = "XOLOTL_TUNNEL_TEST_TRUST";
 const CLIENT_TEST: &str = "forward_proxy::tests::https_proxy_tunnels_without_an_exchange";
 
+fn self_signed(hostname: &str) -> CertifiedKey<KeyPair> {
+    let signing_key = generate_p256_key();
+    let cert = CertificateParams::new(vec![hostname.to_owned()]).unwrap().self_signed(&signing_key).unwrap();
+    CertifiedKey { cert, signing_key }
+}
+
 struct TestTls {
     dir: tempfile::TempDir,
     config: ForwardProxyTlsConfig,
@@ -34,7 +41,7 @@ impl TestTls {
     fn new(hostname: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = ForwardProxyTlsConfig { cert_file: dir.path().join("cert.pem"), key_file: dir.path().join("key.pem") };
-        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![hostname.to_owned()]).unwrap();
+        let CertifiedKey { cert, signing_key } = self_signed(hostname);
         std::fs::write(&config.cert_file, cert.pem()).unwrap();
         std::fs::write(&config.key_file, signing_key.serialize_pem()).unwrap();
         Self { dir, config, cert: cert.der().clone() }
@@ -108,8 +115,7 @@ impl Proxy {
         let listener = Listener::bind(Some(&config), interception.vault.as_ref()).await.unwrap().unwrap();
         let address = listener.tcp.local_addr().unwrap();
         let shutdown = CancellationToken::new();
-        let upstream_ca =
-            interception.upstream_ca.unwrap_or_else(|| generate_simple_self_signed(vec!["unused".into()]).unwrap().cert.der().clone());
+        let upstream_ca = interception.upstream_ca.unwrap_or_else(|| self_signed("unused").cert.der().clone());
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
         let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
@@ -421,10 +427,10 @@ fn validates_listen_ports_and_tls_material() {
     assert!(config.validate().unwrap_err().to_string().contains("must match"));
 
     config = valid;
-    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let mut params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
     params.not_before = rcgen::date_time_ymd(1999, 1, 1);
     params.not_after = rcgen::date_time_ymd(2000, 1, 1);
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = generate_p256_key();
     std::fs::write(&tls.config.cert_file, params.self_signed(&key).unwrap().pem()).unwrap();
     std::fs::write(&tls.config.key_file, key.serialize_pem()).unwrap();
     assert!(config.validate().unwrap_err().to_string().contains("expired or not-yet-valid"));
