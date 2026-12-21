@@ -679,7 +679,8 @@ async fn an_upgrade_is_joined_as_a_tunnel() {
             assert_eq!(request.headers()["upgrade"], "websocket");
             assert_eq!(request.headers()["connection"], "upgrade");
             assert_eq!(request.headers()["host"], CAPTURE, "a request without Host gets the CONNECT host");
-            assert_eq!(request.uri(), MODEL_PATH);
+            assert_eq!(request.uri().path(), MODEL_PATH);
+            assert_eq!(request.uri().query(), Some("alt=sse&label=a%2Fb"));
             let upgrade = hyper::upgrade::on(&mut request);
             tokio::spawn(async move {
                 let mut io = TokioIo::new(upgrade.await.unwrap());
@@ -711,9 +712,10 @@ async fn an_upgrade_is_joined_as_a_tunnel() {
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let stream = TlsConnector::from(Arc::new(tls)).connect(ServerName::try_from(CAPTURE).unwrap(), stream).await.unwrap();
     let mut stream = BufReader::new(stream);
-    // An absolute-form target with no Host header.
-    let request =
-        format!("POST https://{CAPTURE}{MODEL_PATH} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 0\r\n\r\n");
+    // An absolute-form target with a mixed-case scheme and no Host header.
+    let request = format!(
+        "POST HtTpS://{CAPTURE}{MODEL_PATH}?alt=sse&label=a%2Fb HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 0\r\n\r\n"
+    );
     stream.get_mut().write_all(request.as_bytes()).await.unwrap();
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
