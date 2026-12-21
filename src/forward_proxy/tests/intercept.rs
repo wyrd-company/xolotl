@@ -395,6 +395,27 @@ async fn an_http1_client_reaches_an_h2_upstream_with_its_host_as_the_authority()
 }
 
 #[tokio::test]
+async fn an_http2_head_response_keeps_the_content_length_without_a_body() {
+    let handler: Handler = Arc::new(|request| {
+        Box::pin(async move {
+            assert_eq!(request.version(), http::Version::HTTP_2);
+            assert_eq!(request.method(), http::Method::HEAD);
+            HttpResponse::builder().header("content-length", "4").body(full("")).unwrap()
+        })
+    });
+    let origin = Origin::start(&[b"h2"], handler).await;
+    let s = setup(&origin, None, TEST_TIMEOUT).await;
+    let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
+
+    let response = client.head(format!("https://{CAPTURE}/head")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.version(), http::Version::HTTP_2);
+    assert_eq!(response.headers()["content-length"], "4");
+    assert!(response.bytes().await.unwrap().is_empty());
+    s.proxy.stop().await;
+}
+
+#[tokio::test]
 async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     let clickhouse = wiremock::MockServer::start().await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).expect(1).mount(&clickhouse).await;
@@ -733,6 +754,30 @@ async fn an_upgrade_is_joined_as_a_tunnel() {
     timeout(TEST_TIMEOUT, stream.read_exact(&mut pong)).await.unwrap().unwrap();
     assert_eq!(&pong, b"pong");
     assert!(timeout(Duration::from_millis(200), rows.recv()).await.is_err(), "an upgrade is not captured");
+    s.proxy.stop().await;
+}
+
+#[tokio::test]
+async fn a_declined_upgrade_returns_the_upstream_response() {
+    let handler: Handler = Arc::new(|request| {
+        Box::pin(async move {
+            assert_eq!(request.headers()["upgrade"], "websocket");
+            HttpResponse::builder().status(403).body(full("upgrade declined")).unwrap()
+        })
+    });
+    let origin = Origin::start(&[b"http/1.1"], handler).await;
+    let s = setup(&origin, None, TEST_TIMEOUT).await;
+    let client = client(&s.proxy, &s.key, &[&s.pki.root], true);
+
+    let response = client
+        .get(format!("https://{CAPTURE}/upgrade"))
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(response.text().await.unwrap(), "upgrade declined");
     s.proxy.stop().await;
 }
 
