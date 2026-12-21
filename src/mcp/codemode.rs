@@ -268,7 +268,18 @@ async fn run(
     // something that never settles.
     let grace = deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(1);
     let result = tokio::select! {
-        r = tokio::time::timeout(grace, evaluated) => r.unwrap_or_else(|_| Err(timeout_msg.clone())),
+        r = tokio::time::timeout(grace, evaluated) => match r {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                // The job error carries a handle to the exception in this runtime.
+                let message = context.with(|ctx| match error.into_value(&ctx) {
+                    Ok(exception) => js_error(&ctx, ctx.throw(exception)),
+                    Err(error) => error.to_string(),
+                }).await;
+                Err(message)
+            }
+            Err(_) => Err(timeout_msg.clone()),
+        },
         _ = stop.wait_for(|stop| *stop) => Err("execution cancelled".to_string()),
     };
     if Instant::now() >= deadline && result.as_ref().is_err_and(|e| e.contains("interrupted")) {
@@ -652,6 +663,8 @@ mod tests {
 
         let e = run("throw new TypeError('bad')").await.result.unwrap_err();
         assert!(e.starts_with("TypeError: bad"), "{e}");
+        let e = run("return Promise.reject(new RangeError('rejected'))").await.result.unwrap_err();
+        assert!(e.starts_with("RangeError: rejected"), "{e}");
         assert!(run("return (").await.result.unwrap_err().contains("SyntaxError"));
         assert!(run("await gh_work.x(5)").await.result.unwrap_err().contains("must be an object"));
 
@@ -832,7 +845,9 @@ mod tests {
         let quick = Limits { timeout: Duration::from_millis(300), ..limits() };
         let host: Arc<dyn ToolHost> = Arc::new(Echo);
         let ns = || vec![("gh_work".to_string(), "gh-work".to_string())];
-        for code in ["while (true) {}", "await gh_work.slow({})", "await new Promise(() => {})"] {
+        let scripts =
+            ["while (true) {}", "await Promise.resolve(); while (true) {}", "await gh_work.slow({})", "await new Promise(() => {})"];
+        for code in scripts {
             let started = Instant::now();
             let o = execute(code, ns(), host.clone(), quick.clone(), None).await;
             assert!(o.result.unwrap_err().contains("timed out"), "{code}");
