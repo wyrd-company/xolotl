@@ -28,9 +28,10 @@ jobs:
           fetch-tags: true
       - name: Fetch the annotated tag object
         run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-      - uses: wyrd-company/intentional@0.6.1
+      - uses: wyrd-company/intentional@e060336ee919d107c27a16bceb32120c63d781f1 # 0.6.1
         with:
           command: check
+          # The action now defaults to its own version. Keep the release guard on CLI 0.4.1.
           intentional-version: 0.4.1
       - name: Require an Intentional release record
         id: verify
