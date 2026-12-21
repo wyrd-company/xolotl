@@ -33,6 +33,7 @@ pub const CALLBACK_PATH: &str = "/admin/mcp/oauth/callback";
 pub const CLIENT_METADATA_PATH: &str = "/admin/mcp/oauth/client-metadata.json";
 /// How long a started login can be completed.
 const FLOW_TTL: Duration = Duration::from_secs(15 * 60);
+const UNVERIFIED_ISSUER: &str = "the issuer of the saved OAuth tokens could not be verified";
 
 fn public_url(cfg: &Config) -> Option<&str> {
     cfg.server.public_url.as_deref().map(|u| u.trim_end_matches('/'))
@@ -420,7 +421,7 @@ impl CredentialStore for StoreHandle {
         let mut st = self.store.locked().await?;
         if st.record.generation == self.generation {
             st.record.credentials = None;
-            st.record.needs_login = Some("the authorization server changed".into());
+            st.record.needs_login = Some(UNVERIFIED_ISSUER.into());
             self.store.persist(&mut st).await;
         }
         Ok(())
@@ -465,8 +466,8 @@ pub async fn authorized_client(
     let mut manager = AuthorizationManager::new(server.url.as_str()).await?;
     manager.set_credential_store(StoreHandle::session(store.clone(), generation));
     if !manager.initialize_from_store().await.context("restoring the OAuth login")? {
-        store.mark_needs_login("the authorization server changed").await;
-        anyhow::bail!("sign-in needed (the authorization server changed): run `xolotl mcp login {name}`");
+        store.mark_needs_login(UNVERIFIED_ISSUER).await;
+        anyhow::bail!("sign-in needed ({UNVERIFIED_ISSUER}): run `xolotl mcp login {name}` or use the web UI");
     }
     // `initialize_from_store` restores only the client id.
     if let Some(reg) = store.registration().await {

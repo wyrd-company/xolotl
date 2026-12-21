@@ -2060,6 +2060,8 @@ mod mcp_gateway {
         let out: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["result"], json!({"sum": 5, "one": "Bearer one", "two": "Bearer two"}));
         assert_eq!(out["calls"].as_array().unwrap().len(), 3);
+        let servers = g.h.state.mcp.servers().await.unwrap();
+        assert_eq!(servers[0].status.protocol_version.as_deref(), Some("2026-07-28"));
 
         // Denied tools and tool errors throw inside the code.
         let (_, out) = call(&c, "execute", json!({"code": "try { await calc.delete_everything() } catch (e) { return e.message }"})).await;
@@ -2141,6 +2143,49 @@ mod mcp_gateway {
     }
 
     #[tokio::test]
+    async fn gateway_lists_tools_as_one_page_for_modern_and_legacy_clients() {
+        let h = harness().await;
+        let key = h.key(mcp_policy(&["*"], &[])).await;
+        let auth = format!("Bearer {key}");
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+
+        for (version, params) in [
+            ("2025-11-25", None),
+            ("2025-11-25", Some(Value::Null)),
+            ("2025-11-25", Some(json!({}))),
+            ("2025-11-25", Some(json!({"cursor": "previous-page"}))),
+            ("2026-07-28", Some(json!({"_meta": meta}))),
+        ] {
+            let mut request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            if let Some(params) = params {
+                request["params"] = params;
+            }
+            let (status, body) = h
+                .call_with(
+                    "POST",
+                    "/mcp",
+                    &[
+                        ("host", "localhost"),
+                        ("authorization", &auth),
+                        ("accept", "application/json, text/event-stream"),
+                        ("mcp-protocol-version", version),
+                        ("mcp-method", "tools/list"),
+                    ],
+                    Some(request.clone()),
+                )
+                .await;
+            assert_eq!(status, 200, "{version} {request}: {body}");
+            let result = &body["result"];
+            let names = result["tools"].as_array().unwrap_or_else(|| panic!("{version} {request}: {body}"));
+            assert_eq!(names.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["search", "execute"]);
+            assert!(result.get("nextCursor").is_none(), "{version} {request}: {body}");
+        }
+    }
+
+    #[tokio::test]
     async fn gateway_refuses_unadvertised_methods_and_malformed_json() {
         let h = harness().await;
         let key = h.key(mcp_policy(&["*"], &[])).await;
@@ -2180,6 +2225,53 @@ mod mcp_gateway {
         assert_eq!(r.status(), 400);
         let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"], -32700);
+    }
+
+    #[tokio::test]
+    async fn upstream_falls_back_to_initialize_and_renews_an_expired_session() {
+        use axum::http::{HeaderValue, Method, StatusCode};
+        use axum::response::IntoResponse;
+        use parking_lot::Mutex;
+
+        let sessions = Arc::new(Mutex::new(Vec::<HeaderValue>::new()));
+        let expired = Arc::new(Mutex::new(None::<HeaderValue>));
+        let legacy_only = {
+            let sessions = sessions.clone();
+            let expired = expired.clone();
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let sessions = sessions.clone();
+                let expired = expired.clone();
+                async move {
+                    if req.headers().get("mcp-method").is_some_and(|m| m == "server/discover") {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if req.method() == Method::POST
+                        && let Some(session) = req.headers().get("mcp-session-id")
+                    {
+                        sessions.lock().push(session.clone());
+                        if expired.lock().as_ref() == Some(session) {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                    }
+                    next.run(req).await
+                }
+            }
+        };
+        let service: StreamableHttpService<Upstream, rmcp::transport::streamable_http_server::session::local::LocalSessionManager> =
+            StreamableHttpService::new(|| Ok(Upstream), Default::default(), StreamableHttpServerConfig::default());
+        let upstream = serve(axum::Router::new().nest_service("/mcp", service).layer(axum::middleware::from_fn(legacy_only))).await;
+        let h = harness_with(|cfg| {
+            cfg.mcp.servers.insert("legacy".into(), McpServerConfig { url: format!("http://{upstream}/mcp"), ..Default::default() });
+        })
+        .await;
+
+        assert_eq!(h.state.mcp.refresh("legacy").await.unwrap(), 4);
+        let first = sessions.lock().last().expect("initialize established a session").clone();
+        *expired.lock() = Some(first.clone());
+        assert_eq!(h.state.mcp.refresh("legacy").await.unwrap(), 4);
+        assert_ne!(sessions.lock().last().unwrap(), &first, "refresh established a new session");
+        let status = h.state.mcp.servers().await.unwrap();
+        assert_eq!(status[0].status.protocol_version.as_deref(), Some("2025-11-25"));
     }
 
     #[tokio::test]
@@ -2624,6 +2716,35 @@ mod mcp_gateway {
             assert_eq!(status, 400, "a login completes once");
             assert_eq!(h.call("DELETE", "/admin/mcp/servers/cloud/oauth", Some(&h.admin), None).await.0, 200);
             assert!(whoami(hub).await.unwrap_err().contains("sign-in needed (signed out)"));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_saved_login_without_a_token_issuer_requires_one_new_sign_in() {
+            let a = auth_server().await;
+            let h = oauth_harness(&a, |_| {}).await;
+            login(&h.state.mcp, &a).await;
+
+            // Recreate the credential format written before rmcp recorded token issuers.
+            let path = "mcp/cloud/oauth";
+            let mut record = h.state.secrets.get(path).await.unwrap().unwrap();
+            assert_eq!(record["registration"]["issuer"], a.base);
+            let credentials = record.get_mut("credentials").unwrap().as_object_mut().unwrap();
+            assert_eq!(credentials.remove("issuer").unwrap(), a.base);
+            h.state.secrets.put(path, record).await.unwrap();
+
+            let hub = McpHub::new(&h.state.cfg, h.state.secrets.clone(), h.state.db.clone());
+            let error = whoami(&hub).await.unwrap_err();
+            assert!(error.contains("the issuer of the saved OAuth tokens could not be verified"), "{error}");
+            assert!(error.contains("xolotl mcp login cloud"), "{error}");
+            assert_eq!(a.token_calls.load(Ordering::SeqCst), 1, "the old refresh token was never sent");
+            let record = h.state.secrets.get(path).await.unwrap().unwrap();
+            assert!(!record.contains_key("credentials"));
+            assert_eq!(record["registration"]["client_id"], "dyn-client");
+
+            login(&hub, &a).await;
+            assert_eq!(a.registrations.load(Ordering::SeqCst), 1, "the client registration was reused");
+            let restarted = McpHub::new(&h.state.cfg, h.state.secrets.clone(), h.state.db.clone());
+            assert_eq!(whoami(&restarted).await.unwrap(), "Bearer at-2");
         }
 
         #[tokio::test(flavor = "multi_thread")]

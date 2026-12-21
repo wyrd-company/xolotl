@@ -136,6 +136,8 @@ logout linear`, forgets them. When the server refuses the tokens, the card
 shows **Sign-in needed** (`SIGN-IN` in `xolotl mcp servers`), and calls fail
 until you sign in again.
 
+Xolotl also asks you to sign in again if it cannot verify which authorization server issued the saved tokens. Sign in from the server card or run `xolotl mcp login <server>` to resume tool calls.
+
 If checking the callback status fails, the page shows the underlying error and
 states that sign-in has not been confirmed. Select **Retry status**, or cancel
 and start a new sign-in if the flow expired. An authorization rejection also
