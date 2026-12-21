@@ -69,9 +69,10 @@ metrics_interval_secs = 30
 # rows wait in the stream while ClickHouse is down. The stream must exist.
 # Credentials are the vault secret `xolotl/nats` (user and password, or creds).
 # [export.nats]
-# url = "nats://nats:4222"         # tls:// requires TLS. Env: XOLOTL_NATS_URL
+# url = "nats://nats:4222"         # tls:// requires TLS for the whole list. Env: XOLOTL_NATS_URL
+# List each TLS failover address, separated by commas, using the DNS name or IP in its certificate.
 # stream = "XOLOTL"
-# ca_cert = "/etc/xolotl/nats-ca.pem"   # TLS with a private CA
+# ca_cert = "/etc/xolotl/nats-ca.pem"   # requires TLS, including with nats://
 # bodies = true
 # schema = 2                       # 2 once ClickHouse has this version's tables (see the NATS export docs)
 

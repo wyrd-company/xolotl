@@ -301,6 +301,26 @@ async fn nats_checks_the_stream_after_connecting() {
 
 #[tokio::test]
 #[ignore = "needs a NATS server"]
+async fn nats_private_ca_requires_tls_even_with_a_nats_url() {
+    let _turn = SERVER.lock().await;
+    let Some(s) = Server::new(&[SUBJECTS], -1).await else { return };
+    assert!(s.url.starts_with("nats://"), "the test needs a plaintext NATS server");
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let cert = params.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap();
+    std::fs::write(&ca, cert.pem()).unwrap();
+
+    let cfg = NatsConfig { ca_cert: Some(ca), ..s.cfg() };
+    let (opts, servers) = options(&cfg, None).unwrap();
+    let err = opts.connect(servers).await.expect_err("a CA file requires TLS");
+    assert_eq!(err.kind(), async_nats::ConnectErrorKind::Tls);
+    s.delete().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a NATS server"]
 async fn nats_publishes_each_row_once() {
     let _turn = SERVER.lock().await;
     let Some(s) = Server::new(&[SUBJECTS], -1).await else { return };

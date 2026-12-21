@@ -117,13 +117,13 @@ impl ExportConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NatsConfig {
-    /// Server URL, e.g. `nats://nats:4222`, or `tls://` to require TLS.
-    /// Several servers of one cluster are separated by commas.
+    /// Server URL, e.g. `nats://nats:4222`. A `tls://` URL requires TLS for
+    /// the entire comma-separated server list. List each TLS failover address.
     pub url: String,
     /// The stream that stores the rows. It must exist, and its subjects must
     /// cover `xolotl.exchanges.>`; xolotl checks both after connecting.
     pub stream: String,
-    /// PEM CA bundle for a privately signed NATS certificate.
+    /// PEM CA bundle for a privately signed NATS certificate. Requires TLS.
     pub ca_cert: Option<PathBuf>,
     /// Include the request and response bodies. Without them a row holds the
     /// request log fields only.

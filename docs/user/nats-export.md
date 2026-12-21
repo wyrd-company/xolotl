@@ -303,9 +303,9 @@ Then configure the export:
 
 ```toml
 [export.nats]
-url = "nats://nats:4222"         # tls:// requires TLS. Several servers: comma-separated. Env: XOLOTL_NATS_URL
+url = "nats://nats:4222"         # tls:// requires TLS for the whole list. Env: XOLOTL_NATS_URL
 stream = "XOLOTL"                # must exist, with subjects covering xolotl.exchanges.>
-# ca_cert = "/etc/xolotl/nats-ca.pem"  # PEM CA bundle for a server with a private CA
+# ca_cert = "/etc/xolotl/nats-ca.pem"  # requires TLS, including with nats://
 bodies = true                    # false: no request, response or output
 schema = 2                       # the tables above; 1 for tables made by an earlier version
 
@@ -313,6 +313,10 @@ schema = 2                       # the tables above; 1 for tables made by an ear
 # spool_dir = "/data/export-spool"   # default: export-spool beside the database
 spool_mb = 4096                  # once full, new requests are refused with 503
 ```
+
+Use `tls://` to require TLS. A single `tls://` entry requires TLS for every server in the list. Setting `ca_cert` also requires TLS, even with a `nats://` URL. For a private CA, keep `ca_cert` and make sure the servers offer TLS before upgrading. For an intentionally plaintext server, use `nats://` without a CA file.
+
+For TLS failover, list every server in `url`, separated by commas. Use the DNS name or IP address listed in each server's certificate. NATS 2.10 and 2.11 can leave Xolotl without a failover address if you configure only one server, because they send the initial peer list before TLS starts. List peers whose certificates identify them only by IP explicitly on newer servers too. On NATS 2.12 and later, a TLS connection can take up to 5 extra seconds while the client waits for the server's peer announcement.
 
 Set `schema = 2` once the tables above exist. The default, 1, is for tables
 made by an earlier version: they would load each part of a split row as if it
