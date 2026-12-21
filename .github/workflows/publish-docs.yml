@@ -40,7 +40,7 @@ jobs:
     outputs:
       publish: ${{ steps.check.outputs.publish }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -60,7 +60,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.check.result != 'failure' &&
       (github.event_name == 'workflow_dispatch' || needs.check.outputs.publish == 'true') }}
-    uses: wyrd-company/wyrd.foo/.github/workflows/publish-docs.yml@v2
+    uses: wyrd-company/wyrd.foo/.github/workflows/publish-docs.yml@5b0c4d53299c778e83426e0946274ba715447f92 # v2
     with:
       ref: ${{ inputs.ref || github.ref_name }}
       feature: ${{ inputs.feature || false }}
