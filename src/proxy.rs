@@ -103,7 +103,7 @@ pub fn forward_response_headers(src: &reqwest::header::HeaderMap) -> HeaderMap {
 
 /// Remove `name` and set it to `value`.
 pub fn set_header(h: &mut HeaderMap, name: &'static str, value: &str) {
-    if let Ok(v) = HeaderValue::from_str(value) {
+    if let Ok(v) = HeaderValue::from_bytes(value.as_bytes()) {
         h.insert(HeaderName::from_static(name), v);
     }
 }

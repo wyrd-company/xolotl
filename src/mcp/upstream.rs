@@ -161,7 +161,7 @@ impl Upstream {
         let mut out = HashMap::new();
         for (k, v) in &self.cfg.headers {
             let value = super::render_template(v, &secret).with_context(|| format!("header {k}"))?;
-            let mut value = HeaderValue::from_str(&value).with_context(|| format!("header {k} is not a valid header value"))?;
+            let mut value = HeaderValue::from_bytes(value.as_bytes()).with_context(|| format!("header {k} is not a valid header value"))?;
             value.set_sensitive(true);
             out.insert(HeaderName::from_bytes(k.as_bytes())?, value);
         }

@@ -776,7 +776,10 @@ impl ProviderConfig {
         }
         for (k, v) in &self.headers {
             anyhow::ensure!(k.parse::<axum::http::HeaderName>().is_ok(), "provider {name:?}: {k:?} is not a header name");
-            anyhow::ensure!(v.parse::<axum::http::HeaderValue>().is_ok(), "provider {name:?}: header {k:?} has an invalid value");
+            anyhow::ensure!(
+                axum::http::HeaderValue::from_bytes(v.as_bytes()).is_ok(),
+                "provider {name:?}: header {k:?} has an invalid value"
+            );
         }
         Ok(())
     }

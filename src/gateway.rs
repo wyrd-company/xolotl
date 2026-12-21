@@ -465,7 +465,7 @@ impl Gateway {
             }
         }
         for (k, v) in &cfg.headers {
-            if let (Ok(name), Ok(val)) = (k.parse::<axum::http::HeaderName>(), v.parse::<axum::http::HeaderValue>()) {
+            if let (Ok(name), Ok(val)) = (k.parse::<axum::http::HeaderName>(), axum::http::HeaderValue::from_bytes(v.as_bytes())) {
                 headers.insert(name, val);
             }
         }
@@ -731,6 +731,31 @@ mod tests {
         );
         secrets.put(&format!("providers/{name}"), json!({"api_key": format!("key-{name}")}).as_object().unwrap().clone()).await.unwrap();
         Gateway::new(&cfg, secrets, reqwest::Client::new(), Db::in_memory().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn forwards_configured_header_value_as_opaque_bytes() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(200)).expect(1).mount(&upstream).await;
+        let g = Gateway::new(
+            &GatewayConfig { providers: BTreeMap::new() },
+            Arc::new(MemoryStore::default()),
+            reqwest::Client::new(),
+            Db::in_memory().await.unwrap(),
+        );
+        let value = "café";
+        let cfg = ProviderConfig {
+            kind: ProviderKind::OpenaiCompatible,
+            base_url: Some(upstream.uri()),
+            no_auth: true,
+            headers: BTreeMap::from([("x-label".into(), value.into())]),
+            ..Default::default()
+        };
+        g.put_provider("p", cfg, None, true).await.unwrap();
+        let (response, _) = g.send("p", Method::GET, "/v1/models", HeaderMap::new(), "".into()).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests[0].headers["x-label"].as_bytes(), value.as_bytes());
     }
 
     #[tokio::test]
