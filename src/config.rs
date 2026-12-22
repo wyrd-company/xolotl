@@ -386,7 +386,7 @@ impl McpServerConfig {
             crate::mcp::template_fields(value).with_context(|| format!("mcp server {name:?}: header {header:?}"))?;
         }
         anyhow::ensure!(
-            self.oauth.client_id.is_none() && self.oauth.scopes.is_empty() || self.auth == McpAuth::Oauth,
+            self.auth == McpAuth::Oauth || self.oauth == McpServerOAuthConfig::default(),
             "mcp server {name:?}: oauth settings need auth = \"oauth\""
         );
         Ok(())
