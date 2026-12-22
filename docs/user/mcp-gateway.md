@@ -79,7 +79,7 @@ You can't change servers from the config file at runtime.
 | `headers` | Headers sent upstream. `{field}` is filled from the OpenBao secret `mcp/<name>` |
 | `auth` | `headers` (default) or `oauth` |
 | `oauth.client_id` | A client registered with the authorization server beforehand. Takes precedence over `oauth.registration` |
-| `oauth.registration` | `auto` (default), `dynamic`, or `client-metadata-document` |
+| `oauth.registration` | `auto` (default), `dynamic`, or `client-metadata-document`. Setting a mode other than `auto` requires `auth = "oauth"` |
 | `oauth.scopes` | Scopes to ask for. Default: what the server asks for |
 | `timeout_secs` | Limit for one tool call. Default 60 |
 

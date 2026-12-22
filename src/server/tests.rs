@@ -2454,6 +2454,7 @@ mod mcp_gateway {
             (json!({"name": "Bad", "url": url}), 400),
             (json!({"name": "bad", "url": url, "colour": "red"}), 400),
             (json!({"name": "bad", "url": url, "oauth": {"client_id": "x"}}), 400),
+            (json!({"name": "bad", "url": url, "oauth": {"registration": "dynamic"}}), 400),
         ] {
             let (got, err) = h.call("POST", "/admin/mcp/servers", Some(&h.admin), Some(body.clone())).await;
             assert_eq!(got, status, "{body}: {err}");
@@ -2864,8 +2865,15 @@ mod mcp_gateway {
                 assert!(h.state.secrets.get("mcp/live/oauth").await.unwrap().is_none(), "{changed}: old login removed");
             }
 
-            // So does switching to headers and back.
+            // A pre-registered client keeps its login when only the unused mode changes.
             login_to(hub, &a, "live").await;
+            let mut mode_update = def(json!({"oauth": {"client_id": "other", "scopes": ["tools"]}}));
+            mode_update.oauth.registration = McpOAuthRegistration::Dynamic;
+            hub.put_server("live", mode_update, false).await.unwrap();
+            assert!(call("live").await.is_ok());
+            assert!(h.state.secrets.get("mcp/live/oauth").await.unwrap().unwrap().contains_key("credentials"));
+
+            // Switching to headers and back ends the login.
             let headers = serde_json::from_value::<McpServerConfig>(json!({"url": format!("{}/mcp", a.base)})).unwrap();
             hub.put_server("live", headers, false).await.unwrap();
             hub.put_server("live", def(json!({"oauth": {"client_id": "other", "scopes": ["tools"]}})), false).await.unwrap();

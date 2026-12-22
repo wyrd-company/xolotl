@@ -149,12 +149,11 @@ struct Record {
     #[serde(default)]
     generation: u64,
     /// The server settings the login was made for ([`login_fingerprint`]).
-    /// A login made for another URL, client id or scopes is not used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
 }
 
-/// What a login depends on: the resource URL, the client settings and the scopes.
+/// A fingerprint of the resource URL, client ID, scopes and effective registration mode.
 pub fn login_fingerprint(cfg: &McpServerConfig) -> String {
     let mut login = json!({"url": cfg.url, "client_id": cfg.oauth.client_id, "scopes": cfg.oauth.scopes});
     let mode = cfg.oauth.registration_mode();
@@ -221,8 +220,7 @@ impl OAuthStore {
             Some(m) => Some(serde_json::from_value(Value::Object(m)).map_err(|e| AuthError::CredentialStoreError(e.to_string()))?),
             None => None,
         };
-        // A login made for other server settings (URL, client id, scopes) is
-        // not this server's: nothing of it is used, and the next write replaces it.
+        // Ignore a saved login whose fingerprint differs from the current server settings.
         let record = record.map(|r| {
             if r.fingerprint.as_deref() == Some(self.fingerprint.as_str()) {
                 r

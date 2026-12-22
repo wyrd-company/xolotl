@@ -125,9 +125,9 @@ Tokens live in the vault at `mcp/<name>/oauth` together with the client registra
   - Logins in progress are cancelled when the server is signed out, removed or replaced.
 - **Other instances:** writes use check-and-set. On a conflict, the stored record wins when its generation differs, for example after a sign-out or new login elsewhere. Within the same generation, the newer token wins. The 60 s sync re-reads the record, so a sign-out elsewhere also reaches a connection that is already open.
 - **Vault failures:** a token whose vault write fails keeps working from memory. It shows as unsaved and is retried every 15 s, through the same check-and-set, so a sign-out or removal that happened meanwhile is kept.
-- **Editing a server:** changing only fields the login doesn't depend on (description, headers, timeout) keeps the login. Changing the URL, the auth mode or the OAuth settings starts a new one.
+- **Editing a server:** changing only fields the login doesn't depend on (description, headers, timeout) keeps the login. Changing the URL, auth mode, client ID, scopes or effective registration mode starts a new one.
   - Through the API, the old login is deleted.
-  - The login record also carries a fingerprint of the URL, client id and scopes it was made for. A login whose fingerprint doesn't match the server's current settings is never used, which covers config-file edits across a restart.
+  - The login record also carries a fingerprint of the URL, client ID, scopes and effective registration mode it was made for. A login whose fingerprint doesn't match the server's current settings is never used, which covers config-file edits across a restart.
 
 These mark the server **sign-in needed**:
 
