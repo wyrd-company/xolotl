@@ -13,6 +13,7 @@ pub mod keys;
 pub mod limits;
 pub mod mcp;
 pub mod metadata;
+mod net;
 pub mod policy;
 pub mod proxy;
 pub mod secrets;

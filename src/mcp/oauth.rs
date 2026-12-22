@@ -21,7 +21,7 @@ use rmcp::transport::auth::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Config, McpServerConfig};
+use crate::config::{Config, McpOAuthRegistration, McpServerConfig};
 use crate::db::now;
 use crate::secrets::{Conflict, Secrets};
 
@@ -49,12 +49,50 @@ pub fn redirect_uri(cfg: &Config) -> String {
     }
 }
 
-/// The client metadata document URL, when there is one to offer.
-pub fn client_metadata_url(cfg: &Config) -> Option<String> {
-    if let Some(u) = &cfg.mcp.oauth.client_metadata_url {
-        return Some(u.clone());
+/// The document's URL, including private HTTPS deployments that opt in per server.
+fn client_metadata_url(cfg: &Config) -> Option<String> {
+    cfg.mcp.oauth.client_metadata_url.clone().or_else(|| {
+        let base = public_url(cfg)?;
+        let url = url::Url::parse(base).ok()?;
+        (url.scheme() == "https").then(|| format!("{base}{CLIENT_METADATA_PATH}"))
+    })
+}
+
+/// Auto uses the URL's host as a reachability hint. DNS and TLS are checked by the authorization server.
+fn public_https_host(cfg: &Config) -> bool {
+    let Some(url) = public_url(cfg).and_then(|base| url::Url::parse(base).ok()).filter(|url| url.scheme() == "https") else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            host.contains('.')
+                && !["internal", "local", "lan", "home.arpa", "localhost"]
+                    .iter()
+                    .any(|suffix| host == *suffix || host.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.')))
+        }
+        Some(url::Host::Ipv4(ip)) => crate::net::is_public(ip.into()),
+        Some(url::Host::Ipv6(ip)) => crate::net::is_public(ip.into()),
+        None => false,
     }
-    public_url(cfg).filter(|b| b.starts_with("https://")).map(|b| format!("{b}{CLIENT_METADATA_PATH}"))
+}
+
+fn registration_metadata_url(cfg: &Config, mode: McpOAuthRegistration, cimd_supported: bool) -> Result<Option<String>> {
+    match mode {
+        McpOAuthRegistration::Auto if cimd_supported && (cfg.mcp.oauth.client_metadata_url.is_some() || public_https_host(cfg)) => {
+            Ok(client_metadata_url(cfg))
+        }
+        McpOAuthRegistration::Auto | McpOAuthRegistration::Dynamic => Ok(None),
+        McpOAuthRegistration::ClientMetadataDocument => {
+            anyhow::ensure!(
+                cimd_supported,
+                "oauth.registration is client-metadata-document but the authorization server does not advertise support"
+            );
+            Ok(Some(client_metadata_url(cfg).context(
+                "oauth.registration is client-metadata-document; set server.public_url to an HTTPS URL or set mcp.oauth.client_metadata_url",
+            )?))
+        }
+    }
 }
 
 /// The Client ID Metadata Document xolotl serves (and that a self-hosted copy must match).
@@ -116,9 +154,14 @@ struct Record {
     fingerprint: Option<String>,
 }
 
-/// What a login depends on: the resource (URL), the client and the scopes.
+/// What a login depends on: the resource URL, the client settings and the scopes.
 pub fn login_fingerprint(cfg: &McpServerConfig) -> String {
-    crate::keys::sha256_hex(&json!({"url": cfg.url, "client_id": cfg.oauth.client_id, "scopes": cfg.oauth.scopes}).to_string())
+    let mut login = json!({"url": cfg.url, "client_id": cfg.oauth.client_id, "scopes": cfg.oauth.scopes});
+    let mode = cfg.oauth.registration_mode();
+    if mode != McpOAuthRegistration::Auto {
+        login["registration"] = json!(mode);
+    }
+    crate::keys::sha256_hex(&login.to_string())
 }
 
 impl Record {
@@ -631,7 +674,6 @@ pub async fn start(
     let scopes: Vec<String> = if server.oauth.scopes.is_empty() { manager.select_scopes(None, &[]) } else { server.oauth.scopes.clone() };
     let mut request =
         AuthorizationRequest::new(redirect.clone()).with_scopes(scopes.clone()).with_client_name(cfg.mcp.oauth.client_name.clone());
-    let metadata_url = client_metadata_url(cfg);
     let kind = if let Some(client_id) = &server.oauth.client_id {
         request = request.with_preregistered_client(client_id.clone());
         if let Some(secret) = client_secret(secrets, name).await? {
@@ -647,7 +689,7 @@ pub async fn start(
             })
             .await?;
         RegistrationKind::PreRegistered
-    } else if let Some(url) = metadata_url.filter(|_| cimd_supported) {
+    } else if let Some(url) = registration_metadata_url(cfg, server.oauth.registration, cimd_supported)? {
         request = request.with_client_metadata_url(url.clone());
         store
             .set_registration(Registration {
@@ -668,8 +710,8 @@ pub async fn start(
             None => {
                 anyhow::ensure!(
                     has_registration_endpoint,
-                    "the authorization server supports neither dynamic client registration nor (as configured) client metadata \
-                     documents; register a client there and set oauth.client_id for this server"
+                    "no dynamic registration endpoint is advertised and client metadata was not selected; \
+                     check oauth.registration or register a client and set oauth.client_id"
                 );
                 let refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
                 let client = manager
@@ -865,9 +907,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn metadata_registration_respects_host_and_mode() {
+        use McpOAuthRegistration::{Auto, ClientMetadataDocument, Dynamic};
+
+        let mut cfg = Config::default();
+        for host in [
+            "xolotl.internal",
+            "xolotl.INTERNAL.",
+            "xolotl.local",
+            "xolotl.lan",
+            "xolotl.home.arpa",
+            "home.arpa",
+            "xolotl.localhost",
+            "xolotl",
+            "127.0.0.1",
+            "192.168.10.42",
+            "100.64.0.42",
+            "[::1]",
+            "[fd00::1]",
+            "[::ffff:10.0.0.1]",
+        ] {
+            cfg.server.public_url = Some(format!("https://{host}:8443"));
+            assert_eq!(registration_metadata_url(&cfg, Auto, true).unwrap(), None, "{host}");
+            assert_eq!(
+                registration_metadata_url(&cfg, ClientMetadataDocument, true).unwrap(),
+                Some(format!("https://{host}:8443{CLIENT_METADATA_PATH}"))
+            );
+        }
+        for host in ["xolotl.example.com", "8.8.8.8", "[2001:4860::8888]"] {
+            cfg.server.public_url = Some(format!("https://{host}"));
+            assert_eq!(registration_metadata_url(&cfg, Auto, true).unwrap(), client_metadata_url(&cfg));
+            assert!(registration_metadata_url(&cfg, Auto, true).unwrap().is_some());
+            assert_eq!(registration_metadata_url(&cfg, Auto, false).unwrap(), None);
+            assert_eq!(registration_metadata_url(&cfg, Dynamic, true).unwrap(), None);
+        }
+        assert!(registration_metadata_url(&cfg, ClientMetadataDocument, false).unwrap_err().to_string().contains("does not advertise"));
+        cfg.server.public_url = Some("http://xolotl.internal".into());
+        assert!(registration_metadata_url(&cfg, ClientMetadataDocument, true).unwrap_err().to_string().contains("set server.public_url"));
+        let explicit_url = "https://xolotl.internal/client.json";
+        cfg.mcp.oauth.client_metadata_url = Some(explicit_url.into());
+        assert_eq!(registration_metadata_url(&cfg, Auto, true).unwrap().as_deref(), Some(explicit_url));
+        assert_eq!(registration_metadata_url(&cfg, Dynamic, true).unwrap(), None);
+    }
+
+    #[test]
     fn login_fingerprints() {
         let base: McpServerConfig = serde_json::from_value(json!({"url": "https://a/mcp", "auth": "oauth"})).unwrap();
         let fp = login_fingerprint(&base);
+        let legacy = json!({"url": base.url, "client_id": base.oauth.client_id, "scopes": base.oauth.scopes});
+        assert_eq!(fp, crate::keys::sha256_hex(&legacy.to_string()));
+        let mut explicit_auto = base.clone();
+        explicit_auto.oauth = toml::from_str("registration = \"auto\"").unwrap();
+        assert_eq!(login_fingerprint(&explicit_auto), fp);
+        assert_eq!(serde_json::to_value(&explicit_auto).unwrap(), serde_json::to_value(&base).unwrap());
+
+        let mut pre_registered = base.clone();
+        pre_registered.oauth.client_id = Some("c".into());
+        let pre_registered_fp = login_fingerprint(&pre_registered);
+        pre_registered.oauth.registration = McpOAuthRegistration::Dynamic;
+        assert_eq!(login_fingerprint(&pre_registered), pre_registered_fp);
+
         let same: McpServerConfig = serde_json::from_value(
             json!({"url": "https://a/mcp", "auth": "oauth", "description": "d", "headers": {"X": "y"}, "timeout_secs": 5}),
         )
@@ -877,6 +976,8 @@ pub(crate) mod tests {
             json!({"url": "https://b/mcp", "auth": "oauth"}),
             json!({"url": "https://a/mcp", "auth": "oauth", "oauth": {"client_id": "c"}}),
             json!({"url": "https://a/mcp", "auth": "oauth", "oauth": {"scopes": ["s"]}}),
+            json!({"url": "https://a/mcp", "auth": "oauth", "oauth": {"registration": "dynamic"}}),
+            json!({"url": "https://a/mcp", "auth": "oauth", "oauth": {"registration": "client-metadata-document"}}),
         ] {
             assert_ne!(login_fingerprint(&serde_json::from_value(changed.clone()).unwrap()), fp, "{changed}");
         }

@@ -141,7 +141,7 @@ description, headers, authentication, OAuth client/scopes and call timeout.
 | Command | Local options / arguments | UI equivalent | Status, results and error detail |
 |---|---|---|---|
 | `xolotl mcp servers` | — | MCP server cards | Equal: name, namespace, source, URL, state, tool count, required secret fields/set state, OAuth sign-in reason and last error; query errors are shown. |
-| `xolotl mcp put` | `<file>` | Add server / Edit runtime server | Equal: form maps the server definition, local TOML/JSON parsing is replaced by controls. Config-owned definitions remain read-only. Saved status and mutation errors appear; background tool discovery errors appear on the card. |
+| `xolotl mcp put` | `<file>` | Add server / Edit runtime server | Equal: form maps the server definition, including OAuth client registration and pre-registered client ID precedence. Controls replace local TOML/JSON parsing. Config-owned definitions remain read-only. Saved status and mutation errors appear; background tool discovery errors appear on the card. |
 | `xolotl mcp remove` | `<server>` | Remove runtime server confirmation | Equal: removal, policy-use/config ownership restriction and underlying API error. |
 | `xolotl mcp tools` | `<server>` | Show tools and full tool definition | Equal: names and full multiline descriptions, expandable JSON with input schema, annotations and every returned definition field, plus query errors. |
 | `xolotl mcp refresh` | `<server>` | Refresh tools globally; Refresh on each card | Equal: single-server count/error and global per-server results. Mixed outcomes name failed servers, show underlying errors and retained tool counts; successful servers show tool counts. |

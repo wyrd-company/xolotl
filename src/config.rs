@@ -270,8 +270,8 @@ pub struct McpOAuthConfig {
     /// otherwise a loopback URL whose (unloadable) page URL is pasted back.
     pub redirect_uri: Option<String>,
     /// HTTPS URL of xolotl's OAuth Client ID Metadata Document, used as the
-    /// client id with authorization servers that support it. Defaults to the
-    /// document xolotl serves under `server.public_url` when that is HTTPS.
+    /// client id with authorization servers that support it. Overrides the
+    /// document URL derived from an HTTPS `server.public_url`.
     pub client_metadata_url: Option<String>,
     /// Client name shown on consent screens.
     pub client_name: String,
@@ -293,6 +293,21 @@ pub enum McpAuth {
     Oauth,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpOAuthRegistration {
+    #[default]
+    Auto,
+    Dynamic,
+    ClientMetadataDocument,
+}
+
+impl McpOAuthRegistration {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerOAuthConfig {
@@ -301,8 +316,17 @@ pub struct McpServerOAuthConfig {
     /// Without one, xolotl uses a Client ID Metadata Document or Dynamic
     /// Client Registration.
     pub client_id: Option<String>,
+    /// How to obtain a client ID when `client_id` is absent.
+    #[serde(skip_serializing_if = "McpOAuthRegistration::is_auto")]
+    pub registration: McpOAuthRegistration,
     /// Scopes to request. Default: what the server asks for.
     pub scopes: Vec<String>,
+}
+
+impl McpServerOAuthConfig {
+    pub(crate) fn registration_mode(&self) -> McpOAuthRegistration {
+        if self.client_id.is_some() { McpOAuthRegistration::Auto } else { self.registration }
+    }
 }
 
 impl Default for McpConfig {

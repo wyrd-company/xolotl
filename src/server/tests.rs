@@ -2506,7 +2506,7 @@ mod mcp_gateway {
         use sha2::Digest;
 
         use super::*;
-        use crate::config::{McpAuth, McpServerOAuthConfig};
+        use crate::config::{McpAuth, McpOAuthRegistration, McpServerOAuthConfig};
         use crate::keys::Principal;
         use crate::mcp::oauth::{DEFAULT_REDIRECT_URI, RegistrationKind};
 
@@ -2874,11 +2874,15 @@ mod mcp_gateway {
             // A config-file server whose settings changed across a restart.
             login_to(hub, &a, "cloud").await;
             assert!(call("cloud").await.is_ok());
-            let mut cfg = (*h.state.cfg).clone();
-            cfg.mcp.servers.get_mut("cloud").unwrap().oauth.scopes = vec!["tools".into()];
-            let restarted = McpHub::new(&cfg, h.state.secrets.clone(), h.state.db.clone());
-            let e = restarted.call(&p, "cloud", "whoami", Default::default()).await.unwrap_err();
-            assert!(e.contains("the server's OAuth settings changed"), "{e}");
+            let mut scopes = (*h.state.cfg).clone();
+            scopes.mcp.servers.get_mut("cloud").unwrap().oauth.scopes = vec!["tools".into()];
+            let mut registration = (*h.state.cfg).clone();
+            registration.mcp.servers.get_mut("cloud").unwrap().oauth.registration = McpOAuthRegistration::Dynamic;
+            for cfg in [scopes, registration] {
+                let restarted = McpHub::new(&cfg, h.state.secrets.clone(), h.state.db.clone());
+                let e = restarted.call(&p, "cloud", "whoami", Default::default()).await.unwrap_err();
+                assert!(e.contains("the server's OAuth settings changed"), "{e}");
+            }
             let unchanged = McpHub::new(&h.state.cfg, h.state.secrets.clone(), h.state.db.clone());
             assert!(unchanged.call(&p, "cloud", "whoami", Default::default()).await.is_ok());
         }
@@ -2907,6 +2911,51 @@ mod mcp_gateway {
         }
 
         #[tokio::test(flavor = "multi_thread")]
+        async fn private_https_registration_and_runtime_edits() {
+            let a = auth_server().await;
+            a.cimd.store(true, Ordering::SeqCst);
+            let origin = "https://xolotl.internal";
+            let h = oauth_harness(&a, |cfg| cfg.server.public_url = Some(origin.into())).await;
+            let endpoint = "/admin/mcp/servers/live";
+            let def = json!({"name": "live", "url": format!("{}/mcp", a.base), "auth": "oauth"});
+            assert_eq!(h.call("POST", "/admin/mcp/servers", Some(&h.admin), Some(def.clone())).await.0, 200);
+
+            let hub = &h.state.mcp;
+            let start = hub.login_start("live").await.unwrap();
+            assert_eq!(start.registration, RegistrationKind::Dynamic);
+            assert_eq!(start.redirect_uri, format!("{origin}/admin/mcp/oauth/callback"));
+            assert!(start.callback);
+            assert_eq!(a.registrations.load(Ordering::SeqCst), 1);
+            hub.login_complete(&start.flow_id, &a.authorize(&start.url, Some(&a.base))).await.unwrap();
+
+            let mut update = def;
+            update.as_object_mut().unwrap().remove("name");
+            update["oauth"] = json!({"registration": "auto"});
+            assert_eq!(h.call("PUT", endpoint, Some(&h.admin), Some(update.clone())).await.0, 200);
+            assert!(h.state.secrets.get("mcp/live/oauth").await.unwrap().unwrap().contains_key("credentials"));
+            assert!(
+                !h.state.secrets.get("mcp-servers/live").await.unwrap().unwrap()["oauth"].as_object().unwrap().contains_key("registration")
+            );
+
+            update["oauth"]["registration"] = json!("client-metadata-document");
+            assert_eq!(h.call("PUT", endpoint, Some(&h.admin), Some(update)).await.0, 200);
+            assert!(h.state.secrets.get("mcp/live/oauth").await.unwrap().is_none());
+            let (_, entries) = h.call("GET", "/admin/mcp/servers", Some(&h.admin), None).await;
+            assert_eq!(entries[1]["definition"]["oauth"]["registration"], "client-metadata-document");
+
+            let start = hub.login_start("live").await.unwrap();
+            assert_eq!(start.registration, RegistrationKind::ClientMetadataDocument);
+            let (status, doc) = h.call("GET", "/admin/mcp/oauth/client-metadata.json", None, None).await;
+            assert_eq!(status, 200);
+            let url = url::Url::parse(&start.url).unwrap();
+            let client_id = url.query_pairs().find(|(key, _)| key == "client_id").unwrap().1;
+            assert_eq!(client_id, format!("{origin}/admin/mcp/oauth/client-metadata.json"));
+            assert_eq!(doc["client_id"], client_id.as_ref());
+            assert_eq!(doc["redirect_uris"], json!([start.redirect_uri]));
+            assert_eq!(a.registrations.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
         async fn client_metadata_documents_and_pre_registered_clients() {
             let a = auth_server().await;
             a.cimd.store(true, Ordering::SeqCst);
@@ -2917,7 +2966,11 @@ mod mcp_gateway {
                     McpServerConfig {
                         url: format!("{}/mcp", a.base),
                         auth: McpAuth::Oauth,
-                        oauth: McpServerOAuthConfig { client_id: Some("pre-1".into()), scopes: vec!["tools".into()] },
+                        oauth: McpServerOAuthConfig {
+                            client_id: Some("pre-1".into()),
+                            scopes: vec!["tools".into()],
+                            registration: McpOAuthRegistration::ClientMetadataDocument,
+                        },
                         ..Default::default()
                     },
                 );

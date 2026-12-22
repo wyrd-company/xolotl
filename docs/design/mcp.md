@@ -87,10 +87,7 @@ auth = "oauth"
 Sign in with `xolotl mcp login <server>`, or with **Sign in** on the web UI's MCP page.
 
 1. Xolotl sends the server an unauthenticated request. The 401's `WWW-Authenticate` header points to the server's protected resource metadata (RFC 9728), which names the authorization server. Xolotl falls back to well-known URLs when the 401 doesn't say.
-2. Xolotl gets a client id, in the order the spec gives:
-   - **pre-registered:** `oauth.client_id`, with an optional `client_secret` field in the vault secret `mcp/<name>`;
-   - **Client ID Metadata Document:** when the authorization server supports it and xolotl has a document URL (see below);
-   - **Dynamic Client Registration:** the registration is stored and reused for the same issuer and redirect URI.
+2. If `oauth.client_id` is set, Xolotl uses that pre-registered client with the optional `client_secret` from `mcp/<name>`. Otherwise it uses the server's `oauth.registration` mode. Auto prefers a Client ID Metadata Document when the authorization server advertises support and Xolotl has an eligible URL. Dynamic Client Registration is the fallback in Auto and the sole choice in Dynamic. A dynamic registration is stored and reused for the same issuer and redirect URI. The Client ID Metadata Document mode requires a document URL and advertised support.
 3. You open the authorization URL and approve. The request uses PKCE (S256), and both the authorization and token requests carry `resource` set to the server URL (RFC 8707).
 4. The browser comes back with a code. Xolotl checks `state` and `iss` (RFC 9207) before it exchanges the code.
 
@@ -109,8 +106,11 @@ Notes on the redirect:
 
 **Client ID Metadata Document:** xolotl serves its document at `/admin/mcp/oauth/client-metadata.json`, unauthenticated.
 
-- When `server.public_url` is HTTPS, that URL is the client id.
-- Otherwise, host the same document on any HTTPS URL and set `mcp.oauth.client_metadata_url` to it. The document's `client_id` must equal that URL; xolotl's copy uses `mcp.oauth.client_metadata_url` as the `client_id` when it is set.
+- `mcp.oauth.client_metadata_url` sets the document's URL and takes precedence over the URL derived from `server.public_url`. When hosting a copy, set its `client_id` to that exact URL.
+- Xolotl serves the document under any HTTPS `server.public_url`. Auto only selects that derived URL when its host looks public. The check uses the URL alone and excludes single-label names, private-use suffixes, and non-public IP literals. An explicitly configured document URL is eligible in Auto. An internal authorization server can use a derived private HTTPS document URL by selecting `client-metadata-document` for its server entry.
+- The authorization server fetches the document. The browser follows the callback URL, so private HTTPS deployments can keep the same callback when using dynamic registration.
+
+A change to the effective registration mode ends the server's login. With a pre-registered client ID, the mode has no effect on the login. Auto uses the existing OpenBao login fingerprint and an omitted mode deserializes as Auto.
 
 ### Tokens
 

@@ -27,6 +27,7 @@ import {
   type McpGroupBy,
   type McpLoginStart,
   type McpLoginStatus,
+  type McpOAuthRegistration,
   type McpOAuthStatus,
   type McpServer,
   type McpServerDefinition,
@@ -228,6 +229,7 @@ interface FormState {
   headers: { name: string; value: string }[];
   timeout: string;
   clientId: string;
+  registration: McpOAuthRegistration;
   scopes: string;
 }
 
@@ -241,6 +243,7 @@ function toForm(initial: { name: string; def: McpServerDefinition } | null): For
     headers: Object.entries(d?.headers ?? {}).map(([name, value]) => ({ name, value })),
     timeout: d?.timeout_secs ? String(d.timeout_secs) : "",
     clientId: d?.oauth?.client_id ?? "",
+    registration: d?.oauth?.registration ?? "auto",
     scopes: (d?.oauth?.scopes ?? []).join(" "),
   };
 }
@@ -255,6 +258,7 @@ function toDefinition(f: FormState): McpServerDefinition {
     auth: f.auth,
     oauth: {
       client_id: oauth && f.clientId.trim() ? f.clientId.trim() : null,
+      registration: oauth ? f.registration : undefined,
       scopes: oauth ? f.scopes.split(/\s+/).filter(Boolean) : [],
     },
   };
@@ -359,6 +363,22 @@ function ServerForm({ initial, onDone }: { initial: { name: string; def: McpServ
               <div className="flex flex-col gap-2">
                 <Label htmlFor={id("client")}>Pre-registered client id (optional)</Label>
                 <Input id={id("client")} className="font-mono" value={f.clientId} onChange={(e) => set("clientId", e.target.value)} />
+              </div>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor={id("registration")}>OAuth client registration</Label>
+                <Select value={f.registration} onValueChange={(v) => set("registration", v as McpOAuthRegistration)} disabled={Boolean(f.clientId.trim())}>
+                  <SelectTrigger id={id("registration")} aria-describedby={id("registration-help")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Auto</SelectItem>
+                    <SelectItem value="dynamic">Dynamic client registration</SelectItem>
+                    <SelectItem value="client-metadata-document">Client ID metadata document</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p id={id("registration-help")} className="text-muted-foreground text-xs">
+                  {f.clientId.trim() ? "The pre-registered client ID takes precedence." : "For a metadata document, the authorization server must be able to reach its URL."}
+                </p>
               </div>
               <div className="flex flex-col gap-2">
                 <Label htmlFor={id("scopes")}>Scopes (optional, space-separated)</Label>

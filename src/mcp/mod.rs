@@ -138,7 +138,12 @@ pub struct McpHub {
 
 /// Whether a changed definition still uses the same OAuth login.
 fn same_login(a: &McpServerConfig, b: &McpServerConfig) -> bool {
-    a.auth == McpAuth::Oauth && b.auth == McpAuth::Oauth && a.url == b.url && a.oauth == b.oauth
+    a.auth == McpAuth::Oauth
+        && b.auth == McpAuth::Oauth
+        && a.url == b.url
+        && a.oauth.client_id == b.oauth.client_id
+        && a.oauth.scopes == b.oauth.scopes
+        && a.oauth.registration_mode() == b.oauth.registration_mode()
 }
 
 /// The JavaScript identifier of a server name.
@@ -268,7 +273,7 @@ impl McpHub {
         }
         let key = format!("{SERVERS_PREFIX}/{name}");
         let (existing, version) = self.secrets.get_versioned(&key).await.map_err(ServerChangeError::Store)?;
-        // A change the login depends on (URL, client, scopes, auth mode) ends it.
+        // A change the login depends on (URL, client, scopes, auth or registration mode) ends it.
         let previous = existing.clone().and_then(|m| serde_json::from_value::<McpServerConfig>(Value::Object(m)).ok());
         let ends_login = previous.is_some_and(|p| p.auth == McpAuth::Oauth && !same_login(&p, &cfg));
         match (create, existing.is_some()) {
