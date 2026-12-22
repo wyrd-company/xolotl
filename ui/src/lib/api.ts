@@ -405,8 +405,10 @@ export interface McpServerDefinition {
   headers?: Record<string, string>;
   timeout_secs?: number | null;
   auth?: "headers" | "oauth";
-  oauth?: { client_id?: string | null; scopes?: string[] };
+  oauth?: { client_id?: string | null; scopes?: string[]; registration?: McpOAuthRegistration };
 }
+
+export type McpOAuthRegistration = "auto" | "dynamic" | "client-metadata-document";
 
 export interface McpOAuthStatus {
   signed_in: boolean;

@@ -78,7 +78,8 @@ You can't change servers from the config file at runtime.
 | `description` | Shown to clients by `search` and in the web UI |
 | `headers` | Headers sent upstream. `{field}` is filled from the OpenBao secret `mcp/<name>` |
 | `auth` | `headers` (default) or `oauth` |
-| `oauth.client_id` | A client registered with the authorization server beforehand |
+| `oauth.client_id` | A client registered with the authorization server beforehand. Takes precedence over `oauth.registration` |
+| `oauth.registration` | `auto` (default), `dynamic`, or `client-metadata-document` |
 | `oauth.scopes` | Scopes to ask for. Default: what the server asks for |
 | `timeout_secs` | Limit for one tool call. Default 60 |
 
@@ -127,9 +128,17 @@ and open the URL it prints. What happens next depends on the configuration:
 Many authorization servers accept plain-HTTP redirects only to loopback
 addresses. If xolotl is not on HTTPS, use the default.
 
-Xolotl gets a client ID in this order: `oauth.client_id`; a Client ID Metadata
-Document, when `server.public_url` is HTTPS or `mcp.oauth.client_metadata_url`
-is set; Dynamic Client Registration.
+Set **OAuth client registration** when adding or editing an OAuth server in the web UI. With the CLI, set `oauth.registration` in the TOML or JSON definition passed to `xolotl mcp put <file>`. The admin API uses the same field in the server definition.
+
+| Mode | How Xolotl gets a client ID |
+|---|---|
+| `auto` | Uses a Client ID Metadata Document if the authorization server advertises support and Xolotl has an eligible HTTPS document URL. Otherwise uses dynamic registration. |
+| `dynamic` | Uses Dynamic Client Registration. The authorization server must support it. |
+| `client-metadata-document` | Requires advertised document support and an HTTPS document URL. Use this for an internal authorization server that can reach the document. |
+
+Auto accepts an explicit `mcp.oauth.client_metadata_url`. When deriving a URL from `server.public_url`, Auto skips single-label hosts, private suffixes such as `.internal`, `.local`, `.lan`, `.home.arpa`, and `.localhost`, and non-public IP literals. On `https://xolotl.internal`, Auto uses dynamic registration for Cloudflare while the browser still returns to the private HTTPS callback. The authorization server must be able to reach and trust the document URL whenever a document is used.
+
+A pre-registered `oauth.client_id` takes precedence in every mode. Changing the effective registration mode requires signing in again.
 
 Xolotl refreshes the tokens itself. **Forget tokens** on the card, or `xolotl mcp
 logout linear`, forgets them. When the server refuses the tokens, the card

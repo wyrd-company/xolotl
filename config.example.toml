@@ -179,3 +179,4 @@ client_name = "xolotl"
 # [mcp.servers.linear]
 # url = "https://mcp.linear.app/mcp"
 # auth = "oauth"
+# oauth.registration = "auto"   # auto, dynamic, or client-metadata-document

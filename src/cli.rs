@@ -312,6 +312,9 @@ pub enum McpCmd {
     Servers,
     /// Add or change a server stored in the vault, from a TOML or JSON file
     /// with `name` and the fields of a `[mcp.servers.<name>]` entry.
+    ///
+    /// For OAuth servers without a pre-registered client ID, set
+    /// `oauth.registration` to auto (default), dynamic, or client-metadata-document.
     Put { file: PathBuf },
     /// Remove a server stored in the vault, with its secrets and login.
     /// Refused while a policy lists it.
