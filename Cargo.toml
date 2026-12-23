@@ -60,6 +60,7 @@ x509-parser = "0.18.1"
 async-compression = { version = "0.4.54", default-features = false, features = ["tokio", "gzip", "zlib", "brotli", "zstd"] }
 
 [dev-dependencies]
+oas3 = { version = "0.22.0", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
