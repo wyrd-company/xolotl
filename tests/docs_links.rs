@@ -103,6 +103,43 @@ fn published_pages_link_only_to_published_content() {
 }
 
 #[test]
+fn every_listed_asset_is_used_by_a_page_or_product_field() {
+    let site = Site::read();
+    let problems = unused_listed_assets(&site.listed, &site.assets);
+    assert_no_problems(problems);
+}
+
+#[test]
+fn nav_groups_by_audience_and_kind_without_duplicates() {
+    let source = std::fs::read_to_string(Path::new(ROOT).join(DOCS).join("docs.yml")).unwrap();
+    let docs = YamlLoader::load_from_str(&source).unwrap().remove(0);
+    let allowed_sections = ["Users", "Developers"];
+    let allowed_groups = ["Tutorials", "How-to guides", "Explanation", "References"];
+    let mut seen = BTreeSet::new();
+    let mut problems = Vec::new();
+    for section in docs["products"][PRODUCT]["nav"].as_vec().into_iter().flatten() {
+        let sec_name = section["section"].as_str().unwrap_or("");
+        if !allowed_sections.contains(&sec_name) {
+            problems.push(format!("{DOCS}/docs.yml: nav section {sec_name:?} must be one of {allowed_sections:?}"));
+        }
+        for group in section["groups"].as_vec().into_iter().flatten() {
+            let group_name = group["group"].as_str().unwrap_or("");
+            if !allowed_groups.contains(&group_name) {
+                problems.push(format!("{DOCS}/docs.yml: nav group {group_name:?} under {sec_name:?} must be one of {allowed_groups:?}"));
+            }
+            for page in group["pages"].as_vec().into_iter().flatten() {
+                if let Some(slug) = page.as_str()
+                    && !seen.insert(slug.to_string())
+                {
+                    problems.push(format!("{DOCS}/docs.yml: nav lists page slug {slug:?} more than once"));
+                }
+            }
+        }
+    }
+    assert_no_problems(problems);
+}
+
+#[test]
 fn every_page_is_published_and_in_the_nav() {
     let site = Site::read();
     let docs = Path::new(ROOT).join(DOCS);
@@ -228,12 +265,14 @@ fn page_links_are_checked_against_the_published_set() {
         "four.md",
         "three.md",
         "../design/README.md",
+        "../specifications/http-api.yml",
         "/docs/xolotl/two",
         "assets/other.png",
         "assets/gone.png",
         "assets/logo.svg",
         "CHANGELOG.md",
         "https://github.com/wyrd-company/xolotl/blob/main/docs/design/x.md",
+        "https://github.com/wyrd-company/xolotl/blob/main/docs/specifications/http-api.yml",
         "https://wyrd.foo/docs/xolotl/four",
     ];
     for target in refused {
@@ -254,6 +293,17 @@ fn the_publisher_copies_listed_assets_that_are_named_or_written_out() {
     assert_eq!(published, ["assets/demo.gif", "assets/favicon.svg", "assets/logo.svg"]);
     assert_eq!(relative("guides", "assets/x.png"), "../assets/x.png");
     assert_eq!(relative("", "assets/x.png"), "assets/x.png");
+
+    // Listed-but-unused guard: social.png is listed with a non-canonical path only.
+    let unused = unused_listed_assets(&listed, &published.iter().cloned().collect());
+    assert_eq!(unused.len(), 1, "{unused:?}");
+    assert!(unused[0].contains("assets/social.png"), "{unused:?}");
+
+    // Removing an asset's sole owning-page link triggers the guard.
+    let pages_without_demo = BTreeMap::from([("one.md".to_string(), parse("No image link here.\n"))]);
+    let published_after_removal = published_assets(&listed, &named, &pages_without_demo);
+    let unused_after_removal = unused_listed_assets(&listed, &published_after_removal);
+    assert!(unused_after_removal.iter().any(|p| p.contains("assets/demo.gif")), "{unused_after_removal:?}");
 }
 
 #[test]
@@ -430,6 +480,18 @@ fn assert_no_problems(problems: Vec<String>) {
 }
 
 // --- the published set -------------------------------------------------------------
+
+/// Every listed asset in docs.yml must exist and be used by a page or a product field.
+fn unused_listed_assets(listed: &BTreeSet<String>, published: &BTreeSet<String>) -> Vec<String> {
+    listed
+        .difference(published)
+        .map(|asset| {
+            format!(
+                "{DOCS}/docs.yml: listed asset {asset} is not published (either {DOCS}/{asset} is missing or no owning page/product field references its exact relative path)"
+            )
+        })
+        .collect()
+}
 
 /// The listed assets the publisher copies: each one that exists and that the
 /// catalog entry names, or whose path relative to a page is in that page's text.
