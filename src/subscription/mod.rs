@@ -1265,15 +1265,19 @@ impl Subscriptions {
             self.db.upsert_account(&updated).await?;
         }
         // An exhausted account-wide window benches the account until it resets.
+        // A reading with none exhausted lifts a quota cooldown again, so one
+        // restored from a reading taken before a quota reset does not stick.
         let t = now();
-        for w in &windows {
-            let account_wide = match provider {
-                SubProvider::Claude => claude::is_account_window(&w.name),
-                _ => true,
-            };
-            if account_wide && w.used_percent >= 100.0 && w.resets_at.is_some_and(|r| r > t) {
+        let account_wide: Vec<&UsageWindow> =
+            windows.iter().filter(|w| provider != SubProvider::Claude || claude::is_account_window(&w.name)).collect();
+        for w in &account_wide {
+            if w.used_percent >= 100.0 && w.resets_at.is_some_and(|r| r > t) {
                 self.db.set_cooldown(id, w.resets_at.unwrap_or(t), &format!("{} window exhausted", w.name)).await?;
             }
+        }
+        // No windows at all is no evidence that the quota is back.
+        if !account_wide.is_empty() && account_wide.iter().all(|w| w.used_percent < 100.0) && self.db.clear_quota_cooldown(id).await? {
+            tracing::info!(account = id, "quota cooldown cleared: no usage window is exhausted");
         }
         if provider == SubProvider::Codex {
             anyhow::ensure!(body.is_object(), "Codex usage response is not an object");

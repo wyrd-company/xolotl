@@ -450,6 +450,53 @@ async fn usage_poll_benches_exhausted_accounts() {
     let row = subs.db.get_account(&a.id).await.unwrap().unwrap();
     assert_eq!(row.cooldown_until, Some(reset));
     assert_eq!(row.plan.as_deref(), Some("pro"));
+
+    // One exhausted window keeps a longer quota cooldown, whatever the others read.
+    subs.db.set_cooldown(&a.id, reset + 500, "quota exhausted").await.unwrap();
+    subs.poll_usage(&a.id).await.unwrap();
+    assert_eq!(subs.db.get_account(&a.id).await.unwrap().unwrap().cooldown_until, Some(reset + 500));
+}
+
+#[tokio::test]
+async fn healthy_usage_poll_lifts_only_quota_cooldowns() {
+    let server = MockServer::start().await;
+    let (subs, _) = setup(&server, Strategy::FillFirst).await;
+    let a = subs.save_account(codex_cred("acct-a", "tok-a")).await.unwrap();
+    let usage = |rate_limit: serde_json::Value| ResponseTemplate::new(200).set_body_json(json!({"rate_limit": rate_limit}));
+    let row = async || subs.db.get_account(&a.id).await.unwrap().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/backend-api/codex/responses"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({"error": {"type": "usage_limit_reached", "resets_in_seconds": 600}})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mock_codex_ok(&server, &["tok-a"]).await;
+
+    // A request that still gets the old limit cools the account down.
+    let (status, _) = run(&subs, SubProvider::Codex, "/v1/responses", HeaderMap::new(), responses_body()).await;
+    assert_eq!(status, 429);
+    assert!(row().await.cooling_down(now()));
+
+    // A reading without windows says nothing about the quota.
+    let empty = Mock::given(path("/backend-api/wham/usage")).respond_with(usage(json!({}))).mount_as_scoped(&server).await;
+    subs.poll_usage(&a.id).await.unwrap();
+    assert!(row().await.cooling_down(now()));
+    drop(empty);
+
+    Mock::given(path("/backend-api/wham/usage"))
+        .respond_with(usage(json!({"primary_window": {"used_percent": 0, "limit_window_seconds": 604800}})))
+        .mount(&server)
+        .await;
+    subs.poll_usage(&a.id).await.unwrap();
+    let healthy = row().await;
+    assert_eq!((healthy.cooldown_until, healthy.cooldown_reason), (None, None));
+    let (status, body) = run(&subs, SubProvider::Codex, "/v1/responses", HeaderMap::new(), responses_body()).await;
+    assert_eq!(status, 200, "{body}");
+
+    // A short rate limit is not a quota cooldown: usage windows do not measure it.
+    subs.db.set_cooldown(&a.id, now() + 200, "rate limited").await.unwrap();
+    subs.poll_usage(&a.id).await.unwrap();
+    assert_eq!(row().await.cooldown_reason.as_deref(), Some("rate limited"));
 }
 
 #[tokio::test]
@@ -1712,11 +1759,15 @@ async fn claude_usage_persists_scoped_windows_and_reset_counts() {
         .expect(1)
         .mount(&server)
         .await;
+    subs.db.set_cooldown(&row.id, now() + 300, "quota exhausted").await.unwrap();
     let usage = subs.poll_usage(&row.id).await.unwrap();
     assert_eq!(usage.raw.unwrap()["reset_credits"], 2);
     assert_eq!(usage.windows.iter().find(|w| w.name == "7d-fable").unwrap().used_percent, 100.0);
     assert!(!usage.windows.iter().any(|w| w.name == "iguana_necktie"));
-    assert!(subs.db.get_account(&row.id).await.unwrap().unwrap().cooldown_until.is_none(), "scoped limits must not bench an account");
+    assert!(
+        subs.db.get_account(&row.id).await.unwrap().unwrap().cooldown_until.is_none(),
+        "scoped limits must neither bench an account nor hold its quota cooldown"
+    );
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("anthropic-ratelimit-unified-5h-utilization", "0.4".parse().unwrap());
     subs.observe_headers(&row.id, SubProvider::Claude, &headers).await;

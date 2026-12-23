@@ -1230,6 +1230,38 @@ async fn t3code_management_endpoints() {
 }
 
 #[tokio::test]
+async fn reset_quota_recovers_from_a_stale_usage_reading() {
+    let h = harness().await;
+    let id = h.codex_account().await;
+    let mgmt = h.key(Policy { name: "t3".into(), scopes: vec![Scope::Management], ..Default::default() }).await;
+    let reset = now() + 7 * 86_400;
+    let usage = |used: u8| {
+        ResponseTemplate::new(200).set_body_json(json!({"rate_limit": {
+            "primary_window": {"used_percent": used, "limit_window_seconds": 604800, "reset_at": reset}}}))
+    };
+    let row = async || h.state.db.get_account(&id).await.unwrap().unwrap();
+    // The provider reports the old window once more right after the reset.
+    Mock::given(path("/backend-api/wham/usage")).respond_with(usage(100)).up_to_n_times(1).mount(&h.upstream).await;
+    Mock::given(path("/backend-api/wham/usage")).respond_with(usage(0)).mount(&h.upstream).await;
+
+    h.state.db.set_cooldown(&id, reset, "7d window exhausted").await.unwrap();
+    let body = json!({"auth_index": auth_index(&id)});
+    let (status, _) = h.call("POST", "/v0/management/reset-quota", Some(&mgmt), Some(body)).await;
+    assert_eq!(status, 200);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !row().await.cooling_down(now()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stale reading restores the cooldown");
+    assert_eq!(row().await.cooldown_until, Some(reset));
+
+    h.state.subs.poll_all().await;
+    assert_eq!(row().await.cooldown_until, None);
+}
+
+#[tokio::test]
 async fn management_only_policy_saves_reloads_and_cannot_cross_authorization_boundaries() {
     let h = harness().await;
     let p: Policy = toml::from_str("name = \"hub\"\nscopes = [\"management\"]").unwrap();

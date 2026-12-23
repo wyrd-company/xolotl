@@ -69,6 +69,8 @@ A session's [context lock](sessions.md#context-lock) comes before all three, inc
 
 Codex can report a quota error as the first events of a `200` SSE stream. Xolotl reads the start of the stream before sending anything to the client, so it can still fail over. When every account is cooling down, the client gets a 429 with `Retry-After` set to the earliest reset.
 
+A usage poll that reads every account-wide window below 100% lifts a quota cooldown, whether a request or an earlier poll set it. This recovers an account whose cooldown was restored from a reading taken before a quota reset took effect. A reading with no windows changes nothing, and a short rate-limit cooldown is left to expire.
+
 ## Provider specifics
 
 - **Codex:** requests go to the ChatGPT backend (`chatgpt.com/backend-api/codex/responses`) with `chatgpt-account-id`. The backend is stateless and streaming-only, so xolotl:
