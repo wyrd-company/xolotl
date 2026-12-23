@@ -304,7 +304,7 @@ xolotl accounts import [CONNECTION OPTIONS] [--label <label>] <provider> <file>
 
 | Argument / Option | Values | Default | Environment | Description |
 |---|---|---|---|---|
-| `<provider>` | `codex`, `claude` | required | — | — |
+| `<provider>` | `codex`, `claude`, `opencode-go` (`opencode-go` takes a JSON file containing `api_key`) | required | — | — |
 | `<file>` | `<file>` | required | — | — |
 | `--label` | `<label>` | none | — | — |
 

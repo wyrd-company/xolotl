@@ -53,7 +53,7 @@ Model listing, inference, token counting, and compaction endpoints authenticated
 | `GET` | `/backend-api/codex/responses` | `proxy` | — | Codex WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required. | `426`: WebSocket transport is not supported. (`application/json`: [`AdminError`](#adminerror)) |
 | `POST` | `/backend-api/codex/responses` | `proxy` | `application/json`: [`ResponsesRequest`](#responsesrequest) | Codex backend Responses alias — Equivalent to `POST /v1/responses` for clients configured with a ChatGPT backend path. | `200`: JSON response or SSE stream. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `429`: Pool cooling down or rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
 | `POST` | `/backend-api/codex/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Codex backend Responses compaction alias — Equivalent to `POST /v1/responses/compact`. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
-| `POST` | `/v1/{rest}` | `proxy` | `application/json`: [`ChatCompletionRequest`](#chatcompletionrequest) | Unified OpenAI-compatible POST endpoints — Routes `POST /v1/chat/completions` and other `/v1/*` endpoints (such as embeddings) according to the requested `model` in the policy. | `200`: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid payload or endpoint not supported by the target. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/v1/{rest}` | `proxy` | `application/json`: [`OpenAiCompatRequest`](#openaicompatrequest) | Unified OpenAI-compatible POST endpoints — Routes `POST /v1/chat/completions` and other `/v1/*` endpoints (such as embeddings) according to the requested `model` in the policy. | `200`: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid payload or endpoint not supported by the target. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
 
 ## Passthroughs
 
@@ -183,11 +183,33 @@ JSON array of result objects.
 
 ### `ChatCompletionRequest`
 
+OpenAI Chat Completions request body for `POST /v1/chat/completions`.
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `model` | `string` | yes | Model name or alias exposed by the caller's policy. |
 | `messages` | `array` | yes | — |
 | `stream` | `boolean` | no | — |
+
+### `EmbeddingsRequest`
+
+OpenAI Embeddings request body for `POST /v1/embeddings`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | `string` | yes | Embedding model name or alias exposed by the caller's policy. |
+| `input` | `any` | yes | Input string or array of strings/tokens to embed. |
+
+### `OpenAiCompatRequest`
+
+Unified OpenAI-compatible request body routed by `model` (uses `messages` for `/v1/chat/completions`, `input` for `/v1/embeddings`, or other endpoint-specific fields).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | `string` | yes | Model name or alias exposed by the caller's policy. |
+| `messages` | `array` | no | Conversation messages (required by `/v1/chat/completions`). |
+| `input` | `any` | no | Input string or array (required by `/v1/embeddings`). |
+| `stream` | `boolean` | no | Stream server-sent events when supported by the endpoint. |
 
 ### `AnthropicMessageRequest`
 
@@ -266,10 +288,10 @@ JSON array of result objects.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `authenticated` | `boolean` | yes | — |
-| `oidc_enabled` | `boolean` | no | — |
-| `user` | `string \| null` | no | — |
-| `csrf_token` | `string \| null` | no | — |
+| `authenticated` | `boolean` | yes | Whether the caller holds an active web UI session cookie. |
+| `configured` | `boolean` | no | Present when `authenticated` is `false`; indicates whether `[ui.oidc]` sign-in is configured. |
+| `user` | `string` | no | Present when `authenticated` is `true`; display name of the signed-in operator. |
+| `csrf_token` | `string` | no | Present when `authenticated` is `true`; value required in the `x-csrf-token` header for mutating `/admin/*` calls. |
 
 ### `Policy`
 
