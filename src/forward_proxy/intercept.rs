@@ -36,7 +36,7 @@ use tracing::{Instrument, info};
 
 use super::capture::{Admission, CaptureSink, Direction, Head, Tap, is_model_request};
 use super::destination::{Destination, Dialer};
-use super::{Client, PHASE_TIMEOUT, allowed_client, tunnel};
+use super::{Client, PHASE_TIMEOUT, allowed_client, client_tls, tunnel};
 use crate::export::spool::Gate;
 use crate::keys::KeyManager;
 
@@ -69,7 +69,7 @@ impl Interceptor {
         max_decoded: usize,
     ) -> Self {
         let tls = |alpn: &[&[u8]]| {
-            let mut tls = ClientConfig::builder().dangerous().with_custom_certificate_verifier(verifier.clone()).with_no_client_auth();
+            let mut tls = client_tls().dangerous().with_custom_certificate_verifier(verifier.clone()).with_no_client_auth();
             tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
             Arc::new(tls)
         };

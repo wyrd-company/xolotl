@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+use super::server_tls;
 use crate::vault::VaultClient;
 
 /// How long a CONNECT waits for an issuance in progress.
@@ -203,8 +204,7 @@ pub(super) fn certified(host: &str, signed: &Signed, spki: &[u8], key: PrivateKe
 
     let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
     let key = CertifiedKey::from_der(served, key, &provider).context("loading the certificate and its key")?;
-    let mut tls =
-        ServerConfig::builder().with_no_client_auth().with_cert_resolver(Arc::new(SniCheck { host: host.to_owned(), key: Arc::new(key) }));
+    let mut tls = server_tls().with_no_client_auth().with_cert_resolver(Arc::new(SniCheck { host: host.to_owned(), key: Arc::new(key) }));
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Issued { tls: Arc::new(tls), not_before, valid_until })
 }
@@ -261,11 +261,12 @@ mod tests {
 
     use rcgen::SanType;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::RootCertStore;
     use tokio_rustls::rustls::pki_types::ServerName;
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     use super::*;
+    use crate::forward_proxy::client_tls;
     use crate::forward_proxy::testpki::{self, TestPki};
 
     const HOST: &str = "capture.example";
@@ -280,7 +281,7 @@ mod tests {
         });
         let mut roots = RootCertStore::empty();
         roots.add(root.clone()).unwrap();
-        let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let config = client_tls().with_root_certificates(roots).with_no_client_auth();
         let name = ServerName::try_from(sni.to_owned()).unwrap();
         let result = async {
             let mut stream = TlsConnector::from(Arc::new(config)).connect(name, client).await?;
