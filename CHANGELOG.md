@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.1
+
+### Fixes
+
+- MCP OAuth sign-in now defaults to dynamic registration on private HTTPS deployments when the authorization server supports it. To keep using a private Client ID Metadata Document for a server that can reach it, set `oauth.registration = "client-metadata-document"` for that server.
+- NATS export now requires TLS whenever a private CA bundle is configured. For intentionally plaintext servers, remove the CA setting before upgrading. For TLS clusters, list each failover address in the export URL using the name or IP on its certificate.
+- The MCP gateway now verifies the issuer of saved OAuth tokens. Sign in again if a server shows **Sign-in needed** because the issuer could not be verified.
+- The export spool now frees space as soon as its last reference to a delivered request is removed. This fixes cases where files were gone but still counted toward the spool limit.
+
 ## 0.8.0
 
 ### Breaking
