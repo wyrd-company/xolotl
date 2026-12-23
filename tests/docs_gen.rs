@@ -194,7 +194,16 @@ fn openapi_validator_rejects_malformed_spec() {
         "expected disallowed field error, got: {errs:?}"
     );
 
-    // 3. check_all must also reject an invalid canonical spec even after regenerating docs from it.
+    // 3. Invalid OpenAPI field type (e.g. string `"true"` for boolean `requestBody.required`) must be rejected by `oas3`.
+    let bad_req_type = raw.replacen("requestBody:\n        required: true", "requestBody:\n        required: \"true\"", 1);
+    assert_ne!(bad_req_type, raw, "mutation must change requestBody.required to string");
+    let errs = docs_gen::validate_openapi_3_1(&bad_req_type);
+    assert!(
+        errs.iter().any(|e| e.contains("oas3 OpenAPI 3.1 schema validation failed")),
+        "expected oas3 typed validation error for string requestBody.required, got: {errs:?}"
+    );
+
+    // 4. check_all must also reject invalid canonical specs even after regenerating docs from them.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     for rel in ["docs/specifications/configuration.schema.v1.json", "config.example.toml", "examples/policies/devcontainer.toml"] {

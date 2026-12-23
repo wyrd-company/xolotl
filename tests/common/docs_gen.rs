@@ -833,6 +833,18 @@ pub fn validate_openapi_3_1(openapi_raw: &str) -> Vec<String> {
     };
     let doc = &docs[0];
 
+    // Standards-based typed OpenAPI 3.1.0 parsing via `oas3::Spec`: catches type
+    // mismatches across every OpenAPI 3.1 object (e.g. `requestBody.required: "true"`,
+    // wrong field types, invalid JSON Schema 2020-12 keywords, etc.).
+    match yaml_to_json(doc) {
+        Ok(json_val) => {
+            if let Err(err) = serde_json::from_value::<oas3::Spec>(json_val) {
+                errors.push(format!("oas3 OpenAPI 3.1 schema validation failed: {err}"));
+            }
+        }
+        Err(err) => errors.push(format!("YAML-to-JSON conversion failed: {err}")),
+    }
+
     let Some(root_map) = doc.as_hash() else {
         return vec!["root document must be a YAML mapping".into()];
     };
@@ -1177,5 +1189,30 @@ fn validate_schema_node(node: &Yaml, defined: &BTreeSet<&str>, ctx: &str, errors
             }
         }
         _ => {}
+    }
+}
+
+fn yaml_to_json(node: &Yaml) -> Result<Value, String> {
+    match node {
+        Yaml::Null | Yaml::BadValue => Ok(Value::Null),
+        Yaml::Boolean(b) => Ok(Value::Bool(*b)),
+        Yaml::Integer(i) => Ok(Value::Number((*i).into())),
+        Yaml::Real(s) => {
+            let f: f64 = s.parse().map_err(|e| format!("invalid float {s:?}: {e}"))?;
+            serde_json::Number::from_f64(f).map(Value::Number).ok_or_else(|| format!("non-finite float {s:?}"))
+        }
+        Yaml::String(s) => Ok(Value::String(s.clone())),
+        Yaml::Array(items) => items.iter().map(yaml_to_json).collect::<Result<Vec<_>, _>>().map(Value::Array),
+        Yaml::Hash(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in map {
+                let Some(ks) = k.as_str() else {
+                    return Err(format!("non-string YAML mapping key {k:?}"));
+                };
+                obj.insert(ks.to_string(), yaml_to_json(v)?);
+            }
+            Ok(Value::Object(obj))
+        }
+        Yaml::Alias(_) => Err("YAML aliases are not supported in OpenAPI definitions".into()),
     }
 }
