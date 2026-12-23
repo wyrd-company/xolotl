@@ -11,6 +11,11 @@ version=${1:?version}
 dir=${2:?directory}
 base=${3:-https://github.com/wyrd-company/xolotl/releases/download/$version}
 
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  echo "not a release version: $version" >&2
+  exit 1
+}
+
 digest() {
   local file="$dir/xolotl-$version-$1.tar.gz.sha256" value
   value=$(cut -d' ' -f1 "$file")
@@ -29,14 +34,12 @@ cat <<FORMULA
 class Xolotl < Formula
   desc "LLM subscription proxy and AI gateway backed by OpenBao"
   homepage "https://github.com/wyrd-company/xolotl"
-  version "$version"
+  url "$base/xolotl-$version-aarch64-apple-darwin.tar.gz"
+  sha256 "$mac_arm"
   license "Apache-2.0"
 
   on_macos do
     depends_on arch: :arm
-
-    url "$base/xolotl-$version-aarch64-apple-darwin.tar.gz"
-    sha256 "$mac_arm"
   end
 
   on_linux do

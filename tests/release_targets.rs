@@ -13,15 +13,18 @@ fn release_targets() -> Vec<&'static str> {
 }
 
 fn formula(digests: &[(&str, &str)]) -> std::process::Output {
-    let dir = std::env::temp_dir().join(format!("xolotl-formula-{}-{}", std::process::id(), digests.len()));
-    std::fs::create_dir_all(&dir).unwrap();
+    formula_with_dir(digests, |_| {})
+}
+
+fn formula_with_dir(digests: &[(&str, &str)], on_dir: impl FnOnce(&std::path::Path)) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    on_dir(dir);
     for (target, digest) in digests {
         std::fs::write(dir.join(format!("xolotl-1.2.3-{target}.tar.gz.sha256")), format!("{digest}  xolotl-1.2.3-{target}.tar.gz\n"))
             .unwrap();
     }
-    let output = Command::new("bash").arg(".github/scripts/homebrew-formula.sh").arg("1.2.3").arg(&dir).output().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-    output
+    Command::new("bash").arg(".github/scripts/homebrew-formula.sh").arg("1.2.3").arg(dir).output().unwrap()
 }
 
 #[test]
@@ -54,7 +57,9 @@ fn the_formula_names_each_archive_with_its_digest() {
         let at = lines.iter().position(|l| *l == url).unwrap_or_else(|| panic!("{url}\n{text}"));
         assert_eq!(lines[at + 1], format!("sha256 \"{digest}\""), "{target}");
     }
-    assert!(lines.contains(&"version \"1.2.3\""));
+    assert!(!lines.iter().any(|line| line.starts_with("version ")));
+    assert!(text.contains(&format!("  url \"https://github.com/wyrd-company/xolotl/releases/download/1.2.3/xolotl-1.2.3-aarch64-apple-darwin.tar.gz\"\n  sha256 \"{}\"\n  license", refs.iter().find(|(target, _)| *target == "aarch64-apple-darwin").unwrap().1)));
+    assert!(text.contains("  on_macos do\n    depends_on arch: :arm\n  end"));
 }
 
 #[test]
@@ -70,4 +75,30 @@ fn the_formula_fails_without_every_digest() {
     let mut empty = refs.clone();
     empty[0].1 = "";
     assert!(!formula(&empty).status.success(), "an empty digest");
+}
+
+#[test]
+fn concurrent_formula_invocations_use_distinct_directories() {
+    use std::sync::{Arc, Barrier};
+
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut path = None;
+                let digest = "a".repeat(64);
+                let targets = release_targets();
+                let refs: Vec<_> = targets.iter().map(|target| (*target, digest.as_str())).collect();
+                let output = formula_with_dir(&refs, |dir| {
+                    path = Some(dir.to_owned());
+                    barrier.wait();
+                });
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                path.unwrap()
+            })
+        })
+        .collect();
+    let paths: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    assert_ne!(paths[0], paths[1]);
 }
