@@ -1,0 +1,13 @@
+title: Xolotl runtime configuration specification
+summary: Canonical schema and environment override contract for the Xolotl TOML configuration file and OpenBao secret paths.
+scope:
+  - TOML configuration sections, fields, types, defaults, and validation constraints parsed by src/config.rs.
+  - Environment variable overrides applied in Config::apply_env and CLI connection variables.
+  - OpenBao KV v2 secret paths read and written by Xolotl.
+definitions:
+  - configuration.schema.v1.json
+conformance:
+  - cargo test --locked --test docs_gen verifies that every field serialized by Config::default() and every environment variable in src/config.rs is declared in configuration.schema.v1.json, that docs/user/configuration.md and docs/user/definitions/configuration.schema.v1.json match generated output, and that docs/user/examples/config.example.toml parses and validates.
+  - scripts/docs-gen.sh --check fails on any regeneration drift.
+related:
+  - http-api.yml
