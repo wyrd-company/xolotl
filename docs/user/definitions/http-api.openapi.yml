@@ -74,6 +74,8 @@ components:
     ChatCompletionRequest:
       type: object
       required: [model, messages]
+      additionalProperties: true
+      description: OpenAI Chat Completions request body for `POST /v1/chat/completions`.
       properties:
         model:
           type: string
@@ -85,6 +87,37 @@ components:
             additionalProperties: true
         stream:
           type: boolean
+    EmbeddingsRequest:
+      type: object
+      required: [model, input]
+      additionalProperties: true
+      description: OpenAI Embeddings request body for `POST /v1/embeddings`.
+      properties:
+        model:
+          type: string
+          description: Embedding model name or alias exposed by the caller's policy.
+        input:
+          description: Input string or array of strings/tokens to embed.
+    OpenAiCompatRequest:
+      type: object
+      required: [model]
+      additionalProperties: true
+      description: Unified OpenAI-compatible request body routed by `model` (uses `messages` for `/v1/chat/completions`, `input` for `/v1/embeddings`, or other endpoint-specific fields).
+      properties:
+        model:
+          type: string
+          description: Model name or alias exposed by the caller's policy.
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          description: Conversation messages (required by `/v1/chat/completions`).
+        input:
+          description: Input string or array (required by `/v1/embeddings`).
+        stream:
+          type: boolean
+          description: Stream server-sent events when supported by the endpoint.
     AnthropicMessageRequest:
       type: object
       required: [model, max_tokens, messages]
@@ -210,12 +243,16 @@ components:
       properties:
         authenticated:
           type: boolean
-        oidc_enabled:
+          description: Whether the caller holds an active web UI session cookie.
+        configured:
           type: boolean
+          description: Present when `authenticated` is `false`; indicates whether `[ui.oidc]` sign-in is configured.
         user:
-          type: [string, 'null']
+          type: string
+          description: Present when `authenticated` is `true`; display name of the signed-in operator.
         csrf_token:
-          type: [string, 'null']
+          type: string
+          description: Present when `authenticated` is `true`; value required in the `x-csrf-token` header for mutating `/admin/*` calls.
     Policy:
       type: object
       required: [name]
@@ -893,7 +930,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ChatCompletionRequest'
+              $ref: '#/components/schemas/OpenAiCompatRequest'
       responses:
         '200':
           description: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`).

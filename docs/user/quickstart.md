@@ -48,7 +48,7 @@ Now let us add a second synthetic OpenAI-compatible provider account through the
 
 1. Select **Accounts** in the sidebar to see the existing accounts (`Team subscription` and `local`).
 2. Select **Add account**.
-3. Scroll to **Providers**, select **OpenAI-compatible** as the **Kind**, enter `demo-extra` as the **Name**, copy the `Base URL` shown for the `local` provider on the **Accounts** screen (it points at the local fixture's `/v1` endpoint), check **No authentication required**, and select **Add provider**.
+3. Scroll to **Providers**, select **OpenAI-compatible** as the **Kind**, enter `demo-extra` as the **Name**, copy the `Base URL` shown for the `local` provider on the **Accounts** screen (it points at the local fixture's `/v1` endpoint), check **The server needs no key**, and select **Add provider**.
 
 ![Accounts lists a Codex subscription with its state and actions above the provider accounts](assets/accounts-list.png)
 
