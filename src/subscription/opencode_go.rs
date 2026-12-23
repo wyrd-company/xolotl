@@ -61,8 +61,7 @@ pub fn parse_usage(body: &Value) -> Vec<UsageWindow> {
     for (key, name, secs) in [("rolling", "5h", 5 * 3600), ("weekly", "7d", 7 * 86_400), ("monthly", "monthly", 30 * 86_400)] {
         let Some(w) = body.pointer(&format!("/usage/{key}")) else { continue };
         let Some(pct) = w.get("percent").and_then(Value::as_f64).filter(|f| f.is_finite()) else { continue };
-        let resets_at =
-            w.get("resetsAt").and_then(Value::as_str).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp());
+        let resets_at = w.get("resetsAt").and_then(Value::as_str).and_then(crate::timestamps::parse_unix_seconds);
         out.push(UsageWindow { name: name.into(), used_percent: pct.clamp(0.0, 100.0), resets_at, window_secs: Some(secs) });
     }
     out

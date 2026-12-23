@@ -2,7 +2,6 @@
 // relationships:
 //   tests: context
 // ---
-use chrono::TimeZone;
 use serde_json::json;
 
 use super::*;
@@ -41,14 +40,34 @@ fn later(opening: &str) -> Value {
     json!({"messages": [{"role": "user", "content": opening}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "go on"}]})
 }
 
-fn issued(second: u32) -> Option<DateTime<Utc>> {
-    Some(Utc.with_ymd_and_hms(2026, 11, 24, 0, 0, second).unwrap())
+fn issued(second: u32) -> Option<Timestamp> {
+    Some(format!("2026-11-24T00:00:{second:02}Z").parse().unwrap())
 }
 
 fn session(id: &str) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert("session_id", id.parse().unwrap());
     h
+}
+
+#[tokio::test]
+async fn reads_models_stored_under_the_existing_key_issuance_format() {
+    let db = Db::in_memory().await.unwrap();
+    let issuance = "2026-11-24T00:00:00.120000000Z";
+    let issued_at = "2026-11-24T00:00:00.12+00:00".parse().unwrap();
+    let session = SessionModels::of(&db, "p/k", Some(issued_at), &session("s"), &later("a")).unwrap();
+    sqlx::query("INSERT INTO session_models (client_id, key_issued, session_key, provider, model, last_used) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind("p/k")
+        .bind(issuance)
+        .bind(&session.session)
+        .bind(QWEN.0)
+        .bind(QWEN.1)
+        .bind(now())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    assert_eq!(session.kept().await, vec![target(QWEN)]);
 }
 
 /// A request of the key `p/k` issued at `issued(0)`, in session `s`.

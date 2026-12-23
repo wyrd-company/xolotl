@@ -271,7 +271,7 @@ pub fn parse_reset_credits(body: &Value, at: i64) -> anyhow::Result<usize> {
         let reset_type = credit.get("reset_type").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing credit reset_type"))?;
         let unexpired = match credit.get("expires_at") {
             None | Some(Value::Null) => true,
-            Some(Value::String(expiry)) => chrono::DateTime::parse_from_rfc3339(expiry).is_ok_and(|expiry| expiry.timestamp() > at),
+            Some(Value::String(expiry)) => crate::timestamps::parse_unix_seconds(expiry).is_some_and(|expiry| expiry > at),
             Some(_) => false,
         };
         if status == "available" && reset_type == "codex_rate_limits" && unexpired {
@@ -499,7 +499,7 @@ mod tests {
     fn reset_credits_expiry_and_invalid_responses() {
         let credit =
             json!({"id": "credit-a", "status": "available", "reset_type": "codex_rate_limits", "expires_at": "2030-01-01T00:00:00Z"});
-        let expiry = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z").unwrap().timestamp();
+        let expiry = "2030-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
         assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry - 1).unwrap(), 1);
         assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry).unwrap(), 0);
         for field in ["status", "reset_type"] {
@@ -538,7 +538,7 @@ mod tests {
             ],
             "available_count": 2, "total_earned_count": 4
         });
-        let at = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z").unwrap().timestamp();
+        let at = "2026-07-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
         assert_eq!(parse_reset_credits(&body, at).unwrap(), 2);
     }
 

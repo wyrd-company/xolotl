@@ -300,7 +300,7 @@ mod tests {
     async fn live_default_registry_loads() {
         let response = reqwest::get(REGISTRY_URL).await.unwrap().error_for_status().unwrap();
         let registry = Registry::parse(response.json().await.unwrap(), crate::db::now()).unwrap();
-        println!("Fetched {}: {} registry entries", chrono::Utc::now().to_rfc3339(), registry.entries.len());
+        println!("Fetched {}: {} registry entries", crate::timestamps::rfc3339_with_offset(jiff::Timestamp::now()), registry.entries.len());
     }
 
     #[test]

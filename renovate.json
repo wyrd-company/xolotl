@@ -5,12 +5,6 @@
   ],
   "packageRules": [
     {
-      "description": "Hold chrono at 0.4.45 while 0.4.46 has no upstream release notes.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["chrono"],
-      "allowedVersions": "<=0.4.45"
-    },
-    {
       "description": "Hold url at 2.5.8 while 2.5.9 has no upstream release notes.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["url"],

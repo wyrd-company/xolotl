@@ -331,7 +331,7 @@ async fn intercepts_a_capture_host_and_forwards_unchanged() {
         let row = next_capture(&mut rows).await;
         assert_eq!((row.client_id.as_str(), row.host.as_str(), row.path.as_str()), ("egress/client", CAPTURE, MODEL_PATH));
         assert_eq!((row.status, row.error.as_deref()), (200, None));
-        assert!(row.started_at <= chrono::Utc::now() && row.latency_ms < TEST_TIMEOUT.as_millis() as u64);
+        assert!(row.started_at <= jiff::Timestamp::now() && row.latency_ms < TEST_TIMEOUT.as_millis() as u64);
         assert!(row.trace_id.is_empty() || row.trace_id.len() == 32, "{}", row.trace_id);
         assert_eq!(row.request_bytes, REQUEST_BODY.as_bytes());
         assert_eq!(row.response_bytes, SSE_BODY.as_bytes());
