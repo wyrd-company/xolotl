@@ -3,7 +3,7 @@ name = "xolotl"
 version = "0.8.1"
 description = "LLM subscription proxy and AI gateway backed by OpenBao"
 license = "Apache-2.0"
-rust-version = "1.89"
+rust-version = "1.95"
 edition = "2024"
 
 [dependencies]
