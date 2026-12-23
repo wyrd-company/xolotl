@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.6
+
+### Features
+
+- Reorganize published documentation into Users and Developers sections with Tutorials, How-to guides, Explanation, and generated CLI, configuration, and HTTP API references, downloadable schemas and examples, and a web UI product demo.
+
+### Fixes
+
+- Building from source requires Rust 1.95, matching the locked dependencies.
+
 ## 0.1.5
 
 ### Fixes

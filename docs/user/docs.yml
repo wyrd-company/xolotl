@@ -40,8 +40,8 @@ assets:
 products:
   xolotl:
     name: xolotl
-    version: 0.8.1
-    docs-version: 0.1.5
+    version: 0.8.2
+    docs-version: 0.1.6
     tagline: One proxy for your LLM subscriptions, AI gateways and MCP servers.
     blurb: >-
       A self-hosted Rust proxy that gives coding agents one URL and one client key

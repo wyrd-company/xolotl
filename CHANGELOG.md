@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.2
+
+### Fixes
+
+- Fix the Homebrew formula so the tap accepts releases.
+- Update the bundled SQLite to 3.54.1, which fixes [CVE-2026-119375](https://nvd.nist.gov/vuln/detail/CVE-2026-119375), and update other Rust and web UI dependencies. TLS connections now [prefer the hybrid post-quantum `X25519MLKEM768` key exchange, with P-384 as the first classical choice](https://github.com/rustls/rustls/releases/tag/v%2F0.23.48), and outbound TLS 1.3 connections [offer a P-384 key share alongside the post-quantum one](https://github.com/rustls/rustls/releases/tag/v%2F0.23.49).
+- Building from source requires Rust 1.95, matching the locked dependencies.
+- Replace Xolotl's direct use of the unmaintained Chrono date-time library with Jiff while preserving stored timestamps, export formats, and local time display in the CLI.
+- A Codex, Claude or OpenCode Go account now returns to rotation on its own once a usage poll shows its quota is no longer exhausted. This fixes accounts that stayed blocked until the old reset time after a successful usage reset, unless an operator selected Retry. With usage polling on, this happens within one polling interval of the provider reporting the reset.
+
 ## 0.8.1
 
 ### Fixes
