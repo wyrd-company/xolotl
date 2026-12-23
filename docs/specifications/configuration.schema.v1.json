@@ -1,0 +1,579 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wyrd.foo/docs/xolotl/definitions/configuration.schema.v1.json",
+  "title": "Xolotl Configuration",
+  "description": "Runtime TOML configuration for Xolotl. Every top-level section is optional; unknown fields are refused at startup.",
+  "type": "object",
+  "additionalProperties": false,
+  "x-precedence": [
+    {
+      "rank": 1,
+      "source": "Built-in defaults",
+      "description": "Every section and optional field starts with its compiled default in src/config.rs."
+    },
+    {
+      "rank": 2,
+      "source": "TOML configuration file",
+      "description": "Loaded from the path given by --config / -c or XOLOTL_CONFIG. Unknown keys fail validation."
+    },
+    {
+      "rank": 3,
+      "source": "Environment variables",
+      "description": "Non-empty environment variables listed in x-env override the corresponding TOML fields."
+    },
+    {
+      "rank": 4,
+      "source": "OpenBao secrets",
+      "description": "Secrets under `<vault.mount>/<vault.prefix>/` hold credentials and override inline header/credential fields where documented."
+    }
+  ],
+  "x-env": [
+    { "name": "XOLOTL_CONFIG", "target": "CLI --config / -c", "description": "Path to the TOML configuration file." },
+    { "name": "XOLOTL_LISTEN", "target": "server.listen", "description": "Main HTTP listener socket address." },
+    { "name": "XOLOTL_DATABASE", "target": "database.path", "description": "Path to the SQLite runtime database file." },
+    { "name": "BAO_ADDR", "aliases": ["VAULT_ADDR"], "target": "vault.address", "description": "OpenBao or Vault server base URL." },
+    { "name": "BAO_NAMESPACE", "aliases": ["VAULT_NAMESPACE"], "target": "vault.namespace", "description": "OpenBao or Vault namespace." },
+    { "name": "BAO_CACERT", "aliases": ["VAULT_CACERT"], "target": "vault.ca_cert", "description": "PEM CA bundle path for OpenBao TLS verification." },
+    { "name": "XOLOTL_VAULT_ROLE_ID", "target": "vault.approle.role_id", "description": "AppRole role ID for OpenBao login." },
+    { "name": "XOLOTL_VAULT_SECRET_ID", "target": "vault.approle.secret_id", "description": "AppRole secret ID for OpenBao login." },
+    { "name": "OTEL_EXPORTER_OTLP_ENDPOINT", "target": "telemetry.otlp_endpoint", "description": "OTLP/HTTP base endpoint for traces, metrics, and logs." },
+    { "name": "XOLOTL_LOG_FORMAT", "target": "telemetry.log_format", "description": "Stdout log format (pretty or json)." },
+    { "name": "XOLOTL_CLICKHOUSE_URL", "target": "export.clickhouse.url", "description": "ClickHouse HTTP endpoint; enables [export.clickhouse] with defaults when omitted from the file." },
+    { "name": "XOLOTL_NATS_URL", "target": "export.nats.url", "description": "NATS server URL list; enables [export.nats] with defaults when omitted from the file." }
+  ],
+  "x-openbao-paths": [
+    { "path": "admin", "contents": "token: bootstrap admin token for the CLI and admin API", "written_by": "Operator" },
+    { "path": "oidc", "contents": "client_secret: OpenID Connect confidential client secret for web UI sign-in", "written_by": "Operator" },
+    { "path": "telemetry", "contents": "OTLP HTTP header values keyed by header name (wins over telemetry.otlp_headers)", "written_by": "Operator" },
+    { "path": "clickhouse", "contents": "password and optional user for [export.clickhouse]", "written_by": "Operator" },
+    { "path": "nats", "contents": "user and password, or creds (.creds file contents), for [export.nats]", "written_by": "Operator" },
+    { "path": "providers/<name>", "contents": "api_key of a config-file provider or runtime provider account definition and key", "written_by": "xolotl providers set-key, xolotl accounts add-provider, web UI" },
+    { "path": "accounts/<provider>/<id>", "contents": "OAuth tokens or API key of a subscription pool account", "written_by": "Xolotl on login, import, add-key, and refresh" },
+    { "path": "policies/<policy>", "contents": "Client key policy definition", "written_by": "xolotl policies put, web UI" },
+    { "path": "keys/<policy>/<client>", "contents": "Client key record including api_key", "written_by": "xolotl keys issue, rotate, revoke, web UI" },
+    { "path": "mcp-servers/<server>", "contents": "Upstream MCP server definition added at runtime", "written_by": "xolotl mcp put, web UI" },
+    { "path": "mcp/<server>", "contents": "Values for {field} header placeholders and optional pre-registered OAuth client_secret", "written_by": "xolotl mcp set-secret, web UI" },
+    { "path": "mcp/<server>/oauth", "contents": "Upstream MCP server OAuth registration and tokens", "written_by": "Xolotl on MCP OAuth login and refresh" }
+  ],
+  "properties": {
+    "server": {
+      "type": "object",
+      "description": "Main HTTP listener serving LLM endpoints, passthroughs, /mcp, /v0/management, /admin, and the web UI.",
+      "additionalProperties": false,
+      "properties": {
+        "listen": {
+          "type": "string",
+          "default": "0.0.0.0:8317",
+          "x-env": "XOLOTL_LISTEN",
+          "description": "Socket address (host:port) for the main HTTP server."
+        },
+        "max_body_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 67108864,
+          "description": "Maximum accepted HTTP request body size in bytes (default 64 MiB)."
+        },
+        "upstream_timeout_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 600,
+          "description": "Maximum idle time in seconds while reading an upstream response or forward-proxy tunnel."
+        },
+        "public_url": {
+          "type": ["string", "null"],
+          "default": null,
+          "format": "uri",
+          "description": "External http or https URL where browsers reach Xolotl; enables automatic MCP OAuth callback completion."
+        }
+      }
+    },
+    "forward_proxy": {
+      "type": ["object", "null"],
+      "default": null,
+      "description": "Optional authenticated HTTPS CONNECT forward proxy listener with selective TLS capture for configured hosts.",
+      "additionalProperties": false,
+      "required": ["listen", "tls"],
+      "properties": {
+        "listen": {
+          "type": "string",
+          "description": "Socket address for the forward proxy listener; must differ from server.listen."
+        },
+        "ports": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "minItems": 1,
+          "default": [443],
+          "description": "Permitted destination TCP ports for CONNECT tunnels."
+        },
+        "capture_hosts": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Lowercase DNS hostnames (at least two labels, no wildcards/ports/IPs) to intercept and export; requires forward_proxy.pki and an export destination."
+        },
+        "tls": {
+          "type": "object",
+          "description": "TLS certificate chain and private key for the forward proxy listener.",
+          "additionalProperties": false,
+          "required": ["cert_file", "key_file"],
+          "properties": {
+            "cert_file": { "type": "string", "description": "Path to PEM certificate chain for the forward proxy listener." },
+            "key_file": { "type": "string", "description": "Path to PEM private key matching cert_file." }
+          }
+        },
+        "pki": {
+          "type": ["object", "null"],
+          "default": null,
+          "description": "OpenBao PKI mount and signing role used to issue certificates for capture_hosts.",
+          "additionalProperties": false,
+          "required": ["mount", "role"],
+          "properties": {
+            "mount": { "type": "string", "description": "OpenBao PKI mount path." },
+            "role": { "type": "string", "description": "OpenBao PKI role name permitted to sign capture_hosts." }
+          }
+        }
+      }
+    },
+    "database": {
+      "type": "object",
+      "description": "SQLite database storing runtime state (cooldowns, usage snapshots, request/MCP logs, sessions, and tool counts). Holds no secrets.",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "default": "xolotl.db",
+          "x-env": "XOLOTL_DATABASE",
+          "description": "Path to the SQLite database file (container image uses /data/xolotl.db)."
+        },
+        "retention_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 90,
+          "description": "Days of request log, MCP call log, session history, and tool counts to retain."
+        }
+      }
+    },
+    "vault": {
+      "type": "object",
+      "description": "OpenBao (or Vault) KV v2 connection and AppRole authentication.",
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "type": "string",
+          "default": "http://127.0.0.1:8200",
+          "x-env": "BAO_ADDR (or VAULT_ADDR)",
+          "description": "OpenBao server base URL."
+        },
+        "mount": {
+          "type": "string",
+          "default": "secret",
+          "description": "KV v2 secrets engine mount name."
+        },
+        "prefix": {
+          "type": "string",
+          "default": "xolotl",
+          "description": "Path prefix inside the mount under which all Xolotl secrets are stored."
+        },
+        "namespace": {
+          "type": ["string", "null"],
+          "default": null,
+          "x-env": "BAO_NAMESPACE (or VAULT_NAMESPACE)",
+          "description": "Optional OpenBao or Vault namespace."
+        },
+        "ca_cert": {
+          "type": ["string", "null"],
+          "default": null,
+          "x-env": "BAO_CACERT (or VAULT_CACERT)",
+          "description": "PEM CA bundle path for a privately signed OpenBao certificate."
+        },
+        "approle": {
+          "type": "object",
+          "description": "AppRole credentials for authenticating to OpenBao.",
+          "additionalProperties": false,
+          "properties": {
+            "mount": { "type": "string", "default": "approle", "description": "AppRole auth method mount path." },
+            "role_id": { "type": ["string", "null"], "default": null, "x-env": "XOLOTL_VAULT_ROLE_ID", "description": "Inline AppRole role ID (prefer environment or role_id_file)." },
+            "role_id_file": { "type": ["string", "null"], "default": null, "description": "File containing the AppRole role ID." },
+            "secret_id": { "type": ["string", "null"], "default": null, "x-env": "XOLOTL_VAULT_SECRET_ID", "description": "Inline AppRole secret ID (prefer environment or secret_id_file)." },
+            "secret_id_file": { "type": ["string", "null"], "default": null, "description": "File containing the AppRole secret ID." }
+          }
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "description": "Stdout logging and OpenTelemetry OTLP/HTTP export for traces, metrics, and logs.",
+      "additionalProperties": false,
+      "properties": {
+        "otlp_endpoint": {
+          "type": ["string", "null"],
+          "default": null,
+          "x-env": "OTEL_EXPORTER_OTLP_ENDPOINT",
+          "description": "OTLP/HTTP base URL (/v1/traces, /v1/metrics, and /v1/logs are appended). Empty disables OTLP export."
+        },
+        "otlp_headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "default": {},
+          "description": "Extra OTLP request headers; keys in the OpenBao telemetry secret take precedence."
+        },
+        "service_name": {
+          "type": "string",
+          "default": "xolotl",
+          "description": "OpenTelemetry service.name resource attribute."
+        },
+        "log_format": {
+          "type": "string",
+          "enum": ["pretty", "json"],
+          "default": "pretty",
+          "x-env": "XOLOTL_LOG_FORMAT",
+          "description": "Stdout log output format (container image sets json)."
+        },
+        "log_filter": {
+          "type": "string",
+          "default": "info",
+          "description": "RUST_LOG-style tracing filter directive."
+        },
+        "metrics_interval_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30,
+          "description": "Interval in seconds between periodic OTLP metric exports."
+        },
+        "dashboard_url": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Optional observability dashboard URL linked from the web UI Usage page."
+        }
+      }
+    },
+    "export": {
+      "type": "object",
+      "description": "Lossless exchange export spool and destinations (ClickHouse and NATS JetStream).",
+      "additionalProperties": false,
+      "properties": {
+        "spool_dir": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Directory for persisted exchange spool files (defaults to export-spool beside database.path)."
+        },
+        "spool_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 4096,
+          "description": "Maximum spool disk budget in MiB; when full, new requests fail with HTTP 503."
+        },
+        "clickhouse": {
+          "type": ["object", "null"],
+          "default": null,
+          "description": "Direct ClickHouse HTTP exchange export. Password (and optional user) come from OpenBao secret clickhouse.",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string", "default": "", "x-env": "XOLOTL_CLICKHOUSE_URL", "description": "ClickHouse HTTP or HTTPS base URL without embedded credentials or query string." },
+            "database": { "type": "string", "default": "xolotl", "description": "Target ClickHouse database name (alphanumeric and underscore)." },
+            "table": { "type": "string", "default": "llm_exchanges", "description": "Target ClickHouse table name (alphanumeric and underscore)." },
+            "user": { "type": ["string", "null"], "default": null, "description": "ClickHouse user name when not provided in the OpenBao clickhouse secret." },
+            "ca_cert": { "type": ["string", "null"], "default": null, "description": "PEM CA bundle for HTTPS connections to a privately signed ClickHouse server." },
+            "create_table": { "type": "boolean", "default": true, "description": "Run CREATE TABLE IF NOT EXISTS before the first insert." },
+            "ttl_days": { "type": "integer", "minimum": 0, "default": 0, "description": "Row TTL in days on tables created by Xolotl (0 disables expiration)." },
+            "bodies": { "type": "boolean", "default": true, "description": "Include request, response, and assembled output bodies; false exports request log fields only." },
+            "batch_rows": { "type": "integer", "minimum": 1, "default": 100, "description": "Maximum rows per ClickHouse insert batch." },
+            "flush_secs": { "type": "integer", "minimum": 1, "default": 5, "description": "Maximum seconds a spooled row waits before flushing a batch." },
+            "max_body_bytes": { "type": ["integer", "null"], "default": null, "description": "Deprecated and ignored with a startup warning; bodies are no longer truncated." },
+            "queue_mb": { "type": ["integer", "null"], "default": null, "description": "Deprecated and ignored with a startup warning; use export.spool_mb." }
+          }
+        },
+        "nats": {
+          "type": ["object", "null"],
+          "default": null,
+          "description": "NATS JetStream exchange export. Credentials come from OpenBao secret nats.",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string", "default": "", "x-env": "XOLOTL_NATS_URL", "description": "Comma-separated nats:// or tls:// server URLs without embedded credentials or query string." },
+            "stream": { "type": "string", "default": "XOLOTL", "description": "Existing JetStream stream name covering xolotl.exchanges.>." },
+            "ca_cert": { "type": ["string", "null"], "default": null, "description": "PEM CA bundle for private NATS TLS certificates; requires TLS even with nats:// URLs." },
+            "bodies": { "type": "boolean", "default": true, "description": "Include request, response, and assembled output bodies." },
+            "schema": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Target ClickHouse schema version (2 enables multipart messages and base64 encoding columns)." },
+            "max_body_bytes": { "type": ["integer", "null"], "default": null, "description": "Deprecated and ignored with a startup warning; large rows are split into parts under schema = 2." },
+            "queue_mb": { "type": ["integer", "null"], "default": null, "description": "Deprecated and ignored with a startup warning; use export.spool_mb." }
+          }
+        }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "description": "Web administration UI authentication settings.",
+      "additionalProperties": false,
+      "properties": {
+        "oidc": {
+          "type": ["object", "null"],
+          "default": null,
+          "description": "OpenID Connect confidential client configuration for web UI sign-in. Client secret comes from OpenBao secret oidc (field client_secret).",
+          "additionalProperties": false,
+          "required": ["issuer", "client_id", "redirect_url", "admin_group"],
+          "properties": {
+            "issuer": { "type": "string", "format": "uri", "description": "OIDC provider issuer URL." },
+            "client_id": { "type": "string", "description": "Registered OIDC client identifier." },
+            "redirect_url": { "type": "string", "format": "uri", "description": "Callback URL registered with the provider; must end in /admin/session/callback." },
+            "admin_group": { "type": "string", "description": "Group name required in the ID token groups claim to sign in." }
+          }
+        }
+      }
+    },
+    "subscription": {
+      "type": "object",
+      "description": "Subscription account pool routing, polling, token refresh, and upstream endpoint overrides.",
+      "additionalProperties": false,
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["round-robin", "fill-first", "least-used"],
+          "default": "round-robin",
+          "description": "Account selection strategy among equal-priority healthy accounts."
+        },
+        "usage_poll_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 300,
+          "description": "Interval in seconds between background usage polls (0 disables background polling)."
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "description": "Maximum accounts tried per request and consecutive failures before breaking a session context lock."
+        },
+        "default_cooldown_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 60,
+          "description": "Fallback cooldown in seconds after a 429 response without a reset timestamp."
+        },
+        "refresh_margin_secs": {
+          "type": "integer",
+          "default": 300,
+          "description": "Seconds before OAuth access token expiry to proactively refresh."
+        },
+        "soft_limit_percent": {
+          "type": "number",
+          "default": 95.0,
+          "description": "Usage percentage above which an account is deprioritized in favor of cooler accounts."
+        },
+        "session_affinity_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3600,
+          "description": "Duration in seconds to prefer the same account for a session (0 disables affinity)."
+        },
+        "endpoints": {
+          "type": "object",
+          "description": "Upstream provider base URLs; override only for testing or upstream endpoint moves.",
+          "additionalProperties": false,
+          "properties": {
+            "codex_backend": { "type": "string", "default": "https://chatgpt.com/backend-api", "description": "Codex backend API base URL." },
+            "codex_auth": { "type": "string", "default": "https://auth.openai.com", "description": "OpenAI OAuth base URL for Codex logins." },
+            "claude_api": { "type": "string", "default": "https://api.anthropic.com", "description": "Anthropic API base URL for Claude subscription accounts." },
+            "claude_authorize": { "type": "string", "default": "https://claude.ai/oauth/authorize", "description": "Claude OAuth authorization URL." },
+            "claude_token": { "type": "string", "default": "https://platform.claude.com/v1/oauth/token", "description": "Claude OAuth token exchange URL." },
+            "claude_manual_redirect": { "type": "string", "default": "https://platform.claude.com/oauth/code/callback", "description": "Claude manual OAuth redirect URI." },
+            "opencode_go": { "type": "string", "default": "https://opencode.ai/zen/go", "description": "OpenCode Go upstream base URL." },
+            "grok_api": { "type": "string", "default": "https://cli-chat-proxy.grok.com/v1", "description": "xAI CLI chat proxy URL for Grok Build." },
+            "grok_auth": { "type": "string", "default": "https://auth.x.ai", "description": "xAI OAuth issuer URL for Grok Build." }
+          }
+        }
+      }
+    },
+    "sessions": {
+      "type": "object",
+      "description": "Conversation tracking and prompt-cache context locking.",
+      "additionalProperties": false,
+      "properties": {
+        "lock_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 60000,
+          "description": "Prompt token threshold at which a session locks onto its account and model (0 disables context locking)."
+        }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "description": "Config-file API-key and workload-identity provider accounts. Defaults to vercel and mistral when omitted.",
+      "additionalProperties": false,
+      "properties": {
+        "providers": {
+          "type": "object",
+          "description": "Map of provider account names to definitions; names are alphanumeric, '-' or '_' and cannot collide with subscription pools or built-in routes.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["anthropic", "openai", "vercel", "mistral", "openai-compatible"],
+                "default": "openai-compatible",
+                "description": "Upstream provider protocol and default base URL family."
+              },
+              "enabled": { "type": ["boolean", "null"], "default": null, "description": "Set false to disable the provider without removing it (defaults to true)." },
+              "base_url": { "type": ["string", "null"], "default": null, "description": "Upstream base URL (required for openai-compatible; overrides default for other kinds)." },
+              "secret": { "type": ["string", "null"], "default": null, "description": "OpenBao secret path relative to vault.prefix holding api_key (defaults to providers/<name>)." },
+              "no_auth": { "type": "boolean", "default": false, "description": "Set true for keyless upstreams such as local llama.cpp; incompatible with workload_identity." },
+              "headers": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "default": {},
+                "description": "Extra static HTTP headers sent to the upstream provider."
+              },
+              "workload_identity": {
+                "type": ["object", "null"],
+                "default": null,
+                "description": "Workload identity federation settings for anthropic and openai providers (config file only).",
+                "additionalProperties": false,
+                "required": ["token_file", "service_account_id"],
+                "properties": {
+                  "token_file": { "type": "string", "description": "Path to file containing the identity provider JWT (re-read on each exchange)." },
+                  "service_account_id": { "type": "string", "description": "Target service account identifier." },
+                  "federation_rule_id": { "type": ["string", "null"], "default": null, "description": "Anthropic federation rule ID (required for kind = anthropic)." },
+                  "organization_id": { "type": ["string", "null"], "default": null, "description": "Anthropic organization UUID (required for kind = anthropic)." },
+                  "workspace_id": { "type": ["string", "null"], "default": null, "description": "Optional Anthropic workspace ID when the rule spans multiple workspaces." },
+                  "identity_provider_id": { "type": ["string", "null"], "default": null, "description": "OpenAI Workload Identity Provider ID (required for kind = openai)." },
+                  "token_url": { "type": ["string", "null"], "default": null, "description": "Optional override for the vendor OAuth token exchange URL." }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "catalog": {
+      "type": "object",
+      "description": "Model discovery, pricing metadata registry, wire-format overrides, and static model entries.",
+      "additionalProperties": false,
+      "properties": {
+        "metadata_url": {
+          "type": "string",
+          "default": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+          "description": "Model pricing and context-window registry URL (empty string disables network refresh)."
+        },
+        "metadata": {
+          "type": "object",
+          "default": {},
+          "description": "Per-model metadata overrides keyed by provider/model.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "litellm_key": { "type": ["string", "null"], "default": null, "description": "Explicit registry lookup key replacing automatic matching." },
+              "max_input_tokens": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Maximum prompt context window in tokens." },
+              "max_output_tokens": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Maximum completion output tokens." },
+              "input_cost_per_token": { "type": ["number", "null"], "minimum": 0, "default": null, "description": "USD list price per input token." },
+              "output_cost_per_token": { "type": ["number", "null"], "minimum": 0, "default": null, "description": "USD list price per output token." },
+              "cache_read_input_token_cost": { "type": ["number", "null"], "minimum": 0, "default": null, "description": "USD list price per cached input read token." },
+              "cache_creation_input_token_cost": { "type": ["number", "null"], "minimum": 0, "default": null, "description": "USD list price per cache write token." },
+              "tools": { "type": ["boolean", "null"], "default": null, "description": "Whether Codex catalog synthesis advertises shell tool support." },
+              "images": { "type": ["boolean", "null"], "default": null, "description": "Whether Codex catalog synthesis advertises image input support." },
+              "reasoning_levels": {
+                "type": ["array", "null"],
+                "items": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+                "default": null,
+                "description": "Supported reasoning effort levels advertised in the Codex catalog."
+              }
+            }
+          }
+        },
+        "refresh_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 600,
+          "description": "Interval in seconds between background catalog and metadata refreshes."
+        },
+        "codex_client_version": {
+          "type": "string",
+          "default": "0.160.0",
+          "description": "Codex client version sent when fetching the Codex model catalog."
+        },
+        "grok_client_version": {
+          "type": "string",
+          "default": "1.0.52",
+          "description": "Fallback Grok CLI version header sent to xAI when the client does not supply one."
+        },
+        "static_models": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": { "type": "array", "items": { "type": "string" } },
+          "description": "Additional static model names per provider merged with discovered models."
+        },
+        "wires": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["messages", "responses", "chat"] }
+          },
+          "description": "Native wire formats keyed by provider or provider/model (cannot override claude subscription accounts)."
+        }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "description": "Code-mode MCP gateway (/mcp) sandbox limits, OAuth defaults, and config-file upstream servers.",
+      "additionalProperties": false,
+      "properties": {
+        "servers": {
+          "type": "object",
+          "default": {},
+          "description": "Config-file upstream Streamable HTTP MCP servers keyed by lowercase identifier.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url"],
+            "properties": {
+              "url": { "type": "string", "format": "uri", "description": "Streamable HTTP endpoint URL (http or https)." },
+              "description": { "type": "string", "default": "", "description": "Description shown to clients in search results and the web UI." },
+              "headers": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "default": {},
+                "description": "Upstream headers; {field} placeholders are populated from OpenBao secret mcp/<name>."
+              },
+              "timeout_secs": { "type": ["integer", "null"], "minimum": 1, "default": null, "description": "Per-tool-call timeout in seconds (defaults to 60)." },
+              "auth": { "type": "string", "enum": ["headers", "oauth"], "default": "headers", "description": "Upstream authentication mode." },
+              "oauth": {
+                "type": "object",
+                "description": "Per-server OAuth settings (valid only when auth = \"oauth\").",
+                "additionalProperties": false,
+                "properties": {
+                  "client_id": { "type": ["string", "null"], "default": null, "description": "Pre-registered OAuth client ID (takes precedence over registration)." },
+                  "registration": {
+                    "type": "string",
+                    "enum": ["auto", "dynamic", "client-metadata-document"],
+                    "default": "auto",
+                    "description": "Client registration strategy when client_id is omitted."
+                  },
+                  "scopes": { "type": "array", "items": { "type": "string" }, "default": [], "description": "OAuth scopes to request (empty uses server defaults)." }
+                }
+              }
+            }
+          }
+        },
+        "execute_timeout_secs": { "type": "integer", "minimum": 1, "default": 120, "description": "Wall-clock timeout in seconds for one code-mode execute call." },
+        "memory_limit_mb": { "type": "integer", "minimum": 1, "default": 64, "description": "QuickJS heap limit in MiB for one execute call." },
+        "max_tool_calls": { "type": "integer", "minimum": 1, "default": 100, "description": "Maximum upstream tool calls allowed in one execute call." },
+        "max_output_bytes": { "type": "integer", "minimum": 1, "default": 100000, "description": "Maximum bytes returned from execute results and logs before truncation." },
+        "max_concurrent_executions": { "type": "integer", "minimum": 1, "default": 8, "description": "Maximum concurrent QuickJS execute runs across the server." },
+        "tools_refresh_secs": { "type": "integer", "minimum": 1, "default": 300, "description": "Interval in seconds between background upstream MCP tool list refreshes." },
+        "allowed_origins": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Browser Origin headers permitted on /mcp (empty rejects all requests with an Origin header)." },
+        "oauth": {
+          "type": "object",
+          "description": "Global OAuth defaults for upstream MCP server logins.",
+          "additionalProperties": false,
+          "properties": {
+            "redirect_uri": { "type": ["string", "null"], "default": null, "description": "Override OAuth redirect URI (defaults to <server.public_url>/admin/mcp/oauth/callback or loopback)." },
+            "client_metadata_url": { "type": ["string", "null"], "default": null, "description": "Explicit HTTPS Client ID Metadata Document URL with a non-root path." },
+            "client_name": { "type": "string", "default": "xolotl", "description": "OAuth client display name shown on consent screens." }
+          }
+        }
+      }
+    }
+  }
+}
