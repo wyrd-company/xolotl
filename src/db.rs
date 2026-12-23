@@ -296,14 +296,30 @@ impl Db {
     }
 
     pub async fn set_cooldown(&self, id: &str, until: i64, reason: &str) -> Result<()> {
-        // Never shorten an existing, longer cooldown.
-        sqlx::query("UPDATE accounts SET cooldown_until = MAX(COALESCE(cooldown_until, 0), ?), cooldown_reason = ? WHERE id = ?")
-            .bind(until)
-            .bind(reason)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        // Never shorten an existing, longer cooldown, and keep its reason: a
+        // short rate limit must not relabel a quota cooldown.
+        sqlx::query(
+            "UPDATE accounts SET cooldown_until = MAX(COALESCE(cooldown_until, 0), ?1), \
+             cooldown_reason = CASE WHEN ?1 >= COALESCE(cooldown_until, 0) THEN ?2 ELSE cooldown_reason END WHERE id = ?3",
+        )
+        .bind(until)
+        .bind(reason)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    /// Lift a cooldown set for an exhausted quota (`quota exhausted` or
+    /// `<name> window exhausted`), leaving any other cooldown in place.
+    pub async fn clear_quota_cooldown(&self, id: &str) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE accounts SET cooldown_until = NULL, cooldown_reason = NULL WHERE id = ? AND cooldown_reason LIKE '% exhausted'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
     }
 
     /// Clear cooldown and auth-failure state (T3 hubs `reset-quota`, manual reset).
@@ -570,6 +586,7 @@ mod tests {
         db.set_cooldown("a", now() + 10, "shorter").await.unwrap();
         let a = db.get_account("a").await.unwrap().unwrap();
         assert!(a.cooldown_until.unwrap() >= now() + 99);
+        assert_eq!(a.cooldown_reason.as_deref(), Some("429"), "the longer cooldown keeps its reason");
         assert!(a.cooling_down(now()));
 
         assert!(db.clear_cooldown("a").await.unwrap());
