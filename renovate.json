@@ -2,19 +2,5 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>wyrd-company/.github:renovate-config"
-  ],
-  "packageRules": [
-    {
-      "description": "Hold url at 2.5.8 while 2.5.9 has no upstream release notes.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["url"],
-      "allowedVersions": "<=2.5.8"
-    },
-    {
-      "description": "Hold form_urlencoded at 1.2.2 while 1.2.3 has no upstream release notes.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["form_urlencoded"],
-      "allowedVersions": "<=1.2.2"
-    }
   ]
 }

@@ -400,7 +400,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Usage { remote, group_by, since, client, account, provider, model } => {
             let c = Client::new(&remote)?;
             let secs = parse_duration(&since)?;
-            let mut query = form_urlencoded::Serializer::new(String::new());
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
             query.append_pair("group_by", &group_by).append_pair("since_secs", &secs.to_string());
             for (name, value) in [("client", client), ("account", account), ("provider", provider), ("model", model)] {
                 if let Some(value) = value {

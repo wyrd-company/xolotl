@@ -15,7 +15,6 @@ base64 = "0.23.1"
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 crc32fast = "1.5.6"
-form_urlencoded = "=1.2.2"
 futures = "0.3.34"
 hex = "0.4.3"
 http = "1.5.0"
@@ -53,7 +52,7 @@ tower-http = { version = "0.7.1", features = ["trace", "request-id", "util"] }
 tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-url = "=2.5.8"
+url = "2.5.9"
 uuid = { version = "1.28.0", features = ["v4", "v7", "serde"] }
 
 x509-parser = "0.18.1"
