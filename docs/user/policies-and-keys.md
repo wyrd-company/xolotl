@@ -34,7 +34,7 @@ policy uses. See [Policy model list](web-ui.md#policy-model-list).
 
 ### With the CLI
 
-A policy is a TOML or JSON file, with the same fields as the editor:
+A policy is a TOML or JSON file, with the same fields as the editor (download [devcontainer-policy.toml](examples/devcontainer-policy.toml)):
 
 ```toml
 name = "devcontainer"
@@ -116,7 +116,7 @@ MCP server lists. To share a key, add `egress` to a policy with `proxy` or `mcp`
 The policy editor offers **egress (forward proxy)** under **Scopes**.
 `egress` is incompatible with `admin`, `management` and `keys`.
 
-For a T3 Code hub credential, use only the `management` scope. This minimal
+For a T3 Code hub credential, use only the `management` scope (download [hub-policy.toml](examples/hub-policy.toml)). This minimal
 policy needs no providers, MCP servers or delegated key policies:
 
 ```toml
@@ -470,8 +470,7 @@ Durations are numbers with `s`, `m`, `h`, `d` or `w`, for example `30m` or `90d`
 
 ## Issue keys from a script
 
-A tool that provisions clients does not need the admin token. Give it a key from
-a policy with the `keys` scope, and name the policies it may issue under:
+A tool that provisions clients does not need the admin token. Give it a key from a policy with the `keys` scope, and name the policies it may issue under (see the developer guide [Automate client key provisioning](automate-keys.md) and the [HTTP API reference](api-reference.md#admin-api)):
 
 ```toml
 name = "provisioner"

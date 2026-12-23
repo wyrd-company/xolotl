@@ -1,0 +1,4 @@
+# xolotl policies put hub-policy.toml
+name = "hub"
+description = "T3 Code management hub access"
+scopes = ["management"]

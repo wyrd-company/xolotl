@@ -1,0 +1,8 @@
+# xolotl mcp put mcp-server.toml
+name = "linear"
+url = "https://mcp.linear.app/mcp"
+description = "Linear issue tracker"
+auth = "oauth"
+
+[oauth]
+registration = "auto"

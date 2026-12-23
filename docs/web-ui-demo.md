@@ -21,6 +21,14 @@ loopback. The identity provider grants the demo admin identity to anyone who
 selects **Sign in**, so only run it on a trusted machine. Every credential
 belongs to the disposable fixture.
 
+## Regenerate the demo recording
+
+The product demo (`docs/user/assets/demo.gif`) records the web UI workflow (sign-in, accounts, creating a policy, issuing a client key into OpenBao, and viewing usage) with `agent-browser` and `ffmpeg`:
+
+```sh
+docs/web-ui-demo.sh docs/web-ui-demo-record.sh docs/user/assets/demo.gif
+```
+
 ## Regenerate the screenshots
 
 Install [agent-browser](https://agent-browser.dev/) and its Chromium browser.

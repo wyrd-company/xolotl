@@ -1,0 +1,182 @@
+# Xolotl example configuration. Every section is optional; defaults shown.
+
+[server]
+listen = "0.0.0.0:8317"        # LLM endpoints, MCP, T3 Code hubs, admin API, web UI
+max_body_bytes = 67108864      # 64 MiB (OCR / batch uploads)
+upstream_timeout_secs = 600    # max idle time while reading an upstream response
+# public_url = "https://xolotl.example.lan"   # where browsers reach xolotl; lets OAuth logins finish by themselves
+
+# Optional HTTPS CONNECT listener. Clients need a key with the egress scope.
+# [forward_proxy]
+# listen = "0.0.0.0:8318"
+# ports = [443]                # allowed destination ports
+# capture_hosts = ["daily-cloudcode-pa.googleapis.com"]   # hosts to intercept; needs [forward_proxy.pki] and an export
+
+# [forward_proxy.tls]
+# cert_file = "/etc/xolotl/forward-proxy.pem"
+# key_file = "/etc/xolotl/forward-proxy-key.pem"
+
+# [forward_proxy.pki]          # the OpenBao PKI role that signs certificates for capture_hosts
+# mount = "pki_xolotl_proxy"
+# role = "xolotl-forward-proxy"
+
+[database]
+# Runtime state only (cooldowns, usage snapshots, request log). No secrets.
+path = "/data/xolotl.db"
+retention_days = 90
+
+[vault]
+# OpenBao / Vault. Env: BAO_ADDR, BAO_CACERT, BAO_NAMESPACE.
+address = "https://bao.example.lan:8200"
+mount = "secret"        # KV v2 mount
+prefix = "xolotl"       # all secrets live under secret/xolotl/...
+# ca_cert = "/etc/xolotl/bao-ca.pem"
+
+[vault.approle]
+mount = "approle"
+# Env: XOLOTL_VAULT_ROLE_ID / XOLOTL_VAULT_SECRET_ID, or files:
+role_id_file = "/run/secrets/xolotl_role_id"
+secret_id_file = "/run/secrets/xolotl_secret_id"
+
+[telemetry]
+# OTLP/HTTP base; /v1/traces, /v1/metrics, /v1/logs are appended.
+# OpenObserve: http://openobserve:5080/api/<org>. Env: OTEL_EXPORTER_OTLP_ENDPOINT.
+# Headers can also be stored in the vault secret `xolotl/telemetry`.
+otlp_endpoint = "http://openobserve:5080/api/default"
+service_name = "xolotl"
+log_format = "json"     # or "pretty"
+log_filter = "info"
+metrics_interval_secs = 30
+# dashboard_url = "https://openobserve.example.lan"   # linked from the web UI's usage page
+
+[telemetry.otlp_headers]
+# Authorization = "Basic ..."   # prefer the vault secret instead
+
+# Copy each request to an account, and its response, to ClickHouse for analysis.
+# The password is the vault secret `xolotl/clickhouse` (fields password, user).
+# [export.clickhouse]
+# url = "http://clickhouse:8123"   # Env: XOLOTL_CLICKHOUSE_URL
+# database = "xolotl"
+# table = "llm_exchanges"
+# ca_cert = "/etc/xolotl/clickhouse-ca.pem"   # https with a private CA
+# create_table = true
+# ttl_days = 0
+# bodies = true                    # false: request log fields only
+# batch_rows = 100
+# flush_secs = 5
+
+# Publish the same rows to a NATS JetStream stream that ClickHouse loads, so
+# rows wait in the stream while ClickHouse is down. The stream must exist.
+# Credentials are the vault secret `xolotl/nats` (user and password, or creds).
+# [export.nats]
+# url = "nats://nats:4222"         # tls:// requires TLS for the whole list. Env: XOLOTL_NATS_URL
+# List each TLS failover address, separated by commas, using the DNS name or IP in its certificate.
+# stream = "XOLOTL"
+# ca_cert = "/etc/xolotl/nats-ca.pem"   # requires TLS, including with nats://
+# bodies = true
+# schema = 2                       # 2 once ClickHouse has this version's tables (see the NATS export docs)
+
+# Every exchange is kept on disk until each destination has stored it.
+# [export]
+# spool_dir = "/data/export-spool"   # default: export-spool beside the database
+# spool_mb = 4096                    # once full, new requests are refused with 503
+
+[ui.oidc]
+# Web UI sign-in with OpenID Connect (e.g. Pocket ID). Register a confidential
+# client with this redirect URL; its secret is the vault secret `xolotl/oidc`
+# (field client_secret). Only members of admin_group (the `groups` claim) get in.
+# Without this section the web UI can't be signed in to.
+issuer = "https://id.example.lan"
+client_id = "00000000-0000-0000-0000-000000000000"
+redirect_url = "https://xolotl.example.lan/admin/session/callback"
+admin_group = "xolotl-admins"
+
+[subscription]
+strategy = "round-robin"   # round-robin | fill-first | least-used
+usage_poll_secs = 300
+max_attempts = 3           # accounts tried per request
+default_cooldown_secs = 60
+refresh_margin_secs = 300
+soft_limit_percent = 95.0  # accounts above this are used last
+session_affinity_secs = 3600
+
+[sessions]
+lock_tokens = 60000        # pin a session to its account and model at this prompt size; 0 disables
+
+# Provider accounts from the config file, addressed as <name>/<model> and
+# passthrough /<name>/... API keys come from the vault secret providers/<name>
+# (field api_key). Provider accounts can also be added at runtime
+# (`xolotl accounts add-provider`, or the web UI's Add account screen).
+[gateway.providers.vercel]
+kind = "vercel"
+
+[gateway.providers.mistral]
+kind = "mistral"
+
+[gateway.providers.llamacpp]
+kind = "openai-compatible"
+base_url = "http://llama.example.lan:8080"
+no_auth = true
+
+# Anthropic API with a service account key (vault secret providers/anthropic-team).
+# A key not scoped to one workspace needs the anthropic-workspace-id header.
+# [gateway.providers.anthropic-team]
+# kind = "anthropic"
+# headers = { "anthropic-workspace-id" = "wrkspc_..." }
+
+# OpenAI API with workload identity federation instead of a key.
+# [gateway.providers.openai-ci]
+# kind = "openai"
+# workload_identity = { token_file = "/var/run/secrets/openai.com/token", service_account_id = "...", identity_provider_id = "..." }
+
+# Model catalog: discovered from each provider, plus static entries. Client
+# key policies (stored in the vault) decide which of these names a key sees.
+[catalog]
+refresh_secs = 600
+codex_client_version = "0.160.0"   # Codex filters its model roster by client version
+grok_client_version = "1.0.52"     # xAI rejects old Grok CLI versions with 426
+
+[catalog.static_models]
+# llamacpp = ["qwen3-coder"]
+# Fallback if the Grok roster can't be discovered from xAI's chat proxy:
+# grok = ["grok-build"]
+
+[catalog.wires]
+# Endpoint formats a provider/model is reachable on (no translation is done).
+# Defaults: claude=messages, codex=responses, grok=responses, opencode-go per model,
+# vercel=chat+responses+messages, others=chat.
+# llamacpp = ["chat", "messages"]
+
+# MCP gateway: upstream MCP servers (Streamable HTTP), exposed to clients at
+# /mcp as one code-mode MCP server (`search` + `execute`). Keys need the `mcp`
+# scope and `mcp_servers` in their policy.
+[mcp]
+execute_timeout_secs = 120      # wall clock per execute call, tool calls included
+memory_limit_mb = 64            # QuickJS heap per execute call
+max_tool_calls = 100            # per execute call
+max_output_bytes = 100000
+max_concurrent_executions = 8
+tools_refresh_secs = 300
+allowed_origins = []            # browser origins allowed to call /mcp; empty refuses any Origin
+
+[mcp.oauth]
+# OAuth logins (auth = "oauth"). The browser returns to a loopback URL whose
+# address you paste back, or to xolotl itself when server.public_url is set.
+# redirect_uri = "http://127.0.0.1:33418/callback"
+# client_metadata_url = "https://example.com/xolotl-client.json"   # Client ID Metadata Document
+client_name = "xolotl"
+
+# One entry per instance; `{field}` in headers comes from the vault secret
+# mcp/<name> (xolotl mcp set-secret <name> <field>). In code, `-` becomes `_`.
+# [mcp.servers.github-work]
+# url = "https://api.githubcopilot.com/mcp/"
+# description = "GitHub, work account"
+# headers = { Authorization = "Bearer {token}" }
+# timeout_secs = 60
+
+# An OAuth server: `xolotl mcp login linear`. Optional: oauth.client_id for a
+# pre-registered client (its secret: xolotl mcp set-secret linear client_secret).
+# [mcp.servers.linear]
+# url = "https://mcp.linear.app/mcp"
+# auth = "oauth"
+# oauth.registration = "auto"   # auto, dynamic, or client-metadata-document

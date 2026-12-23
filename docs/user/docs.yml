@@ -31,6 +31,12 @@ assets:
   - assets/mcp-header-secret.png
   - assets/mcp-tool-calls.png
   - assets/models-catalog.png
+  - definitions/configuration.schema.v1.json
+  - definitions/http-api.openapi.yml
+  - examples/config.example.toml
+  - examples/devcontainer-policy.toml
+  - examples/hub-policy.toml
+  - examples/mcp-server.toml
 products:
   xolotl:
     name: xolotl
@@ -57,7 +63,7 @@ products:
       - Set providers, models, MCP tools and limits per client key, and administer from a web UI or the CLI.
     media:
       - src: assets/demo.gif
-        caption: An operator puts a policy, issues a client key into OpenBao, and the client lists the models its key can use.
+        caption: An operator signs in to the Xolotl web UI, inspects accounts, creates a policy, issues a client key into OpenBao, and reviews usage.
     kinds:
       - kind: app
         install:
@@ -70,21 +76,33 @@ products:
               - linux
             command: brew install wyrd-company/tools/xolotl
     nav:
-      - section: Get started
+      - section: Users
         groups:
-          - group: Introduction
-            pages: [overview]
-          - group: Set up
-            pages: [install, configuration, web-ui]
-      - section: Use xolotl
+          - group: Tutorials
+            pages: [quickstart]
+          - group: How-to guides
+            pages:
+              - install
+              - web-ui
+              - accounts
+              - policies-and-keys
+              - clients
+              - mcp-gateway
+              - forward-proxy
+              - telemetry
+              - clickhouse-export
+              - nats-export
+          - group: Explanation
+            pages: [overview, routing-and-sessions, limitations]
+          - group: References
+            pages: [cli, configuration]
+      - section: Developers
         groups:
-          - group: Providers and keys
-            pages: [accounts, policies-and-keys]
-          - group: Clients and tools
-            pages: [clients, mcp-gateway, forward-proxy]
-      - section: Operate
-        groups:
-          - group: Administer
-            pages: [cli]
-          - group: Monitor and limits
-            pages: [telemetry, clickhouse-export, nats-export, limitations]
+          - group: Tutorials
+            pages: [developer-quickstart]
+          - group: How-to guides
+            pages: [integrate-sdks, automate-keys]
+          - group: Explanation
+            pages: [wire-formats-and-translation]
+          - group: References
+            pages: [api-reference]
