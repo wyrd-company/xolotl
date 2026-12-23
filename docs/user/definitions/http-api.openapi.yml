@@ -1,0 +1,1093 @@
+openapi: 3.1.0
+info:
+  title: Xolotl HTTP API
+  version: 0.8.2
+  description: >-
+    Product-owned HTTP contract for Xolotl: health probes, LLM inference and
+    model catalog endpoints, provider passthroughs, the code-mode MCP gateway,
+    T3 Code management hub endpoints, and the administration API.
+servers:
+  - url: http://127.0.0.1:8317
+    description: Default local Xolotl listener
+components:
+  securitySchemes:
+    ClientKeyBearer:
+      type: http
+      scheme: bearer
+      description: 'Client key (`xol_...`) or bootstrap admin token in `Authorization: Bearer <token>` (also accepted bare, in `x-api-key`, or in `x-management-key`).'
+    AdminSession:
+      type: apiKey
+      in: cookie
+      name: xolotl_session
+      description: Web UI OIDC session cookie paired with the `x-csrf-token` request header (admin API only).
+tags:
+  - name: Health
+    description: Unauthenticated liveness and readiness probes.
+  - name: LLM Proxy
+    description: Model listing, inference, token counting, and compaction endpoints authenticated with a `proxy`-scoped client key.
+  - name: Passthroughs
+    description: Raw HTTP passthrough to provider accounts and the OpenCode Go pool authenticated with a `proxy`-scoped client key.
+  - name: MCP Gateway
+    description: Code-mode Streamable HTTP MCP server exposing `search` and `execute` authenticated with an `mcp`-scoped client key.
+  - name: Management Hubs
+    description: CLIProxyAPI-compatible usage and reset endpoints for T3 Code hubs authenticated with a `management`-scoped client key.
+  - name: Admin API
+    description: Administration endpoints for policies, client keys, accounts, providers, catalog, usage, MCP servers, and web UI sessions.
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      description: Always returns HTTP 200 `ok` while the process is running.
+      x-scope: public
+      responses:
+        '200':
+          description: Process is alive (`text/plain`).
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      description: Checks SQLite and OpenBao reachability.
+      x-scope: public
+      responses:
+        '200':
+          description: SQLite and OpenBao are reachable.
+        '503':
+          description: SQLite or OpenBao check failed.
+  /v1/models:
+    get:
+      tags: [LLM Proxy]
+      summary: List policy-exposed models
+      description: Returns the models and aliases exposed by the caller's policy in OpenAI or Anthropic format (depending on client headers).
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Model catalog filtered to the client key's policy.
+        '401':
+          description: Missing, invalid, expired, disabled, or revoked key.
+        '403':
+          description: Key lacks the `proxy` scope.
+  /backend-api/codex/models:
+    get:
+      tags: [LLM Proxy]
+      summary: List Codex-native model catalog
+      description: Returns Codex-native model metadata and aliases filtered to the caller's policy.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Codex-format model catalog JSON.
+        '401':
+          description: Unauthorized client key.
+        '403':
+          description: Key lacks the `proxy` scope.
+  /v1/messages:
+    post:
+      tags: [LLM Proxy]
+      summary: Anthropic Messages inference
+      description: Serves Anthropic Messages requests natively on Claude/Anthropic/Vercel/OpenCode Go providers or translates them to Responses or Chat Completions.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: JSON message response or SSE stream (`text/event-stream`).
+        '400':
+          description: Invalid request or model cannot be served on this endpoint.
+        '401':
+          description: Unauthorized client key.
+        '403':
+          description: Missing scope or disallowed target.
+        '404':
+          description: Model name not exposed by policy.
+        '429':
+          description: All accounts cooling down or policy rate limit exceeded (`Retry-After` set).
+        '503':
+          description: Export spool full or unavailable.
+  /v1/messages/count_tokens:
+    post:
+      tags: [LLM Proxy]
+      summary: Count tokens for Anthropic Messages
+      description: 'Forwards to native Messages providers or returns a local UTF-8 byte estimate (`estimated: true`, `x-xolotl-token-count` header) for translated targets.'
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Token count JSON.
+        '400':
+          description: Invalid payload.
+        '404':
+          description: Model not exposed by policy.
+  /v1/responses:
+    post:
+      tags: [LLM Proxy]
+      summary: OpenAI Responses inference
+      description: Serves OpenAI Responses requests natively on Codex, Grok, OpenAI, and Vercel providers or translates them to Chat Completions.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: JSON response or SSE stream (`text/event-stream`).
+        '400':
+          description: Invalid request or unsupported endpoint for model.
+        '404':
+          description: Model not exposed by policy.
+        '429':
+          description: Pool cooling down or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools).
+    get:
+      tags: [LLM Proxy]
+      summary: WebSocket upgrade probe (unsupported)
+      description: Returns HTTP 426 Upgrade Required so Codex CLI falls back to HTTP streaming.
+      x-scope: proxy
+      responses:
+        '426':
+          description: WebSocket transport is not supported; use HTTP POST.
+  /v1/responses/compact:
+    post:
+      tags: [LLM Proxy]
+      summary: Compact OpenAI Responses context
+      description: Native-only compaction endpoint forwarded to Responses providers.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Compacted response JSON.
+        '400':
+          description: Target does not support native Responses compaction.
+  /backend-api/codex/responses:
+    post:
+      tags: [LLM Proxy]
+      summary: Codex backend Responses alias
+      description: Equivalent to `POST /v1/responses` for clients configured with a ChatGPT backend path.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: JSON response or SSE stream.
+        '429':
+          description: Pool cooling down or rate limit exceeded.
+    get:
+      tags: [LLM Proxy]
+      summary: Codex WebSocket upgrade probe (unsupported)
+      description: Returns HTTP 426 Upgrade Required.
+      x-scope: proxy
+      responses:
+        '426':
+          description: WebSocket transport is not supported.
+  /backend-api/codex/responses/compact:
+    post:
+      tags: [LLM Proxy]
+      summary: Codex backend Responses compaction alias
+      description: Equivalent to `POST /v1/responses/compact`.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Compacted response JSON.
+  /v1/{rest}:
+    post:
+      tags: [LLM Proxy]
+      summary: Unified OpenAI-compatible POST endpoints
+      description: Routes `POST /v1/chat/completions` and other `/v1/*` endpoints (such as embeddings) according to the requested `model` in the policy.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: rest
+          in: path
+          required: true
+          description: Subpath under `/v1/`, for example `chat/completions` or `embeddings`.
+      responses:
+        '200':
+          description: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`).
+        '400':
+          description: Invalid payload or endpoint not supported by the target.
+        '404':
+          description: Model not exposed by policy.
+        '429':
+          description: Pool cooling down or policy rate limit exceeded.
+  /opencode-go/{rest}:
+    x-methods: [ANY]
+    get:
+      tags: [Passthroughs]
+      summary: Passthrough to OpenCode Go account pool
+      description: Forwards any HTTP method and subpath to the OpenCode Go subscription pool, replacing client credentials with a pool API key and checking policy provider/model access.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: rest
+          in: path
+          required: true
+          description: Upstream path appended to `subscription.endpoints.opencode_go`.
+      responses:
+        '200':
+          description: Upstream response body and status.
+        '403':
+          description: Policy does not permit `opencode-go` or the JSON body's `model`.
+  /{provider}/{rest}:
+    x-methods: [ANY]
+    get:
+      tags: [Passthroughs]
+      summary: Passthrough to a named provider account
+      description: Forwards any HTTP method and subpath to a configured or runtime provider account (`vercel`, `mistral`, `anthropic`, `openai`, or `openai-compatible`), injecting the provider's credential.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: Configured or runtime provider account name.
+        - name: rest
+          in: path
+          required: true
+          description: Upstream path forwarded to the provider base URL.
+      responses:
+        '200':
+          description: Upstream response body and status.
+        '403':
+          description: Policy does not permit the provider or the JSON body's `model`.
+        '404':
+          description: Unknown provider name.
+  /mcp:
+    post:
+      tags: [MCP Gateway]
+      summary: Code-mode Streamable HTTP MCP endpoint
+      description: Stateless MCP Streamable HTTP endpoint advertising `tools` (`search` and `execute`) scoped to the client key's `mcp_servers`, `allow_tools`, and `deny_tools`. Requests with an unlisted `Origin` header are rejected.
+      x-scope: mcp
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: JSON-RPC MCP response (`application/json`). Unsupported capability probes return JSON-RPC `-32601`.
+        '400':
+          description: Malformed JSON-RPC request.
+        '401':
+          description: 'Missing or invalid client key (`WWW-Authenticate: Bearer`).'
+        '403':
+          description: Key lacks the `mcp` scope or `Origin` is not in `mcp.allowed_origins`.
+  /v0/management/auth-files:
+    get:
+      tags: [Management Hubs]
+      summary: List subscription accounts for T3 Code hubs
+      description: Returns Codex and Claude pool accounts in CLIProxyAPI format with status, priority, plan, and cooldown timestamps.
+      x-scope: management
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: JSON object `{ observed_at, files }`.
+        '401':
+          description: Missing or unauthorized management key.
+  /v0/management/api-call:
+    post:
+      tags: [Management Hubs]
+      summary: Proxy provider usage or credit redemption call
+      description: Executes an authenticated request against the specified account's provider (usage endpoints and Codex credit redemption) using the account's stored credential.
+      x-scope: management
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Upstream status code, headers, and body.
+        '400':
+          description: Unknown account or disallowed target URL.
+        '401':
+          description: Unauthorized management key.
+  /v0/management/reset-quota:
+    post:
+      tags: [Management Hubs]
+      summary: Clear cooldown and trigger usage poll after credit redemption
+      description: Clears the target account's cooldown and last error in Xolotl and schedules a usage refresh; sends nothing to the provider itself.
+      x-scope: management
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Cooldown cleared.
+        '401':
+          description: Unauthorized management key.
+  /admin/session:
+    get:
+      tags: [Admin API]
+      summary: Read current web UI OIDC session
+      description: Returns authentication state, signed-in user, and CSRF token for the active session cookie.
+      x-scope: public
+      responses:
+        '200':
+          description: Session status JSON.
+    delete:
+      tags: [Admin API]
+      summary: Sign out of the web UI
+      description: Clears the in-memory session and session cookie (requires `x-csrf-token`).
+      x-scope: admin
+      security: [{ AdminSession: [] }]
+      responses:
+        '200':
+          description: Session ended.
+  /admin/session/login:
+    get:
+      tags: [Admin API]
+      summary: Start web UI OIDC sign-in
+      description: Redirects the browser to the configured OpenID Connect provider with PKCE.
+      x-scope: public
+      responses:
+        '303':
+          description: Redirect to OIDC authorization endpoint.
+  /admin/session/callback:
+    get:
+      tags: [Admin API]
+      summary: Complete web UI OIDC sign-in
+      description: Validates state, nonce, ID token signature, and `ui.oidc.admin_group`, then sets the `xolotl_session` cookie.
+      x-scope: public
+      responses:
+        '303':
+          description: Redirect back to `/` (or `/?signin=<reason>` on failure).
+  /admin/policies:
+    get:
+      tags: [Admin API]
+      summary: List loaded policies
+      description: Returns every loaded policy definition.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of policies.
+  /admin/policies/{name}:
+    get:
+      tags: [Admin API]
+      summary: Get one policy
+      description: Returns the stored policy JSON or 404 with any load error.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Policy name.
+      responses:
+        '200':
+          description: Policy JSON.
+        '404':
+          description: Policy does not exist or failed to load.
+    put:
+      tags: [Admin API]
+      summary: Create or replace a policy
+      description: Validates and saves a policy in OpenBao; includes `warnings` when a subscription provider has no selected accounts.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Policy name (must match body `name` if set).
+      responses:
+        '200':
+          description: Saved policy JSON (with optional `warnings` array).
+        '400':
+          description: Invalid policy definition.
+    delete:
+      tags: [Admin API]
+      summary: Delete a policy
+      description: Deletes a policy when no live client keys reference it.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Policy name.
+      responses:
+        '200':
+          description: Deletion confirmation `{ deleted }`.
+        '400':
+          description: Policy still has keys or cannot be deleted.
+  /admin/policies/{name}/view:
+    get:
+      tags: [Admin API]
+      summary: Inspect resolved routes for a saved policy
+      description: Returns the effective model routes, fallback chains, endpoints, subscription accounts, and MCP tools a key under the policy sees.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Policy name.
+      responses:
+        '200':
+          description: Resolved policy view JSON.
+  /admin/policy-preview:
+    post:
+      tags: [Admin API]
+      summary: Preview resolved routes for an unsaved policy
+      description: Evaluates a candidate policy payload against the current catalog without persisting it.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Resolved route preview JSON.
+  /admin/catalog:
+    get:
+      tags: [Admin API]
+      summary: Get discovered model map
+      description: Returns the provider-to-model-names map from the catalog.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON map of provider names to model lists.
+  /admin/catalog/routes:
+    get:
+      tags: [Admin API]
+      summary: Get catalog routes with metadata
+      description: Returns each discovered provider/model route together with its endpoints and resolved context/pricing metadata.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of catalog route rows.
+  /admin/catalog/status:
+    get:
+      tags: [Admin API]
+      summary: Get provider model discovery status
+      description: Returns the last discovery timestamp, model counts, and per-provider discovery errors.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Discovery status JSON.
+  /admin/catalog/pricing:
+    get:
+      tags: [Admin API]
+      summary: Get model pricing registry status
+      description: Returns the last successful pricing registry fetch timestamp, age, and latest refresh attempt error if any.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Pricing refresh status JSON.
+  /admin/catalog/refresh:
+    post:
+      tags: [Admin API]
+      summary: Refresh model catalog and pricing registry
+      description: Re-discovers models from providers and refreshes the pricing metadata registry.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Refresh result JSON.
+  /admin/keys:
+    get:
+      tags: [Admin API]
+      summary: List client keys
+      description: Lists client keys with state, timestamps, OpenBao paths, and rate-limit consumption. A `keys`-scoped caller sees only keys under its `key_policies`.
+      x-scope: admin or keys
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of client key records (never includes secret values).
+    post:
+      tags: [Admin API]
+      summary: Issue a client key
+      description: Idempotently issues a client key into OpenBao at `keys/<policy>/<name>` without returning the secret. Returns 201 `created` for a new key or 200 `exists` for an existing live key.
+      x-scope: admin or keys
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '201':
+          description: 'Key created (`status: "created"`, includes `vault_path`).'
+        '200':
+          description: 'Live key already exists (`status: "exists"`, no changes made).'
+        '400':
+          description: Invalid key name, missing policy, or invalid `ttl_secs`.
+        '403':
+          description: Caller is not allowed to issue keys for this policy.
+        '409':
+          description: Concurrent modification conflict; retry safely.
+        '500':
+          description: OpenBao write failed.
+  /admin/keys/{policy}/{name}:
+    delete:
+      tags: [Admin API]
+      summary: Revoke a client key
+      description: Idempotently revokes a client key and destroys all prior OpenBao versions (`status` is `revoked`, `already_revoked`, or `absent`).
+      x-scope: admin or keys
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: policy
+          in: path
+          required: true
+          description: Policy name.
+        - name: name
+          in: path
+          required: true
+          description: Client key name.
+      responses:
+        '200':
+          description: Revocation result (`status` is `revoked`, `already_revoked`, or `absent`).
+        '403':
+          description: Caller is not allowed to revoke keys for this policy.
+        '500':
+          description: OpenBao error; retry to ensure versions are destroyed.
+  /admin/keys/{policy}/{name}/rotate:
+    post:
+      tags: [Admin API]
+      summary: Rotate a client key
+      description: Writes a new key to the same OpenBao path with an optional grace period (`grace_secs`).
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: policy
+          in: path
+          required: true
+          description: Policy name.
+        - name: name
+          in: path
+          required: true
+          description: Client key name.
+      responses:
+        '200':
+          description: Updated key metadata JSON.
+  /admin/keys/{policy}/{name}/enable:
+    post:
+      tags: [Admin API]
+      summary: Enable a disabled client key
+      description: Re-enables a disabled client key.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: policy
+          in: path
+          required: true
+          description: Policy name.
+        - name: name
+          in: path
+          required: true
+          description: Client key name.
+      responses:
+        '200':
+          description: Key enabled.
+  /admin/keys/{policy}/{name}/disable:
+    post:
+      tags: [Admin API]
+      summary: Disable a client key
+      description: Stops a key from authenticating requests without revoking it.
+      x-scope: admin or keys
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: policy
+          in: path
+          required: true
+          description: Policy name.
+        - name: name
+          in: path
+          required: true
+          description: Client key name.
+      responses:
+        '200':
+          description: Key disabled.
+  /admin/account-kinds:
+    get:
+      tags: [Admin API]
+      summary: List supported account kinds
+      description: Returns metadata describing each supported subscription and provider account kind.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of account kind descriptors.
+  /admin/accounts:
+    get:
+      tags: [Admin API]
+      summary: List subscription pool accounts
+      description: Lists pool accounts with optional `?provider=` filter, state, priority, usage windows, and reset credit counts.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of pool accounts.
+    post:
+      tags: [Admin API]
+      summary: Add an API-key pool or runtime provider account
+      description: Creates an OpenCode Go pool account or a runtime provider account (`anthropic`, `openai`, `vercel`, `mistral`, `openai-compatible`) in OpenBao.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Created account JSON.
+        '400':
+          description: Validation error.
+  /admin/accounts/import:
+    post:
+      tags: [Admin API]
+      summary: Import a CLI OAuth credential file
+      description: Imports Codex or Claude CLI login JSON into OpenBao and triggers model discovery.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Imported account and discovery outcome JSON.
+  /admin/accounts/{id}:
+    delete:
+      tags: [Admin API]
+      summary: Remove a subscription pool account
+      description: Deletes the account from OpenBao and SQLite.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Account removed.
+  /admin/accounts/{id}/enable:
+    post:
+      tags: [Admin API]
+      summary: Enable a pool account
+      description: Puts a disabled pool account back into rotation.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Account enabled.
+  /admin/accounts/{id}/disable:
+    post:
+      tags: [Admin API]
+      summary: Disable a pool account
+      description: Removes a pool account from rotation without deleting it.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Account disabled.
+  /admin/accounts/{id}/reset:
+    post:
+      tags: [Admin API]
+      summary: Reset account cooldown and re-login state
+      description: Clears cooldown and auth-failure flags on the account and refreshes its provider's model catalog.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Account reset result.
+  /admin/accounts/{id}/priority:
+    post:
+      tags: [Admin API]
+      summary: Set pool account priority
+      description: Updates the signed 64-bit integer priority (higher priority is selected first).
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Updated priority confirmation.
+  /admin/accounts/{id}/usage:
+    post:
+      tags: [Admin API]
+      summary: Poll account usage now
+      description: Queries the upstream provider for current usage windows and available reset credits.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Usage snapshot JSON.
+  /admin/accounts/{id}/key:
+    post:
+      tags: [Admin API]
+      summary: Replace an API-key pool account credential
+      description: Updates the API key stored in OpenBao for an OpenCode Go account in place and refreshes models.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Key replacement and discovery result.
+  /admin/accounts/{id}/models:
+    post:
+      tags: [Admin API]
+      summary: Refresh models for an account's provider
+      description: Triggers model discovery for the provider of the specified account.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Pool account ID.
+      responses:
+        '200':
+          description: Provider discovery result JSON.
+  /admin/auth/{provider}/start:
+    post:
+      tags: [Admin API]
+      summary: Start an interactive OAuth or device login flow
+      description: Initiates a Codex, Claude, or Grok subscription login flow and returns a flow ID plus authorization instructions.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: Subscription provider (`codex`, `claude`, or `grok`).
+      responses:
+        '200':
+          description: Login flow details JSON.
+  /admin/auth/flows/{id}:
+    get:
+      tags: [Admin API]
+      summary: Poll subscription login flow status
+      description: Returns whether a started device/OAuth flow is pending, completed, or failed.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Login flow ID.
+      responses:
+        '200':
+          description: Flow state JSON.
+  /admin/auth/flows/{id}/complete:
+    post:
+      tags: [Admin API]
+      summary: Complete a manual-callback OAuth login flow
+      description: Submits a pasted callback URL or authorization code to finish a Claude or Codex browser login.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Login flow ID.
+      responses:
+        '200':
+          description: Saved account JSON.
+  /admin/providers:
+    get:
+      tags: [Admin API]
+      summary: List gateway provider accounts
+      description: Lists config-file and runtime provider accounts with kind, source, base URL, and key state.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of provider accounts.
+  /admin/providers/{name}:
+    put:
+      tags: [Admin API]
+      summary: Update a runtime provider account
+      description: Replaces a runtime provider account definition stored in OpenBao.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Provider account name.
+      responses:
+        '200':
+          description: Updated provider JSON.
+    delete:
+      tags: [Admin API]
+      summary: Remove a runtime provider account
+      description: Deletes a runtime provider account and its stored key when no policy references it.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Provider account name.
+      responses:
+        '200':
+          description: Provider removed.
+  /admin/providers/{name}/key:
+    post:
+      tags: [Admin API]
+      summary: Store or replace a provider API key
+      description: Saves `api_key` in OpenBao for a provider account and triggers model discovery.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Provider account name.
+      responses:
+        '200':
+          description: Key save and discovery outcome JSON.
+  /admin/usage:
+    get:
+      tags: [Admin API]
+      summary: Query aggregated LLM usage
+      description: Aggregates requests, errors, and tokens from the request log grouped by `client`, `account`, `provider`, or `model` with optional `since_secs` and exact-match filters.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of usage rows.
+  /admin/sessions:
+    get:
+      tags: [Admin API]
+      summary: List recent LLM sessions
+      description: Returns the 100 most recent tracked conversations with context size, cache hit ratio, and context-lock state.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of session summaries.
+  /admin/tools:
+    get:
+      tags: [Admin API]
+      summary: List LLM tool call counts
+      description: Returns counts of tool calls observed in LLM responses, optionally filtered by client.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of tool call counts.
+  /admin/mcp/servers:
+    get:
+      tags: [Admin API]
+      summary: List upstream MCP servers
+      description: Returns configured and runtime MCP servers with connection state, tool count, and secret/OAuth status.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of MCP server summaries.
+    post:
+      tags: [Admin API]
+      summary: Create a runtime MCP server
+      description: Saves a new runtime MCP server definition in OpenBao.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Saved MCP server JSON.
+  /admin/mcp/servers/{name}:
+    put:
+      tags: [Admin API]
+      summary: Update a runtime MCP server
+      description: Updates a runtime MCP server definition in OpenBao.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: MCP server name.
+      responses:
+        '200':
+          description: Updated MCP server JSON.
+    delete:
+      tags: [Admin API]
+      summary: Delete a runtime MCP server
+      description: Removes a runtime MCP server and its secrets/OAuth tokens when no policy lists it.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: MCP server name.
+      responses:
+        '200':
+          description: MCP server removed.
+  /admin/mcp/servers/{name}/tools:
+    get:
+      tags: [Admin API]
+      summary: List tools for one MCP server
+      description: Returns the upstream server's unfiltered tool definitions.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: MCP server name.
+      responses:
+        '200':
+          description: JSON array of MCP tool definitions.
+  /admin/mcp/servers/{name}/refresh:
+    post:
+      tags: [Admin API]
+      summary: Refresh tools for one MCP server
+      description: Re-reads tool definitions from the named upstream MCP server.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: MCP server name.
+      responses:
+        '200':
+          description: Refresh outcome JSON.
+  /admin/mcp/servers/{name}/secret:
+    put:
+      tags: [Admin API]
+      summary: Update MCP server header secret fields
+      description: Sets or removes named fields in OpenBao secret `mcp/<name>`.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: MCP server name.
+      responses:
+        '200':
+          description: Updated secret field status.
+  /admin/mcp/servers/{name}/oauth:
+    delete:
+      tags: [Admin API]
+      summary: Forget MCP server OAuth tokens
+      description: Deletes saved OAuth tokens for the upstream MCP server.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: MCP server name.
+      responses:
+        '200':
+          description: OAuth tokens removed.
+  /admin/mcp/servers/{name}/oauth/start:
+    post:
+      tags: [Admin API]
+      summary: Start MCP server OAuth login
+      description: Begins an OAuth authorization flow for an upstream MCP server.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: MCP server name.
+      responses:
+        '200':
+          description: Flow ID and authorization URL JSON.
+  /admin/mcp/oauth/flows/{id}:
+    get:
+      tags: [Admin API]
+      summary: Poll MCP OAuth flow status
+      description: Returns current status of an in-progress MCP OAuth sign-in flow.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: OAuth flow ID.
+      responses:
+        '200':
+          description: Flow state JSON.
+  /admin/mcp/oauth/flows/{id}/complete:
+    post:
+      tags: [Admin API]
+      summary: Complete manual MCP OAuth callback
+      description: Submits a pasted redirect URL to finish an MCP OAuth login flow.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: OAuth flow ID.
+      responses:
+        '200':
+          description: OAuth login completed.
+  /admin/mcp/oauth/callback:
+    get:
+      tags: [Admin API]
+      summary: Browser OAuth callback for MCP logins
+      description: Public endpoint where upstream OAuth authorization servers redirect browsers when `server.public_url` is set.
+      x-scope: public
+      responses:
+        '200':
+          description: HTML completion page.
+  /admin/mcp/oauth/client-metadata.json:
+    get:
+      tags: [Admin API]
+      summary: OAuth Client ID Metadata Document
+      description: Public JSON metadata document fetched by upstream MCP authorization servers when using `client-metadata-document` registration.
+      x-scope: public
+      responses:
+        '200':
+          description: OAuth client metadata JSON.
+  /admin/mcp/refresh:
+    post:
+      tags: [Admin API]
+      summary: Refresh tools for all MCP servers
+      description: Re-reads tool definitions from every configured and runtime upstream MCP server.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Per-server refresh outcomes JSON.
+  /admin/mcp/usage:
+    get:
+      tags: [Admin API]
+      summary: Query aggregated MCP tool call usage
+      description: Aggregates MCP tool call counts, errors, and average latency grouped by `server`, `tool`, or `client`.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of MCP usage rows.
+  /admin/mcp/calls:
+    get:
+      tags: [Admin API]
+      summary: List recent MCP tool calls
+      description: Returns recent individual MCP tool calls with status (`ok`, `tool_error`, `error`, or `cancelled`).
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: JSON array of recent tool call entries.
+  /admin/reload:
+    post:
+      tags: [Admin API]
+      summary: Reload state from OpenBao
+      description: Reloads policies, client keys, pool accounts, provider accounts, and MCP servers from OpenBao and triggers background model discovery.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Reloaded counts JSON.
+  /admin/status:
+    get:
+      tags: [Admin API]
+      summary: Get deployment health and status
+      description: Returns OpenBao mount/prefix, SQLite and OpenBao health, unloaded policies, unsaved credentials, and dashboard URL.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Deployment status JSON.

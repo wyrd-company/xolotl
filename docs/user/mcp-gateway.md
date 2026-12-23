@@ -41,7 +41,7 @@ server: remove it and add it again.
 
 ### With the CLI
 
-A file for `xolotl mcp put` has `name` and the fields below:
+A file for `xolotl mcp put` has `name` and the fields below (download [mcp-server.toml](examples/mcp-server.toml)):
 
 ```toml
 name = "linear"
@@ -179,6 +179,8 @@ reaching the upstream. Code mode has no approvals: a tool runs when the code
 calls it. Use `deny_tools` to keep destructive tools away from a key.
 
 ## Code mode
+
+For developer integration examples and sandbox boundaries, see [Integrate SDKs and MCP code mode](integrate-sdks.md) and [Wire formats, translation, and code mode](wire-formats-and-translation.md).
 
 ### `search`
 

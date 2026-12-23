@@ -61,25 +61,12 @@
 
 ## Documentation
 
-User documentation is on [wyrd.foo](https://wyrd.foo/docs/xolotl/). Its source is in [`docs/`](docs/):
+User and developer documentation is published on [wyrd.foo](https://wyrd.foo/docs/xolotl/). Its source lives in [`docs/user/`](docs/user/):
 
-| Page | Covers |
-|---|---|
-| [Overview](docs/user/overview.md) | What xolotl does and how it fits together |
-| [Installation](docs/user/install.md) | Container image, release binary, Homebrew, building from source, OpenBao setup, running |
-| [Configuration](docs/user/configuration.md) | The config file, environment variables, OpenBao paths |
-| [Web UI](docs/user/web-ui.md) | Sign-in and the screens you administer xolotl from |
-| [Subscription accounts](docs/user/accounts.md) | Codex, Claude, Grok and OpenCode Go accounts: login, import, states, failover |
-| [Policies and client keys](docs/user/policies-and-keys.md) | Policies, model names, renames and aliases, rate limits, issuing and rotating keys, usage |
-| [Clients](docs/user/clients.md) | Claude Code, Codex CLI, Grok CLI, SDKs, MCP clients, T3 Code; endpoints and translation |
-| [MCP gateway](docs/user/mcp-gateway.md) | Upstream MCP servers, OAuth logins, code mode, MCP policies |
-| [CLI reference](docs/user/cli.md) | Every `xolotl` command |
-| [Telemetry](docs/user/telemetry.md) | OTLP export, logs, metrics |
-| [ClickHouse export](docs/user/clickhouse-export.md) | Requests to every kind of account, and their responses, in a ClickHouse table for analysis |
-| [NATS export](docs/user/nats-export.md) | The same rows through NATS JetStream, so they survive ClickHouse maintenance |
-| [Known limitations](docs/user/limitations.md) | What isn't done yet |
+- **Users:** [Quickstart](docs/user/quickstart.md), [Installation](docs/user/install.md), [Web UI](docs/user/web-ui.md), [Accounts](docs/user/accounts.md), [Policies and client keys](docs/user/policies-and-keys.md), [Connect coding clients](docs/user/clients.md), [MCP gateway](docs/user/mcp-gateway.md), [Forward proxy](docs/user/forward-proxy.md), [Telemetry](docs/user/telemetry.md), [ClickHouse export](docs/user/clickhouse-export.md), [NATS export](docs/user/nats-export.md), [Overview](docs/user/overview.md), [Routing, sessions, and failover](docs/user/routing-and-sessions.md), [Known limitations](docs/user/limitations.md), [CLI reference](docs/user/cli.md), and [Configuration reference](docs/user/configuration.md).
+- **Developers:** [Developer quickstart](docs/user/developer-quickstart.md), [Integrate SDKs and MCP code mode](docs/user/integrate-sdks.md), [Automate client key provisioning](docs/user/automate-keys.md), [Wire formats, translation, and code mode](docs/user/wire-formats-and-translation.md), and [HTTP API reference](docs/user/api-reference.md).
 
-Design notes (architecture, routing, accounts, keys, MCP, web UI, releases) are in [`docs/design/`](docs/design/README.md).
+Design notes (architecture, routing, accounts, keys, MCP, web UI, releases) are in [`docs/design/`](docs/design/README.md) and canonical machine-readable specifications are in [`docs/specifications/`](docs/specifications/configuration.yml).
 
 ## Quick start
 
@@ -123,12 +110,12 @@ pnpm build   # ui/dist: embedded into release builds, read from disk by debug bu
 
 ### Documentation
 
-`docs/user/` is the wyrd.foo v2 docs tree. User pages are its `**/*.md` files, each with `product: xolotl` in its front matter; `docs/user/docs.yml` is the catalog entry and lists every asset the pages and the entry use. The v2 publisher publishes everything under `docs/user/` and nothing else in `docs/`. A page links to another page by its file name (`[Clients](clients.md#heading)`), so the link also works on GitHub. A page links only to other pages, to assets that `docs.yml` lists, and to full URLs: nothing else in the repository is on the site. An intent links only to full URLs, because the changelogs show its text away from the pages. `cargo test --test docs_links` checks every link in the pages, the changelogs, the pending intents and this README, and CI runs it. `.github/workflows/publish-docs.yml` publishes to wyrd.foo when a docs unit tag (`xolotl-docs@<version>`) is pushed, and on a manual run. A code unit release publishes from `release.yml`, after the GitHub Release; a docs tag pushed with a code tag on the same commit leaves its publication to that run. A push to `main` does not publish. A docs-only fix is an `xolotl-docs` intent: it releases the docs unit on its own.
+`docs/user/` is the wyrd.foo v2 docs tree. User and developer pages live in `docs/user/**/*.md` with `product: xolotl` in front matter; `docs/user/docs.yml` declares the catalog entry, `Users`/`Developers` navigation, and every published asset. Generated reference pages (`cli.md`, `configuration.md`, `api-reference.md`), published definition copies (`docs/user/definitions/`), and downloadable examples (`docs/user/examples/`) are produced deterministically by `scripts/docs-gen.sh` and verified by `scripts/docs-gen.sh --check` and `cargo test --locked --test docs_gen`. `cargo test --locked --test docs_links` checks every link, fragment, nav rule, and listed-implies-used asset invariant across published pages, changelogs, intents, and this README.
 
-Record the demo again after a change it shows (needs Docker, `jq` and [VHS](https://github.com/charmbracelet/vhs)):
+Record the web UI demo again after a change it shows (needs Docker, `agent-browser`, and `ffmpeg`):
 
 ```sh
-cargo build && vhs docs/demo.tape   # writes docs/user/assets/demo.gif
+docs/web-ui-demo.sh docs/web-ui-demo-record.sh docs/user/assets/demo.gif
 ```
 
 ### Releases
