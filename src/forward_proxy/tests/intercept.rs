@@ -83,7 +83,7 @@ impl Origin {
         let leaf = CertificateParams::new(vec![CAPTURE.to_owned(), OAUTH.to_owned()]).unwrap();
         let key = generate_p256_key();
         let leaf = leaf.signed_by(&key, &ca).unwrap();
-        let mut tls = tokio_rustls::rustls::ServerConfig::builder()
+        let mut tls = crate::forward_proxy::server_tls()
             .with_no_client_auth()
             .with_single_cert(vec![leaf.der().clone()], PrivateKeyDer::try_from(key.serialize_der()).unwrap())
             .unwrap();
@@ -659,7 +659,7 @@ async fn only_the_connect_host_is_served() {
     let stream = timeout(TEST_TIMEOUT, read_response_head(stream)).await.unwrap().into_inner();
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(s.pki.root.clone()).unwrap();
-    let tls = tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let tls = crate::forward_proxy::client_tls().with_root_certificates(roots).with_no_client_auth();
     let name = ServerName::try_from("other.example").unwrap();
     assert!(timeout(TEST_TIMEOUT, TlsConnector::from(Arc::new(tls)).connect(name, stream)).await.unwrap().is_err());
 
@@ -729,7 +729,7 @@ async fn an_upgrade_is_joined_as_a_tunnel() {
     let stream = timeout(TEST_TIMEOUT, read_response_head(stream)).await.unwrap().into_inner();
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(s.pki.root.clone()).unwrap();
-    let mut tls = tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let mut tls = crate::forward_proxy::client_tls().with_root_certificates(roots).with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let stream = TlsConnector::from(Arc::new(tls)).connect(ServerName::try_from(CAPTURE).unwrap(), stream).await.unwrap();
     let mut stream = BufReader::new(stream);
@@ -788,7 +788,7 @@ async fn misbehaving_origin() -> Origin {
     let ca = ca("origin test CA");
     let key = generate_p256_key();
     let leaf = CertificateParams::new(vec![CAPTURE.to_owned()]).unwrap().signed_by(&key, &ca).unwrap();
-    let mut tls = tokio_rustls::rustls::ServerConfig::builder()
+    let mut tls = crate::forward_proxy::server_tls()
         .with_no_client_auth()
         .with_single_cert(vec![leaf.der().clone()], PrivateKeyDer::try_from(key.serialize_der()).unwrap())
         .unwrap();
@@ -919,7 +919,7 @@ async fn a_revoked_key_closes_an_idle_intercepted_connection() {
     let stream = timeout(TEST_TIMEOUT, read_response_head(stream)).await.unwrap().into_inner();
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(s.pki.root.clone()).unwrap();
-    let tls = tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let tls = crate::forward_proxy::client_tls().with_root_certificates(roots).with_no_client_auth();
     let stream = TlsConnector::from(Arc::new(tls)).connect(ServerName::try_from(CAPTURE).unwrap(), stream).await.unwrap();
     // One answered request shows the connection is being served.
     let mut stream = BufReader::new(stream);

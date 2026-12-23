@@ -20,8 +20,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio_rustls::rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -38,6 +39,18 @@ use tokio_rustls::rustls::client::danger::ServerCertVerifier;
 
 const PHASE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 16 * 1024;
+
+fn client_tls() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+}
+
+fn server_tls() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+}
 
 pub(crate) struct Listener {
     tcp: TcpListener,
@@ -76,7 +89,7 @@ pub(crate) fn load_tls(config: &ForwardProxyTlsConfig) -> Result<(ServerConfig, 
     }
     let key = PrivateKeyDer::from_pem_file(&config.key_file)
         .with_context(|| format!("reading forward_proxy.tls.key_file {}", config.key_file.display()))?;
-    let mut tls = ServerConfig::builder()
+    let mut tls = server_tls()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("forward_proxy.tls certificate and private key must match")?;
