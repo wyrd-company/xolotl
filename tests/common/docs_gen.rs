@@ -106,6 +106,12 @@ pub fn check_all(root: &Path) -> Vec<String> {
             }
         }
     }
+    // Validate the canonical OpenAPI 3.1 definition so malformed specs fail `--check` too.
+    if let Ok(openapi_raw) = std::fs::read_to_string(root.join("docs/specifications/http-api.openapi.yml")) {
+        for err in validate_openapi_3_1(&openapi_raw) {
+            problems.push(format!("docs/specifications/http-api.openapi.yml: {err}"));
+        }
+    }
     problems
 }
 
@@ -215,7 +221,7 @@ fn format_arg_values(full_cmd: &str, arg: &Arg) -> String {
             return "`codex`, `claude`, `grok` (`opencode-go` uses `xolotl accounts add-key`)".into();
         }
         if full_cmd == "xolotl accounts import" {
-            return "`codex`, `claude`".into();
+            return "`codex`, `claude`, `opencode-go` (`opencode-go` takes a JSON file containing `api_key`)".into();
         }
         if full_cmd == "xolotl accounts add-key" {
             return "`opencode-go`".into();
@@ -813,4 +819,363 @@ fn yaml_schema_type(schema: &Yaml) -> String {
         return format!("`{}`", parts.join(" \\| "));
     }
     "`any`".into()
+}
+
+/// Validate an OpenAPI 3.1.x YAML document against the OpenAPI 3.1.0 specification
+/// rules (allowed fields, status-code keys, parameter rules, media types, security
+/// schemes, JSON Schema 2020-12 types, and `$ref` resolution).
+pub fn validate_openapi_3_1(openapi_raw: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let docs = match YamlLoader::load_from_str(openapi_raw) {
+        Ok(d) if !d.is_empty() => d,
+        Ok(_) => return vec!["empty OpenAPI YAML document".into()],
+        Err(e) => return vec![format!("invalid YAML: {e}")],
+    };
+    let doc = &docs[0];
+
+    let Some(root_map) = doc.as_hash() else {
+        return vec!["root document must be a YAML mapping".into()];
+    };
+    check_allowed_keys(
+        root_map,
+        &["openapi", "jsonSchemaDialect", "info", "servers", "paths", "webhooks", "components", "security", "tags", "externalDocs"],
+        "root",
+        &mut errors,
+    );
+
+    match doc["openapi"].as_str() {
+        Some(v) if v.strip_prefix("3.1.").is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) => {}
+        other => errors.push(format!("openapi version must be 3.1.x, got {other:?}")),
+    }
+
+    if let Some(info) = doc["info"].as_hash() {
+        check_allowed_keys(
+            info,
+            &["title", "summary", "description", "termsOfService", "contact", "license", "version"],
+            "info",
+            &mut errors,
+        );
+        if doc["info"]["title"].as_str().is_none_or(str::is_empty) {
+            errors.push("info.title is required".into());
+        }
+        if doc["info"]["version"].as_str().is_none_or(str::is_empty) {
+            errors.push("info.version is required".into());
+        }
+    } else {
+        errors.push("info object is required".into());
+    }
+
+    let defined_schemas: BTreeSet<&str> =
+        doc["components"]["schemas"].as_hash().map(|h| h.keys().filter_map(Yaml::as_str).collect()).unwrap_or_default();
+    if defined_schemas.is_empty() {
+        errors.push("components.schemas must define public payload schemas".into());
+    }
+    if let Some(schemas) = doc["components"]["schemas"].as_hash() {
+        for (name_yaml, schema) in schemas {
+            let name = name_yaml.as_str().unwrap_or("<non-string>");
+            validate_schema_node(schema, &defined_schemas, &format!("components.schemas.{name}"), &mut errors);
+        }
+    }
+
+    let defined_sec: BTreeSet<&str> =
+        doc["components"]["securitySchemes"].as_hash().map(|h| h.keys().filter_map(Yaml::as_str).collect()).unwrap_or_default();
+
+    let Some(paths) = doc["paths"].as_hash() else {
+        errors.push("paths object is required".into());
+        return errors;
+    };
+
+    let methods = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
+    for (path_key, path_item) in paths {
+        let Some(path_str) = path_key.as_str() else {
+            errors.push("path key must be a string".into());
+            continue;
+        };
+        if !path_str.starts_with('/') {
+            errors.push(format!("path {path_str:?} must start with '/'"));
+        }
+        let Some(path_map) = path_item.as_hash() else {
+            errors.push(format!("path item {path_str} must be a mapping"));
+            continue;
+        };
+        check_allowed_keys(
+            path_map,
+            &[
+                "$ref",
+                "summary",
+                "description",
+                "get",
+                "put",
+                "post",
+                "delete",
+                "options",
+                "head",
+                "patch",
+                "trace",
+                "servers",
+                "parameters",
+            ],
+            &format!("paths.{path_str}"),
+            &mut errors,
+        );
+
+        let mut template_params = BTreeSet::new();
+        let mut rest = path_str;
+        while let Some(open) = rest.find('{') {
+            if let Some(close) = rest[open + 1..].find('}') {
+                template_params.insert(&rest[open + 1..open + 1 + close]);
+                rest = &rest[open + 2 + close..];
+            } else {
+                errors.push(format!("path {path_str}: unclosed '{{'"));
+                break;
+            }
+        }
+
+        for method in methods {
+            let op = &path_item[method];
+            if op.is_badvalue() || op.is_null() {
+                continue;
+            }
+            let op_id = format!("{} {path_str}", method.to_ascii_uppercase());
+            let Some(op_map) = op.as_hash() else {
+                errors.push(format!("{op_id}: operation must be a mapping"));
+                continue;
+            };
+            check_allowed_keys(
+                op_map,
+                &[
+                    "tags",
+                    "summary",
+                    "description",
+                    "externalDocs",
+                    "operationId",
+                    "parameters",
+                    "requestBody",
+                    "responses",
+                    "callbacks",
+                    "deprecated",
+                    "security",
+                    "servers",
+                ],
+                &op_id,
+                &mut errors,
+            );
+            if op["summary"].as_str().is_none_or(str::is_empty) {
+                errors.push(format!("{op_id}: missing summary"));
+            }
+
+            if let Some(sec_list) = op["security"].as_vec() {
+                for entry in sec_list {
+                    if let Some(map) = entry.as_hash() {
+                        for scheme_k in map.keys() {
+                            if let Some(name) = scheme_k.as_str()
+                                && !defined_sec.contains(name)
+                            {
+                                errors.push(format!("{op_id}: unknown security scheme {name:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut declared_path_params = BTreeSet::new();
+            for param in op["parameters"].as_vec().into_iter().flatten() {
+                let Some(pmap) = param.as_hash() else {
+                    errors.push(format!("{op_id}: parameter must be a mapping"));
+                    continue;
+                };
+                check_allowed_keys(
+                    pmap,
+                    &[
+                        "$ref",
+                        "name",
+                        "in",
+                        "description",
+                        "required",
+                        "deprecated",
+                        "allowEmptyValue",
+                        "style",
+                        "explode",
+                        "allowReserved",
+                        "schema",
+                        "example",
+                        "examples",
+                        "content",
+                    ],
+                    &format!("{op_id} parameter"),
+                    &mut errors,
+                );
+                let pname = param["name"].as_str().unwrap_or("");
+                let pin = param["in"].as_str().unwrap_or("");
+                if pname.is_empty() {
+                    errors.push(format!("{op_id}: parameter missing name"));
+                }
+                if !matches!(pin, "path" | "query" | "header" | "cookie") {
+                    errors.push(format!("{op_id}: parameter {pname:?} has invalid `in` value {pin:?}"));
+                }
+                if param["schema"].is_badvalue() && param["content"].is_badvalue() {
+                    errors.push(format!("{op_id}: parameter {pname} must declare schema or content"));
+                }
+                if !param["schema"].is_badvalue() {
+                    validate_schema_node(&param["schema"], &defined_schemas, &format!("{op_id} parameter {pname}"), &mut errors);
+                }
+                if pin == "path" {
+                    if param["required"].as_bool() != Some(true) {
+                        errors.push(format!("{op_id}: path parameter {pname} must set required: true"));
+                    }
+                    declared_path_params.insert(pname);
+                }
+            }
+            for needed in &template_params {
+                if !declared_path_params.contains(needed) {
+                    errors.push(format!("{op_id}: path template parameter {{{needed}}} not declared"));
+                }
+            }
+
+            if !op["requestBody"].is_badvalue() {
+                if let Some(rb_map) = op["requestBody"].as_hash() {
+                    check_allowed_keys(
+                        rb_map,
+                        &["$ref", "description", "content", "required"],
+                        &format!("{op_id} requestBody"),
+                        &mut errors,
+                    );
+                } else {
+                    errors.push(format!("{op_id}: requestBody must be a mapping"));
+                }
+                validate_content_map(&op["requestBody"]["content"], &defined_schemas, &format!("{op_id} requestBody"), &mut errors);
+            }
+
+            let Some(responses) = op["responses"].as_hash() else {
+                errors.push(format!("{op_id}: missing responses"));
+                continue;
+            };
+            if responses.is_empty() {
+                errors.push(format!("{op_id}: responses must not be empty"));
+            }
+            for (code_yaml, resp) in responses {
+                let Some(code) = code_yaml.as_str() else {
+                    errors.push(format!("{op_id}: response key must be a quoted string (e.g. '200'), got {code_yaml:?}"));
+                    continue;
+                };
+                if code.starts_with("x-") {
+                    continue;
+                }
+                if !is_valid_openapi_response_code(code) {
+                    errors.push(format!("{op_id}: invalid OpenAPI response status code key {code:?}"));
+                    continue;
+                }
+                let rctx = format!("{op_id} response {code}");
+                let Some(resp_map) = resp.as_hash() else {
+                    errors.push(format!("{rctx}: response must be a mapping"));
+                    continue;
+                };
+                check_allowed_keys(resp_map, &["$ref", "description", "headers", "content", "links"], &rctx, &mut errors);
+                if resp["description"].as_str().is_none_or(str::is_empty) {
+                    errors.push(format!("{rctx}: missing description"));
+                }
+                if !code.starts_with('3') || !resp["content"].is_badvalue() {
+                    validate_content_map(&resp["content"], &defined_schemas, &rctx, &mut errors);
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+fn is_valid_openapi_response_code(code: &str) -> bool {
+    if code == "default" {
+        return true;
+    }
+    let bytes = code.as_bytes();
+    if bytes.len() != 3 || !(b'1'..=b'5').contains(&bytes[0]) {
+        return false;
+    }
+    (bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit()) || (bytes[1] == b'X' && bytes[2] == b'X')
+}
+
+fn check_allowed_keys(map: &yaml_rust2::yaml::Hash, allowed: &[&str], ctx: &str, errors: &mut Vec<String>) {
+    for key_yaml in map.keys() {
+        match key_yaml.as_str() {
+            Some(k) if k.starts_with("x-") || allowed.contains(&k) => {}
+            Some(k) => errors.push(format!("{ctx}: disallowed OpenAPI 3.1 field {k:?}")),
+            None => errors.push(format!("{ctx}: non-string mapping key {key_yaml:?}")),
+        }
+    }
+}
+
+fn validate_content_map(content: &Yaml, defined: &BTreeSet<&str>, ctx: &str, errors: &mut Vec<String>) {
+    let Some(map) = content.as_hash() else {
+        errors.push(format!("{ctx}: missing content map"));
+        return;
+    };
+    if map.is_empty() {
+        errors.push(format!("{ctx}: content map must not be empty"));
+        return;
+    }
+    for (media_yaml, body) in map {
+        let Some(media) = media_yaml.as_str() else {
+            errors.push(format!("{ctx}: media type key must be a string"));
+            continue;
+        };
+        if !media.contains('/') {
+            errors.push(format!("{ctx}: invalid media type {media:?}"));
+        }
+        let mctx = format!("{ctx} ({media})");
+        if let Some(bmap) = body.as_hash() {
+            check_allowed_keys(bmap, &["schema", "example", "examples", "encoding"], &mctx, errors);
+        } else {
+            errors.push(format!("{mctx}: media type object must be a mapping"));
+            continue;
+        }
+        if !body["schema"].is_badvalue() {
+            validate_schema_node(&body["schema"], defined, &mctx, errors);
+        }
+    }
+}
+
+fn validate_schema_node(node: &Yaml, defined: &BTreeSet<&str>, ctx: &str, errors: &mut Vec<String>) {
+    let valid_types = ["null", "boolean", "object", "array", "number", "string", "integer"];
+    match node {
+        Yaml::Hash(map) => {
+            for (k, v) in map {
+                match k.as_str() {
+                    Some("$ref") => {
+                        if let Some(r) = v.as_str() {
+                            match r.strip_prefix("#/components/schemas/") {
+                                Some(name) if defined.contains(name) => {}
+                                _ => errors.push(format!("{ctx}: unresolved $ref {r:?}")),
+                            }
+                        } else {
+                            errors.push(format!("{ctx}: $ref must be a string"));
+                        }
+                    }
+                    Some("properties") => {
+                        if let Some(pmap) = v.as_hash() {
+                            for (pname, pschema) in pmap {
+                                let pctx = format!("{ctx}.{}", pname.as_str().unwrap_or("<prop>"));
+                                validate_schema_node(pschema, defined, &pctx, errors);
+                            }
+                        } else {
+                            errors.push(format!("{ctx}: properties must be a mapping"));
+                        }
+                    }
+                    Some("type") => match v {
+                        Yaml::String(t) if valid_types.contains(&t.as_str()) => {}
+                        Yaml::Array(arr) if !arr.is_empty() && arr.iter().all(|x| x.as_str().is_some_and(|t| valid_types.contains(&t))) => {
+                        }
+                        _ => errors.push(format!("{ctx}: invalid JSON Schema type {v:?}")),
+                    },
+                    _ => validate_schema_node(v, defined, ctx, errors),
+                }
+            }
+        }
+        Yaml::Array(items) => {
+            for item in items {
+                validate_schema_node(item, defined, ctx, errors);
+            }
+        }
+        _ => {}
+    }
 }
