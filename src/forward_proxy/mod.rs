@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use chrono::Utc;
+use jiff::Timestamp;
 use opentelemetry::{KeyValue, metrics::Counter};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -139,8 +139,8 @@ impl Listener {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = daily.tick() => {
-                    if self.expires_at - Utc::now().timestamp() <= 14 * 24 * 60 * 60 {
-                        warn!(expires_at = %chrono::DateTime::from_timestamp(self.expires_at, 0).unwrap_or_default(),
+                    if self.expires_at - crate::db::now() <= 14 * 24 * 60 * 60 {
+                        warn!(expires_at = %Timestamp::from_second(self.expires_at).unwrap_or_default().strftime("%Y-%m-%d %H:%M:%S UTC"),
                               "forward proxy listener certificate expires within 14 days");
                     }
                 }

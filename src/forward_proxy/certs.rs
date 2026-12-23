@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use opentelemetry::{KeyValue, metrics::Counter};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use tokio::sync::watch;
@@ -57,18 +57,18 @@ impl Signer for PkiSigner {
 /// being valid.
 pub(super) struct Issued {
     pub tls: Arc<ServerConfig>,
-    not_before: DateTime<Utc>,
-    pub valid_until: DateTime<Utc>,
+    not_before: Timestamp,
+    pub valid_until: Timestamp,
 }
 
 impl Issued {
     fn valid(&self) -> bool {
-        Utc::now() < self.valid_until
+        Timestamp::now() < self.valid_until
     }
 
     /// When two thirds of its lifetime have passed.
-    fn renew_at(&self) -> DateTime<Utc> {
-        self.not_before + (self.valid_until - self.not_before) * 2 / 3
+    fn renew_at(&self) -> Timestamp {
+        self.not_before + self.valid_until.duration_since(self.not_before) * 2 / 3
     }
 }
 
@@ -127,9 +127,9 @@ impl Store {
             self.issued.add(1, &[KeyValue::new("host", host.clone()), KeyValue::new("outcome", outcome)]);
             let wait = match result {
                 Ok(issued) => {
-                    tracing::info!(host, valid_until = %issued.valid_until, "forward proxy certificate issued");
+                    tracing::info!(host, valid_until = %issued.valid_until.strftime("%Y-%m-%d %H:%M:%S UTC"), "forward proxy certificate issued");
                     retry = RETRY_MIN;
-                    let wait = (issued.renew_at() - Utc::now()).to_std().unwrap_or_default().max(RETRY_MIN);
+                    let wait = Duration::try_from(issued.renew_at().duration_since(Timestamp::now())).unwrap_or_default().max(RETRY_MIN);
                     slot.send_replace(Slot { issued: Some(Arc::new(issued)), issuing: false });
                     wait
                 }
@@ -196,9 +196,9 @@ pub(super) fn certified(host: &str, signed: &Signed, spki: &[u8], key: PrivateKe
 
     let served: Vec<usize> = (0..parsed.len()).filter(|&i| i == 0 || parsed[i].subject().as_raw() != parsed[i].issuer().as_raw()).collect();
     let valid_until = served.iter().map(|&i| parsed[i].validity().not_after.timestamp()).min().unwrap_or_default();
-    let valid_until = DateTime::from_timestamp(valid_until, 0).context("reading notAfter")?;
-    let not_before = DateTime::from_timestamp(leaf.validity().not_before.timestamp(), 0).context("reading notBefore")?;
-    ensure!(Utc::now() < valid_until, "a certificate in the chain has expired");
+    let valid_until = Timestamp::from_second(valid_until).context("reading notAfter")?;
+    let not_before = Timestamp::from_second(leaf.validity().not_before.timestamp()).context("reading notBefore")?;
+    ensure!(Timestamp::now() < valid_until, "a certificate in the chain has expired");
     let served = served.into_iter().map(|i| chain[i].clone()).collect();
 
     let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
@@ -383,8 +383,8 @@ mod tests {
         let host = "daily-cloudcode-pa.googleapis.com";
 
         let issued = issue(&signer, host).await.unwrap();
-        let lifetime = issued.valid_until - issued.not_before;
-        assert!(lifetime <= chrono::Duration::hours(24) + chrono::Duration::minutes(1), "{lifetime}");
+        let lifetime = issued.valid_until.duration_since(issued.not_before);
+        assert!(lifetime <= jiff::SignedDuration::from_mins(24 * 60 + 1), "{lifetime}");
         let chain = handshake(issued.tls.clone(), &root, host).await.unwrap();
         assert_eq!(chain.len(), 2, "the leaf and the intermediate");
         assert!(!chain.contains(&root));

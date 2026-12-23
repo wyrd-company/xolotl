@@ -7,7 +7,7 @@
 // ---
 use anyhow::Result;
 use axum::http::HeaderMap;
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use super::resolve;
@@ -29,12 +29,13 @@ pub struct SessionModels {
 impl SessionModels {
     /// The session of a request of the client key `client`, issued at
     /// `issued_at`. `None` for a request with no session.
-    pub fn of(db: &Db, client: &str, issued_at: Option<DateTime<Utc>>, headers: &HeaderMap, body: &Value) -> Option<Self> {
+    pub fn of(db: &Db, client: &str, issued_at: Option<Timestamp>, headers: &HeaderMap, body: &Value) -> Option<Self> {
         let session = resolve(headers, body)?;
         Some(Self {
             db: db.clone(),
             client: client.to_string(),
-            issued: issued_at.map(|t| t.to_rfc3339_opts(SecondsFormat::Nanos, true)).unwrap_or_default(),
+            // The persisted session key uses UTC with exactly nine fractional digits.
+            issued: issued_at.map(|t| format!("{t:.9}")).unwrap_or_default(),
             named: session.source != "content",
             session: session.key,
             continues: continues(body),

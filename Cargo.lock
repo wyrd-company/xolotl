@@ -1751,6 +1751,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -4796,7 +4797,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bytes",
- "chrono",
  "clap",
  "crc32fast",
  "form_urlencoded",
@@ -4808,6 +4808,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "jiff 1.1.0",
  "openidconnect",
  "opentelemetry",
  "opentelemetry-appender-tracing",

@@ -153,7 +153,7 @@ pub struct Accounting {
     pub db: Db,
     pub record: RequestRecord,
     pub started: Instant,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: jiff::Timestamp,
     limiter: Option<Arc<Limiter>>,
     prices: Option<crate::metadata::Resolved>,
     session: Option<SessionTrack>,
@@ -184,7 +184,7 @@ impl Accounting {
                 ..Default::default()
             },
             started: Instant::now(),
-            started_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
             limiter: None,
             prices: None,
             session: None,

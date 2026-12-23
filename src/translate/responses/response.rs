@@ -147,7 +147,7 @@ fn response_object(id: &str, created: i64, info: &ClientInfo, output: Vec<Value>
 
 pub fn encode_response(r: &Response, info: &ClientInfo) -> Value {
     let output = r.blocks.iter().map(|b| output_item(b, info)).collect();
-    response_object(&new_id("resp_"), chrono::Utc::now().timestamp(), info, output, Some((r.stop, &r.usage)))
+    response_object(&new_id("resp_"), crate::db::now(), info, output, Some((r.stop, &r.usage)))
 }
 
 /// Responses stream events -> [`Event`]s.
@@ -275,7 +275,7 @@ pub struct StreamEncoder {
 
 impl StreamEncoder {
     pub fn new(info: ClientInfo) -> Self {
-        Self { info, id: new_id("resp_"), created: chrono::Utc::now().timestamp(), seq: 0, started: false, output: Vec::new(), open: None }
+        Self { info, id: new_id("resp_"), created: crate::db::now(), seq: 0, started: false, output: Vec::new(), open: None }
     }
 
     fn emit(&mut self, out: &mut String, kind: &str, mut data: Value) {

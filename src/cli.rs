@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 
 use crate::catalog::ModelCatalog;
@@ -1009,10 +1010,7 @@ pub fn parse_duration(s: &str) -> Result<i64> {
 }
 
 fn fmt_rfc3339(v: Option<&Value>) -> String {
-    v.and_then(Value::as_str)
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "-".into())
+    fmt_local(v.and_then(Value::as_str).and_then(|s| s.parse().ok()))
 }
 
 /// A key's consumption per window, as `used/limit` where a limit is set.
@@ -1044,10 +1042,11 @@ fn fmt_count(n: u64) -> String {
 }
 
 fn fmt_ts(v: Option<&Value>) -> String {
-    v.and_then(Value::as_i64)
-        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "-".into())
+    fmt_local(v.and_then(Value::as_i64).and_then(|t| Timestamp::from_second(t).ok()))
+}
+
+fn fmt_local(t: Option<Timestamp>) -> String {
+    t.map(|t| t.to_zoned_datetime(TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string()).unwrap_or_else(|| "-".into())
 }
 
 struct Client {

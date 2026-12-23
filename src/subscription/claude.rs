@@ -304,7 +304,7 @@ pub fn is_account_window(name: &str) -> bool {
 
 fn parse_time(v: Option<&Value>) -> Option<i64> {
     match v? {
-        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp()),
+        Value::String(s) => crate::timestamps::parse_unix_seconds(s),
         Value::Number(n) => n.as_i64(),
         _ => None,
     }
@@ -388,7 +388,7 @@ pub fn parse_reset_credits(body: &Value, at: i64) -> Option<u64> {
         }
         match grant.get("ends_at") {
             None | Some(Value::Null) => {}
-            Some(Value::String(s)) if chrono::DateTime::parse_from_rfc3339(s).ok().is_some_and(|t| t.timestamp() > at) => {}
+            Some(Value::String(s)) if crate::timestamps::parse_unix_seconds(s).is_some_and(|t| t > at) => {}
             _ => continue,
         }
         has_next |= Some(id) == next;

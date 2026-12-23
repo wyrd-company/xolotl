@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::{Mutex, RwLock};
 use rand::RngExt;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -61,23 +61,23 @@ pub struct KeyRecord {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rotated_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_timestamp")]
+    pub created_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_timestamp")]
+    pub rotated_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_timestamp")]
+    pub expires_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_timestamp")]
+    pub revoked_at: Option<Timestamp>,
     /// After a rotation with grace, the old key's hash and when it stops working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_key_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_timestamp")]
+    pub previous_expires_at: Option<Timestamp>,
 }
 
 /// Key metadata safe to show (no key material).
@@ -88,13 +88,20 @@ pub struct KeyInfo {
     pub name: String,
     pub description: String,
     pub vault_path: String,
-    pub created_at: Option<DateTime<Utc>>,
-    pub rotated_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub created_at: Option<Timestamp>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub rotated_at: Option<Timestamp>,
+    #[serde(serialize_with = "serialize_timestamp")]
+    pub expires_at: Option<Timestamp>,
     pub disabled: bool,
     /// After a rotation with grace: when the old key stops working.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_timestamp")]
+    pub previous_expires_at: Option<Timestamp>,
+}
+
+fn serialize_timestamp<S: Serializer>(value: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error> {
+    value.map(|t| format!("{t:.precision$}", precision = crate::timestamps::fractional_precision(t))).serialize(serializer)
 }
 
 /// The authenticated caller.
@@ -104,7 +111,7 @@ pub struct Principal {
     pub client_id: Option<String>,
     /// When the key was issued. A key issued again under a revoked key's name
     /// is another issuance; rotating a key keeps its issuance.
-    pub issued_at: Option<DateTime<Utc>>,
+    pub issued_at: Option<Timestamp>,
     pub policy: Arc<Policy>,
 }
 
@@ -172,7 +179,7 @@ struct Entry {
     info: KeyInfo,
     revoked: bool,
     hash: Option<String>,
-    previous: Option<(String, DateTime<Utc>)>,
+    previous: Option<(String, Timestamp)>,
 }
 
 /// A stored policy that did not load, and why. Its keys get 401 until a
@@ -227,10 +234,10 @@ fn is_revocation_marker(record: &serde_json::Map<String, Value>) -> bool {
 
 /// When a key with this lifetime expires. A lifetime too long to compute is
 /// refused, since the arithmetic would panic.
-fn expiry(now: DateTime<Utc>, ttl_secs: Option<i64>) -> Result<Option<DateTime<Utc>>> {
+fn expiry(now: Timestamp, ttl_secs: Option<i64>) -> Result<Option<Timestamp>> {
     let Some(secs) = ttl_secs else { return Ok(None) };
-    let at = chrono::TimeDelta::try_seconds(secs).and_then(|ttl| now.checked_add_signed(ttl));
-    Ok(Some(at.ok_or_else(|| InvalidIssue(format!("ttl_secs {secs} is out of range")))?))
+    let at = now.checked_add(SignedDuration::from_secs(secs)).map_err(|_| InvalidIssue(format!("ttl_secs {secs} is out of range")))?;
+    Ok(Some(at))
 }
 
 impl KeyManager {
@@ -336,7 +343,7 @@ impl KeyManager {
         }
         let id = st.by_hash.get(hash)?;
         let e = st.keys.get(id)?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         if e.revoked || e.info.disabled || e.info.expires_at.is_some_and(|x| x <= now) {
             return None;
         }
@@ -459,7 +466,7 @@ impl KeyManager {
         if !valid_name(&req.name) {
             return Err(InvalidIssue("key name must be lowercase letters, digits, '-' or '_' (max 63)".into()).into());
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let expires_at = expiry(now, req.ttl_secs)?;
         let _writes = self.writes.lock().await;
         self.permit(caller, &req.policy)?;
@@ -502,11 +509,12 @@ impl KeyManager {
     pub async fn rotate(&self, client_id: &str, grace_secs: i64) -> Result<KeyInfo> {
         let _writes = self.writes.lock().await;
         let (mut record, version) = self.fetch(client_id).await?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let old = record.api_key.replace(new_key());
         if grace_secs > 0 {
             record.previous_key_sha256 = old.as_deref().map(sha256_hex);
-            record.previous_expires_at = Some(now + chrono::Duration::seconds(grace_secs));
+            record.previous_expires_at =
+                Some(now.checked_add(SignedDuration::from_secs(grace_secs)).context("grace_secs is out of range")?);
         } else {
             record.previous_key_sha256 = None;
             record.previous_expires_at = None;
@@ -550,7 +558,7 @@ impl KeyManager {
             policy: policy.to_string(),
             name: name.to_string(),
             revoked: true,
-            revoked_at: Some(Utc::now()),
+            revoked_at: Some(Timestamp::now()),
             ..Default::default()
         };
         let _writes = self.writes.lock().await;
@@ -716,6 +724,24 @@ mod tests {
     }
 
     #[test]
+    fn stored_key_timestamps_round_trip() {
+        let expected = json!({
+            "client_id": "dev/laptop",
+            "policy": "dev",
+            "name": "laptop",
+            "created_at": "2026-01-01T00:00:00Z",
+            "rotated_at": "2026-02-01T00:00:00.120Z",
+            "expires_at": "2027-01-01T00:00:00.123400Z",
+            "previous_expires_at": "2026-02-01T00:01:00.123456780Z",
+        });
+        let mut stored = expected.clone();
+        stored["rotated_at"] = json!("2026-02-01T00:00:00.120+00:00");
+        let key: KeyRecord = serde_json::from_value(stored).unwrap();
+        assert_eq!(serde_json::to_value(&key).unwrap(), expected);
+        assert_eq!(serde_json::from_value::<KeyRecord>(expected).unwrap(), key);
+    }
+
+    #[test]
     fn globs() {
         assert!(glob_match("*", "anything"));
         assert!(glob_match("claude-*", "claude-sonnet-4-5"));
@@ -809,7 +835,7 @@ mod tests {
         record.insert("expires_at".into(), json!("2000-01-01T00:00:00Z"));
         s.put("keys/dev/b", record).await.unwrap();
         let Issued::Exists(info) = km.issue(req("b")).await.unwrap() else { panic!("expired key is not new") };
-        assert!(info.expires_at.is_some_and(|at| at < Utc::now()));
+        assert!(info.expires_at.is_some_and(|at| at < Timestamp::now()));
     }
 
     #[tokio::test]
