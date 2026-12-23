@@ -1,38 +1,24 @@
 ---
 title: Overview
-order: 1
+order: 12
 product: xolotl
 ---
 
-Xolotl is a self-hosted proxy for LLM subscriptions, AI gateway providers and
-MCP servers. Your coding agents get one URL and one client key. The real
-credentials stay in OpenBao, not in the agents' containers.
+Xolotl is a self-hosted proxy for LLM subscriptions, AI gateway providers, and MCP servers. Your coding agents get one URL and one client key while every real credential stays in OpenBao, never inside agent containers.
 
-![An operator puts a policy, issues a client key into OpenBao, and the client lists the models its key can use](assets/demo.gif)
+The recording shows an operator signing in to the Xolotl web UI, inspecting the configured subscription and provider accounts, creating a new policy, issuing a client key into OpenBao (showing only its Vault path and retrieval command), and reviewing recorded traffic on the Usage screen.
+
+![Web UI walkthrough showing sign-in, accounts, creating a policy, issuing a client key into OpenBao, and viewing usage](assets/demo.gif)
 
 ## What it does
 
-- **Subscription proxy.** Log in Codex (ChatGPT), Claude and Grok Build
-  subscription accounts, and add OpenCode Go API keys. Xolotl keeps the OAuth
-  tokens fresh, spreads requests over several accounts, and moves to the next
-  account when one reaches its quota.
-- **AI gateway.** Send requests to the Anthropic and OpenAI APIs, Vercel AI
-  Gateway, Mistral and OpenAI-compatible servers such as llama.cpp with keys
-  that xolotl injects, or with workload identity federation.
-- **One model namespace.** Clients send a model name. A policy decides which
-  provider serves it. Xolotl translates between the Anthropic Messages, OpenAI
-  Responses and Chat Completions formats, so Claude Code can use a Codex model
-  and Codex CLI can use an Anthropic model on Vercel.
-- **MCP gateway.** One MCP server at `/mcp` gives agents code-mode access
-  (`search` and `execute`) to the upstream MCP servers their policy allows.
-  Upstream credentials and OAuth logins stay in OpenBao.
-- **Client keys and policies.** Each client gets its own key. Its policy sets
-  the providers, models, model names and MCP tools it can use, and its request
-  and token limits. Keys are issued into OpenBao and never printed.
-- **Usage and telemetry.** A request log, per-account usage windows, and
-  OpenTelemetry traces, logs and metrics.
-- **Web UI and CLI.** Administer everything from a browser (OpenID Connect
-  sign-in) or from the `xolotl` CLI.
+- **Subscription proxy.** Log in Codex (ChatGPT), Claude, and Grok Build subscription accounts, and add OpenCode Go API keys. Xolotl keeps OAuth tokens fresh, spreads requests across accounts, and fails over when an account reaches its quota.
+- **AI gateway.** Send requests to the Anthropic and OpenAI APIs, Vercel AI Gateway, Mistral, and OpenAI-compatible servers such as llama.cpp with keys stored in OpenBao or workload identity federation.
+- **One model namespace.** Clients send a model name and a policy decides which provider serves it. Xolotl translates between Anthropic Messages, OpenAI Responses, and Chat Completions so clients can reach models across providers (see [Wire formats, translation, and code mode](wire-formats-and-translation.md)).
+- **MCP gateway.** One MCP server at `/mcp` gives agents code-mode access (`search` and `execute`) to the upstream MCP servers their policy allows while keeping upstream credentials and OAuth logins in OpenBao.
+- **Client keys and policies.** Each client gets its own key whose policy sets allowed providers, models, aliases, MCP tools, and request/token rate limits. Keys are issued into OpenBao and never printed.
+- **Usage and telemetry.** A SQLite request log, per-account usage windows, lossless exchange exports to ClickHouse or NATS JetStream, and OpenTelemetry traces, logs, and metrics.
+- **Web UI and CLI.** Administer every setting from a browser (OpenID Connect sign-in) or from the `xolotl` CLI.
 
 ## How it fits together
 
@@ -48,15 +34,8 @@ Claude Code, Codex CLI, Grok CLI, SDKs, MCP clients, T3 Code
         └── OpenTelemetry: traces, logs, metrics
 ```
 
-## Get started
+## Where to start
 
-1. [Install](install.md) xolotl and prepare OpenBao.
-2. [Configure](configuration.md) the server.
-3. Set up [sign-in to the web UI](web-ui.md#set-up-sign-in). You do the next
-   steps on its screens. Each page also gives the CLI commands.
-4. Add [accounts](accounts.md): subscriptions, or API-key providers.
-5. Write a [policy and issue a client key](policies-and-keys.md).
-6. [Connect your clients](clients.md).
-
-Xolotl runs as a single instance. Read [Known limitations](limitations.md) before
-you depend on it.
+- **New operators:** Follow the [Quickstart](quickstart.md) tutorial to run Xolotl locally and walk through the web UI, then deploy for real with [Installation](install.md) and the [Configuration reference](configuration.md).
+- **Developers integrating applications or scripts:** Follow the [Developer quickstart](developer-quickstart.md), then see [Integrate SDKs and MCP code mode](integrate-sdks.md) and the [HTTP API reference](api-reference.md).
+- **Architecture and trade-offs:** Read [Routing, sessions, and failover](routing-and-sessions.md) and [Known limitations](limitations.md) before depending on Xolotl in production.
