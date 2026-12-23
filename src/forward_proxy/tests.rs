@@ -118,7 +118,12 @@ impl Proxy {
         let upstream_ca = interception.upstream_ca.unwrap_or_else(|| self_signed("unused").cert.der().clone());
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots.add(upstream_ca).unwrap();
-        let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
+        let verifier = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
         let services = Services { keys, idle_timeout: idle, max_body_bytes: 64 * 1024 * 1024, capture: interception.capture };
         let task = tokio::spawn(listener.run_with(services, shutdown.clone(), dialer, verifier));
         Self { address, tls, shutdown, task }
@@ -127,7 +132,7 @@ impl Proxy {
     async fn stream(&self) -> client::TlsStream<TcpStream> {
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots.add(self.tls.cert.clone()).unwrap();
-        let tls = tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let tls = super::client_tls().with_root_certificates(roots).with_no_client_auth();
         TlsConnector::from(Arc::new(tls)).connect(self.address.ip().into(), TcpStream::connect(self.address).await.unwrap()).await.unwrap()
     }
 
