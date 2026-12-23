@@ -499,10 +499,7 @@ every `usage_poll_secs`. It uses them for the soft limit and `least-used`, and
 shows them in `xolotl accounts list`, the web UI and the
 `xolotl.account.usage_percent` metric. Grok accounts have no usage windows.
 
-When a poll reads an account-wide window at 100%, the account cools down until
-that window resets. When a later poll reads every account-wide window below
-100%, for example after a quota reset, xolotl lifts the quota cooldown and the
-account returns to rotation. Cooldowns for short rate limits run their course.
+When a poll reads an account-wide window at 100%, the account cools down until that window resets. When a later poll reads every account-wide window below 100%, for example after a quota reset, xolotl lifts the quota cooldown and the account returns to rotation. Standalone short rate-limit cooldowns run their course; if a short rate limit overlapped a longer quota cooldown, lifting the quota cooldown clears both and any active upstream rate limit is recorded again on the next 429.
 
 Claude's weekly model-family windows, including Fable, are shown separately
 from the account-wide limits. The internal `iguana_necktie` bucket is hidden.
