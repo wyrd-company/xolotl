@@ -22,16 +22,17 @@ Later sources override earlier ones:
 
 | Order | Source | Behavior |
 |---|---|---|
-| 1 | Built-in defaults | Every section and optional field starts with its compiled default in src/config.rs. |
-| 2 | TOML configuration file | Loaded from the path given by --config / -c or XOLOTL_CONFIG. Unknown keys fail validation. |
-| 3 | Environment variables | Non-empty environment variables listed in x-env override the corresponding TOML fields. |
-| 4 | OpenBao secrets | Secrets under `<vault.mount>/<vault.prefix>/` hold credentials and override inline header/credential fields where documented. |
+| 1 | Built-in defaults | Every section and optional field starts with its compiled default in `src/config.rs`. |
+| 2 | TOML configuration file | Loaded from the path chosen by `--config` / `-c` (highest file-path precedence), falling back to `XOLOTL_CONFIG` when the flag is omitted. Unknown keys fail validation. |
+| 3 | Environment variables | Non-empty environment variables listed in `x-env` override the corresponding TOML fields (`RUST_LOG` overrides `telemetry.log_filter`). |
+| 4 | CLI flags | Explicit command-line flags (such as `--config` / `-c`, `--url`, `--token`, and `--json`) take precedence over their corresponding environment variables. |
+| 5 | OpenBao secrets | Secrets under `<vault.mount>/<vault.prefix>/` hold credentials and override inline header/credential fields where documented. |
 
 ## Environment variables
 
 | Variable | Aliases | Overrides | Description |
 |---|---|---|---|
-| `XOLOTL_CONFIG` | — | `CLI --config / -c` | Path to the TOML configuration file. |
+| `XOLOTL_CONFIG` | — | `CLI --config / -c (fallback)` | Fallback path to the TOML configuration file when `--config` / `-c` is not passed. |
 | `XOLOTL_LISTEN` | — | `server.listen` | Main HTTP listener socket address. |
 | `XOLOTL_DATABASE` | — | `database.path` | Path to the SQLite runtime database file. |
 | `BAO_ADDR` | `VAULT_ADDR` | `vault.address` | OpenBao or Vault server base URL. |
@@ -41,6 +42,7 @@ Later sources override earlier ones:
 | `XOLOTL_VAULT_SECRET_ID` | — | `vault.approle.secret_id` | AppRole secret ID for OpenBao login. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | `telemetry.otlp_endpoint` | OTLP/HTTP base endpoint for traces, metrics, and logs. |
 | `XOLOTL_LOG_FORMAT` | — | `telemetry.log_format` | Stdout log format (pretty or json). |
+| `RUST_LOG` | — | `telemetry.log_filter` | Tracing filter directive checked before falling back to `telemetry.log_filter` (or `warn` for CLI subcommands). |
 | `XOLOTL_CLICKHOUSE_URL` | — | `export.clickhouse.url` | ClickHouse HTTP endpoint; enables [export.clickhouse] with defaults when omitted from the file. |
 | `XOLOTL_NATS_URL` | — | `export.nats.url` | NATS server URL list; enables [export.nats] with defaults when omitted from the file. |
 
@@ -125,7 +127,7 @@ Stdout logging and OpenTelemetry OTLP/HTTP export for traces, metrics, and logs.
 | Field | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `dashboard_url` | `string` (optional) | none | — | Optional observability dashboard URL linked from the web UI Usage page. |
-| `log_filter` | `string` | `"info"` | — | RUST_LOG-style tracing filter directive. |
+| `log_filter` | `string` | `"info"` | `RUST_LOG` | RUST_LOG-style tracing filter directive (overridden by the `RUST_LOG` environment variable when set). |
 | `log_format` | `string` | `"pretty"` | `XOLOTL_LOG_FORMAT` | Stdout log output format (container image sets json). Allowed: `"pretty"`, `"json"`. |
 | `metrics_interval_secs` | `integer` | `30` | — | Interval in seconds between periodic OTLP metric exports. |
 | `otlp_endpoint` | `string` (optional) | none | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP base URL (/v1/traces, /v1/metrics, and /v1/logs are appended). Empty disables OTLP export. |

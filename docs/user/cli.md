@@ -12,7 +12,7 @@ Complete command-line reference generated directly from the `xolotl` CLI parser 
 
 - **Secret prompts:** Commands that store a secret (`providers set-key`, `accounts add-key`, `accounts add-provider`, `mcp set-secret`) read the value from stdin, or prompt without echo when stdin is a terminal.
 - **Durations:** Duration options such as `--ttl`, `--grace`, and `--since` accept a positive integer with `s`, `m`, `h`, `d`, or `w` (for example `30m` or `90d`).
-- **Output:** Commands print human-readable tables by default; pass `--json` to print raw JSON responses from the admin API.
+- **Output:** Listing, view, summary, and login commands (`keys issue`, `keys list`, `keys revoke`, `policies list`, `policies view`, `models`, `accounts list`, `auth login`, `mcp servers`, `mcp tools`, `mcp login`, `mcp usage`, `usage`) print human-readable text or tables by default and switch to raw JSON with `--json`. Direct mutation and read commands (`keys rotate`, `keys enable`, `keys disable`, `policies get`, `policies put`, `policies delete`, `accounts enable`, `accounts disable`, `accounts reset`, `accounts remove`, `accounts priority`, `accounts usage`, `accounts import`, `accounts add-key`, `accounts add-provider`, `accounts remove-provider`, `providers set-key`, `mcp put`, `mcp remove`, `mcp refresh`, `mcp set-secret`, `mcp unset-secret`, `mcp logout`, `reload`) print pretty-formatted JSON directly even without `--json`.
 
 ## Connection options
 
@@ -304,7 +304,7 @@ xolotl accounts import [CONNECTION OPTIONS] [--label <label>] <provider> <file>
 
 | Argument / Option | Values | Default | Environment | Description |
 |---|---|---|---|---|
-| `<provider>` | `codex`, `claude`, `opencode-go`, `grok` | required | — | — |
+| `<provider>` | `codex`, `claude` | required | — | — |
 | `<file>` | `<file>` | required | — | — |
 | `--label` | `<label>` | none | — | — |
 
@@ -318,7 +318,7 @@ xolotl accounts add-key [CONNECTION OPTIONS] [--provider <provider>] [--label <l
 
 | Argument / Option | Values | Default | Environment | Description |
 |---|---|---|---|---|
-| `--provider` | `codex`, `claude`, `opencode-go`, `grok` | `opencode-go` | — | — |
+| `--provider` | `opencode-go` | `opencode-go` | — | — |
 | `--label` | `<label>` | none | — | — |
 
 ### `xolotl accounts add-provider`
@@ -367,7 +367,7 @@ xolotl auth login [CONNECTION OPTIONS] [--browser] <provider>
 
 | Argument / Option | Values | Default | Environment | Description |
 |---|---|---|---|---|
-| `<provider>` | `codex`, `claude`, `opencode-go`, `grok` | required | — | — |
+| `<provider>` | `codex`, `claude`, `grok` (`opencode-go` uses `xolotl accounts add-key`) | required | — | — |
 | `--browser` | flag (boolean) | `false` | — | Codex: use the browser/paste flow instead of the device code |
 
 ## `xolotl providers`

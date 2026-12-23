@@ -17,7 +17,7 @@ Complete product-owned HTTP API reference generated from Xolotl's OpenAPI 3.1 de
 
 ## Error shapes
 
-LLM endpoints return errors in the wire format of the called endpoint (Anthropic-style on `/v1/messages`, OpenAI-style on `/v1/responses` and `/v1/chat/completions`). Management and admin endpoints return JSON `{ "error": "..." }`.
+LLM endpoints return errors in the wire format of the called endpoint (Anthropic-style on `/v1/messages`, OpenAI-style on `/v1/responses` and `/v1/chat/completions`). Admin API endpoints return JSON `{ "error": { "type": "...", "message": "..." } }` ([`AdminError`](#adminerror)). Management hub endpoints under `/v0/management/*` return CLIProxyAPI-compatible JSON `{ "error": "..." }` ([`ManagementError`](#managementerror)).
 
 | Status | Meaning |
 |---|---|
@@ -32,121 +32,416 @@ LLM endpoints return errors in the wire format of the called endpoint (Anthropic
 
 Unauthenticated liveness and readiness probes.
 
-| Method | Path | Scope | Summary | Responses |
-|---|---|---|---|---|
-| `GET` | `/healthz` | `public` | Liveness probe — Always returns HTTP 200 `ok` while the process is running. | `200`: Process is alive (`text/plain`). |
-| `GET` | `/readyz` | `public` | Readiness probe — Checks SQLite and OpenBao reachability. | `200`: SQLite and OpenBao are reachable.; `503`: SQLite or OpenBao check failed. |
+| Method | Path | Scope | Request | Summary | Responses |
+|---|---|---|---|---|---|
+| `GET` | `/healthz` | `public` | — | Liveness probe — Always returns HTTP 200 `ok` while the process is running. | `200`: Process is alive. (`text/plain`: `string`) |
+| `GET` | `/readyz` | `public` | — | Readiness probe — Checks SQLite and OpenBao reachability. | `200`: SQLite and OpenBao are reachable (`ready`). (`text/plain`: `string`); `503`: SQLite or OpenBao check failed. (`text/plain`: `string`) |
 
 ## LLM Proxy
 
 Model listing, inference, token counting, and compaction endpoints authenticated with a `proxy`-scoped client key.
 
-| Method | Path | Scope | Summary | Responses |
-|---|---|---|---|---|
-| `GET` | `/v1/models` | `proxy` | List policy-exposed models — Returns the models and aliases exposed by the caller's policy in OpenAI or Anthropic format (depending on client headers). | `200`: Model catalog filtered to the client key's policy.; `401`: Missing, invalid, expired, disabled, or revoked key.; `403`: Key lacks the `proxy` scope. |
-| `GET` | `/backend-api/codex/models` | `proxy` | List Codex-native model catalog — Returns Codex-native model metadata and aliases filtered to the caller's policy. | `200`: Codex-format model catalog JSON.; `401`: Unauthorized client key.; `403`: Key lacks the `proxy` scope. |
-| `POST` | `/v1/messages` | `proxy` | Anthropic Messages inference — Serves Anthropic Messages requests natively on Claude/Anthropic/Vercel/OpenCode Go providers or translates them to Responses or Chat Completions. | `200`: JSON message response or SSE stream (`text/event-stream`).; `400`: Invalid request or model cannot be served on this endpoint.; `401`: Unauthorized client key.; `403`: Missing scope or disallowed target.; `404`: Model name not exposed by policy.; `429`: All accounts cooling down or policy rate limit exceeded (`Retry-After` set).; `503`: Export spool full or unavailable. |
-| `POST` | `/v1/messages/count_tokens` | `proxy` | Count tokens for Anthropic Messages — Forwards to native Messages providers or returns a local UTF-8 byte estimate (`estimated: true`, `x-xolotl-token-count` header) for translated targets. | `200`: Token count JSON.; `400`: Invalid payload.; `404`: Model not exposed by policy. |
-| `GET` | `/v1/responses` | `proxy` | WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required so Codex CLI falls back to HTTP streaming. | `426`: WebSocket transport is not supported; use HTTP POST. |
-| `POST` | `/v1/responses` | `proxy` | OpenAI Responses inference — Serves OpenAI Responses requests natively on Codex, Grok, OpenAI, and Vercel providers or translates them to Chat Completions. | `200`: JSON response or SSE stream (`text/event-stream`).; `400`: Invalid request or unsupported endpoint for model.; `404`: Model not exposed by policy.; `429`: Pool cooling down or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools). |
-| `POST` | `/v1/responses/compact` | `proxy` | Compact OpenAI Responses context — Native-only compaction endpoint forwarded to Responses providers. | `200`: Compacted response JSON.; `400`: Target does not support native Responses compaction. |
-| `GET` | `/backend-api/codex/responses` | `proxy` | Codex WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required. | `426`: WebSocket transport is not supported. |
-| `POST` | `/backend-api/codex/responses` | `proxy` | Codex backend Responses alias — Equivalent to `POST /v1/responses` for clients configured with a ChatGPT backend path. | `200`: JSON response or SSE stream.; `429`: Pool cooling down or rate limit exceeded. |
-| `POST` | `/backend-api/codex/responses/compact` | `proxy` | Codex backend Responses compaction alias — Equivalent to `POST /v1/responses/compact`. | `200`: Compacted response JSON. |
-| `POST` | `/v1/{rest}` | `proxy` | Unified OpenAI-compatible POST endpoints — Routes `POST /v1/chat/completions` and other `/v1/*` endpoints (such as embeddings) according to the requested `model` in the policy. | `200`: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`).; `400`: Invalid payload or endpoint not supported by the target.; `404`: Model not exposed by policy.; `429`: Pool cooling down or policy rate limit exceeded. |
+| Method | Path | Scope | Request | Summary | Responses |
+|---|---|---|---|---|---|
+| `GET` | `/v1/models` | `proxy` | — | List policy-exposed models — Returns the models and aliases exposed by the caller's policy in OpenAI or Anthropic format (depending on client headers). | `200`: Model catalog filtered to the client key's policy. (`application/json`: [`ModelsListResponse`](#modelslistresponse)); `401`: Missing, invalid, expired, disabled, or revoked key. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `proxy` scope. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/backend-api/codex/models` | `proxy` | — | List Codex-native model catalog — Returns Codex-native model metadata and aliases filtered to the caller's policy. | `200`: Codex-format model catalog JSON. (`application/json`: [`JsonObject`](#jsonobject)); `401`: Unauthorized client key. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `proxy` scope. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/v1/messages` | `proxy` | `application/json`: [`AnthropicMessageRequest`](#anthropicmessagerequest) | Anthropic Messages inference — Serves Anthropic Messages requests natively on Claude, Anthropic, Vercel, or OpenCode Go providers or translates them to Responses or Chat Completions. | `200`: JSON message response or SSE stream (`text/event-stream`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid request or model cannot be served on this endpoint. (`application/json`: [`AdminError`](#adminerror)); `401`: Unauthorized client key. (`application/json`: [`AdminError`](#adminerror)); `403`: Missing scope or disallowed target. (`application/json`: [`AdminError`](#adminerror)); `404`: Model name not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: All accounts cooling down or policy rate limit exceeded (`Retry-After` set). (`application/json`: [`AdminError`](#adminerror)); `503`: Export spool full or unavailable. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/v1/messages/count_tokens` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Count tokens for Anthropic Messages — Forwards to native Messages providers or returns a local UTF-8 byte estimate (`estimated: true`, `x-xolotl-token-count` header) for translated targets. | `200`: Token count JSON. (`application/json`: [`TokenCountResponse`](#tokencountresponse)); `400`: Invalid payload. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/v1/responses` | `proxy` | — | WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required so Codex CLI falls back to HTTP streaming. | `426`: WebSocket transport is not supported; use HTTP POST. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/v1/responses` | `proxy` | `application/json`: [`ResponsesRequest`](#responsesrequest) | OpenAI Responses inference — Serves OpenAI Responses requests natively on Codex, Grok, OpenAI, and Vercel providers or translates them to Chat Completions. | `200`: JSON response or SSE stream (`text/event-stream`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid request or unsupported endpoint for model. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools). (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/v1/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Compact OpenAI Responses context — Native-only compaction endpoint forwarded to Responses providers. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)); `400`: Target does not support native Responses compaction. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/backend-api/codex/responses` | `proxy` | — | Codex WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required. | `426`: WebSocket transport is not supported. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/backend-api/codex/responses` | `proxy` | `application/json`: [`ResponsesRequest`](#responsesrequest) | Codex backend Responses alias — Equivalent to `POST /v1/responses` for clients configured with a ChatGPT backend path. | `200`: JSON response or SSE stream. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `429`: Pool cooling down or rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/backend-api/codex/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Codex backend Responses compaction alias — Equivalent to `POST /v1/responses/compact`. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/v1/{rest}` | `proxy` | `application/json`: [`ChatCompletionRequest`](#chatcompletionrequest) | Unified OpenAI-compatible POST endpoints — Routes `POST /v1/chat/completions` and other `/v1/*` endpoints (such as embeddings) according to the requested `model` in the policy. | `200`: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid payload or endpoint not supported by the target. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
 
 ## Passthroughs
 
 Raw HTTP passthrough to provider accounts and the OpenCode Go pool authenticated with a `proxy`-scoped client key.
 
-| Method | Path | Scope | Summary | Responses |
-|---|---|---|---|---|
-| `ANY` | `/opencode-go/{rest}` | `proxy` | Passthrough to OpenCode Go account pool — Forwards any HTTP method and subpath to the OpenCode Go subscription pool, replacing client credentials with a pool API key and checking policy provider/model access. | `200`: Upstream response body and status.; `403`: Policy does not permit `opencode-go` or the JSON body's `model`. |
-| `ANY` | `/{provider}/{rest}` | `proxy` | Passthrough to a named provider account — Forwards any HTTP method and subpath to a configured or runtime provider account (`vercel`, `mistral`, `anthropic`, `openai`, or `openai-compatible`), injecting the provider's credential. | `200`: Upstream response body and status.; `403`: Policy does not permit the provider or the JSON body's `model`.; `404`: Unknown provider name. |
+| Method | Path | Scope | Request | Summary | Responses |
+|---|---|---|---|---|---|
+| `GET` | `/opencode-go/{rest}` | `proxy` | — | Passthrough to OpenCode Go account pool (any HTTP method) — Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to the OpenCode Go subscription pool, replacing client credentials with a pool API key and checking policy provider/model access. | `200`: Upstream response body and status. (`application/json`: [`JsonObject`](#jsonobject)); `403`: Policy does not permit `opencode-go` or the JSON body's `model`. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/opencode-go/{rest}` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | POST passthrough to OpenCode Go account pool — Forwards a POST body to the OpenCode Go subscription pool; if the body is JSON with a `model` field, the policy must allow that model. | `200`: Upstream response body and status. (`application/json`: [`JsonObject`](#jsonobject)); `403`: Policy does not permit `opencode-go` or the JSON body's `model`. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/{provider}/{rest}` | `proxy` | — | Passthrough to a named provider account (any HTTP method) — Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to a configured or runtime provider account (`vercel`, `mistral`, `anthropic`, `openai`, or `openai-compatible`), injecting the provider's credential. | `200`: Upstream response body and status. (`application/json`: [`JsonObject`](#jsonobject)); `403`: Policy does not permit the provider or the JSON body's `model`. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider name. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/{provider}/{rest}` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | POST passthrough to a named provider account — Forwards a POST body to a named provider account (for example OCR or batch endpoints), injecting the provider's credential. | `200`: Upstream response body and status. (`application/json`: [`JsonObject`](#jsonobject)); `403`: Policy does not permit the provider or the JSON body's `model`. (`application/json`: [`AdminError`](#adminerror)) |
 
 ## MCP Gateway
 
 Code-mode Streamable HTTP MCP server exposing `search` and `execute` authenticated with an `mcp`-scoped client key.
 
-| Method | Path | Scope | Summary | Responses |
-|---|---|---|---|---|
-| `POST` | `/mcp` | `mcp` | Code-mode Streamable HTTP MCP endpoint — Stateless MCP Streamable HTTP endpoint advertising `tools` (`search` and `execute`) scoped to the client key's `mcp_servers`, `allow_tools`, and `deny_tools`. Requests with an unlisted `Origin` header are rejected. | `200`: JSON-RPC MCP response (`application/json`). Unsupported capability probes return JSON-RPC `-32601`.; `400`: Malformed JSON-RPC request.; `401`: Missing or invalid client key (`WWW-Authenticate: Bearer`).; `403`: Key lacks the `mcp` scope or `Origin` is not in `mcp.allowed_origins`. |
+| Method | Path | Scope | Request | Summary | Responses |
+|---|---|---|---|---|---|
+| `POST` | `/mcp` | `mcp` | `application/json`: [`McpJsonRpcRequest`](#mcpjsonrpcrequest) | Code-mode Streamable HTTP MCP endpoint — Stateless MCP Streamable HTTP endpoint advertising `tools` (`search` and `execute`) scoped to the client key's `mcp_servers`, `allow_tools`, and `deny_tools`. Requests with an unlisted `Origin` header are rejected. | `200`: JSON-RPC MCP response. Unsupported capability probes return JSON-RPC `-32601`. (`application/json`: [`McpJsonRpcResponse`](#mcpjsonrpcresponse)); `400`: Malformed JSON-RPC request. (`application/json`: [`AdminError`](#adminerror)); `401`: Missing or invalid client key (`WWW-Authenticate: Bearer`). (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `mcp` scope or `Origin` is not in `mcp.allowed_origins`. (`application/json`: [`AdminError`](#adminerror)) |
 
 ## Management Hubs
 
 CLIProxyAPI-compatible usage and reset endpoints for T3 Code hubs authenticated with a `management`-scoped client key.
 
-| Method | Path | Scope | Summary | Responses |
-|---|---|---|---|---|
-| `GET` | `/v0/management/auth-files` | `management` | List subscription accounts for T3 Code hubs — Returns Codex and Claude pool accounts in CLIProxyAPI format with status, priority, plan, and cooldown timestamps. | `200`: JSON object `{ observed_at, files }`.; `401`: Missing or unauthorized management key. |
-| `POST` | `/v0/management/api-call` | `management` | Proxy provider usage or credit redemption call — Executes an authenticated request against the specified account's provider (usage endpoints and Codex credit redemption) using the account's stored credential. | `200`: Upstream status code, headers, and body.; `400`: Unknown account or disallowed target URL.; `401`: Unauthorized management key. |
-| `POST` | `/v0/management/reset-quota` | `management` | Clear cooldown and trigger usage poll after credit redemption — Clears the target account's cooldown and last error in Xolotl and schedules a usage refresh; sends nothing to the provider itself. | `200`: Cooldown cleared.; `401`: Unauthorized management key. |
+| Method | Path | Scope | Request | Summary | Responses |
+|---|---|---|---|---|---|
+| `GET` | `/v0/management/auth-files` | `management` | — | List subscription accounts for T3 Code hubs — Returns Codex and Claude pool accounts in CLIProxyAPI format with status, priority, plan, and cooldown timestamps. | `200`: Pool account list and observation timestamp. (`application/json`: [`AuthFilesResponse`](#authfilesresponse)); `401`: Missing or unauthorized management key. (`application/json`: [`ManagementError`](#managementerror)) |
+| `POST` | `/v0/management/api-call` | `management` | `application/json`: [`ApiCallRequest`](#apicallrequest) | Proxy provider usage or credit redemption call — Executes an authenticated request against the specified account's provider (usage endpoints and Codex credit redemption) using the account's stored credential. | `200`: Upstream status code, headers, and body. (`application/json`: [`ApiCallResponse`](#apicallresponse)); `400`: Unknown account or disallowed target URL. (`application/json`: [`ManagementError`](#managementerror)); `401`: Unauthorized management key. (`application/json`: [`ManagementError`](#managementerror)) |
+| `POST` | `/v0/management/reset-quota` | `management` | `application/json`: [`ResetQuotaRequest`](#resetquotarequest) | Clear cooldown and trigger usage poll after credit redemption — Clears the target account's cooldown and last error in Xolotl and schedules a usage refresh; sends nothing to the provider itself. | `200`: Cooldown cleared. (`application/json`: [`JsonObject`](#jsonobject)); `401`: Unauthorized management key. (`application/json`: [`ManagementError`](#managementerror)) |
 
 ## Admin API
 
 Administration endpoints for policies, client keys, accounts, providers, catalog, usage, MCP servers, and web UI sessions.
 
-| Method | Path | Scope | Summary | Responses |
-|---|---|---|---|---|
-| `GET` | `/admin/session` | `public` | Read current web UI OIDC session — Returns authentication state, signed-in user, and CSRF token for the active session cookie. | `200`: Session status JSON. |
-| `DELETE` | `/admin/session` | `admin` | Sign out of the web UI — Clears the in-memory session and session cookie (requires `x-csrf-token`). | `200`: Session ended. |
-| `GET` | `/admin/session/login` | `public` | Start web UI OIDC sign-in — Redirects the browser to the configured OpenID Connect provider with PKCE. | `303`: Redirect to OIDC authorization endpoint. |
-| `GET` | `/admin/session/callback` | `public` | Complete web UI OIDC sign-in — Validates state, nonce, ID token signature, and `ui.oidc.admin_group`, then sets the `xolotl_session` cookie. | `303`: Redirect back to `/` (or `/?signin=<reason>` on failure). |
-| `GET` | `/admin/policies` | `admin` | List loaded policies — Returns every loaded policy definition. | `200`: JSON array of policies. |
-| `GET` | `/admin/policies/{name}` | `admin` | Get one policy — Returns the stored policy JSON or 404 with any load error. | `200`: Policy JSON.; `404`: Policy does not exist or failed to load. |
-| `PUT` | `/admin/policies/{name}` | `admin` | Create or replace a policy — Validates and saves a policy in OpenBao; includes `warnings` when a subscription provider has no selected accounts. | `200`: Saved policy JSON (with optional `warnings` array).; `400`: Invalid policy definition. |
-| `DELETE` | `/admin/policies/{name}` | `admin` | Delete a policy — Deletes a policy when no live client keys reference it. | `200`: Deletion confirmation `{ deleted }`.; `400`: Policy still has keys or cannot be deleted. |
-| `GET` | `/admin/policies/{name}/view` | `admin` | Inspect resolved routes for a saved policy — Returns the effective model routes, fallback chains, endpoints, subscription accounts, and MCP tools a key under the policy sees. | `200`: Resolved policy view JSON. |
-| `POST` | `/admin/policy-preview` | `admin` | Preview resolved routes for an unsaved policy — Evaluates a candidate policy payload against the current catalog without persisting it. | `200`: Resolved route preview JSON. |
-| `GET` | `/admin/catalog` | `admin` | Get discovered model map — Returns the provider-to-model-names map from the catalog. | `200`: JSON map of provider names to model lists. |
-| `GET` | `/admin/catalog/routes` | `admin` | Get catalog routes with metadata — Returns each discovered provider/model route together with its endpoints and resolved context/pricing metadata. | `200`: JSON array of catalog route rows. |
-| `GET` | `/admin/catalog/status` | `admin` | Get provider model discovery status — Returns the last discovery timestamp, model counts, and per-provider discovery errors. | `200`: Discovery status JSON. |
-| `GET` | `/admin/catalog/pricing` | `admin` | Get model pricing registry status — Returns the last successful pricing registry fetch timestamp, age, and latest refresh attempt error if any. | `200`: Pricing refresh status JSON. |
-| `POST` | `/admin/catalog/refresh` | `admin` | Refresh model catalog and pricing registry — Re-discovers models from providers and refreshes the pricing metadata registry. | `200`: Refresh result JSON. |
-| `GET` | `/admin/keys` | `admin or keys` | List client keys — Lists client keys with state, timestamps, OpenBao paths, and rate-limit consumption. A `keys`-scoped caller sees only keys under its `key_policies`. | `200`: JSON array of client key records (never includes secret values). |
-| `POST` | `/admin/keys` | `admin or keys` | Issue a client key — Idempotently issues a client key into OpenBao at `keys/<policy>/<name>` without returning the secret. Returns 201 `created` for a new key or 200 `exists` for an existing live key. | `201`: Key created (`status: "created"`, includes `vault_path`).; `200`: Live key already exists (`status: "exists"`, no changes made).; `400`: Invalid key name, missing policy, or invalid `ttl_secs`.; `403`: Caller is not allowed to issue keys for this policy.; `409`: Concurrent modification conflict; retry safely.; `500`: OpenBao write failed. |
-| `DELETE` | `/admin/keys/{policy}/{name}` | `admin or keys` | Revoke a client key — Idempotently revokes a client key and destroys all prior OpenBao versions (`status` is `revoked`, `already_revoked`, or `absent`). | `200`: Revocation result (`status` is `revoked`, `already_revoked`, or `absent`).; `403`: Caller is not allowed to revoke keys for this policy.; `500`: OpenBao error; retry to ensure versions are destroyed. |
-| `POST` | `/admin/keys/{policy}/{name}/rotate` | `admin` | Rotate a client key — Writes a new key to the same OpenBao path with an optional grace period (`grace_secs`). | `200`: Updated key metadata JSON. |
-| `POST` | `/admin/keys/{policy}/{name}/enable` | `admin` | Enable a disabled client key — Re-enables a disabled client key. | `200`: Key enabled. |
-| `POST` | `/admin/keys/{policy}/{name}/disable` | `admin or keys` | Disable a client key — Stops a key from authenticating requests without revoking it. | `200`: Key disabled. |
-| `GET` | `/admin/account-kinds` | `admin` | List supported account kinds — Returns metadata describing each supported subscription and provider account kind. | `200`: JSON array of account kind descriptors. |
-| `GET` | `/admin/accounts` | `admin` | List subscription pool accounts — Lists pool accounts with optional `?provider=` filter, state, priority, usage windows, and reset credit counts. | `200`: JSON array of pool accounts. |
-| `POST` | `/admin/accounts` | `admin` | Add an API-key pool or runtime provider account — Creates an OpenCode Go pool account or a runtime provider account (`anthropic`, `openai`, `vercel`, `mistral`, `openai-compatible`) in OpenBao. | `200`: Created account JSON.; `400`: Validation error. |
-| `POST` | `/admin/accounts/import` | `admin` | Import a CLI OAuth credential file — Imports Codex or Claude CLI login JSON into OpenBao and triggers model discovery. | `200`: Imported account and discovery outcome JSON. |
-| `DELETE` | `/admin/accounts/{id}` | `admin` | Remove a subscription pool account — Deletes the account from OpenBao and SQLite. | `200`: Account removed. |
-| `POST` | `/admin/accounts/{id}/enable` | `admin` | Enable a pool account — Puts a disabled pool account back into rotation. | `200`: Account enabled. |
-| `POST` | `/admin/accounts/{id}/disable` | `admin` | Disable a pool account — Removes a pool account from rotation without deleting it. | `200`: Account disabled. |
-| `POST` | `/admin/accounts/{id}/reset` | `admin` | Reset account cooldown and re-login state — Clears cooldown and auth-failure flags on the account and refreshes its provider's model catalog. | `200`: Account reset result. |
-| `POST` | `/admin/accounts/{id}/priority` | `admin` | Set pool account priority — Updates the signed 64-bit integer priority (higher priority is selected first). | `200`: Updated priority confirmation. |
-| `POST` | `/admin/accounts/{id}/usage` | `admin` | Poll account usage now — Queries the upstream provider for current usage windows and available reset credits. | `200`: Usage snapshot JSON. |
-| `POST` | `/admin/accounts/{id}/key` | `admin` | Replace an API-key pool account credential — Updates the API key stored in OpenBao for an OpenCode Go account in place and refreshes models. | `200`: Key replacement and discovery result. |
-| `POST` | `/admin/accounts/{id}/models` | `admin` | Refresh models for an account's provider — Triggers model discovery for the provider of the specified account. | `200`: Provider discovery result JSON. |
-| `POST` | `/admin/auth/{provider}/start` | `admin` | Start an interactive OAuth or device login flow — Initiates a Codex, Claude, or Grok subscription login flow and returns a flow ID plus authorization instructions. | `200`: Login flow details JSON. |
-| `GET` | `/admin/auth/flows/{id}` | `admin` | Poll subscription login flow status — Returns whether a started device/OAuth flow is pending, completed, or failed. | `200`: Flow state JSON. |
-| `POST` | `/admin/auth/flows/{id}/complete` | `admin` | Complete a manual-callback OAuth login flow — Submits a pasted callback URL or authorization code to finish a Claude or Codex browser login. | `200`: Saved account JSON. |
-| `GET` | `/admin/providers` | `admin` | List gateway provider accounts — Lists config-file and runtime provider accounts with kind, source, base URL, and key state. | `200`: JSON array of provider accounts. |
-| `PUT` | `/admin/providers/{name}` | `admin` | Update a runtime provider account — Replaces a runtime provider account definition stored in OpenBao. | `200`: Updated provider JSON. |
-| `DELETE` | `/admin/providers/{name}` | `admin` | Remove a runtime provider account — Deletes a runtime provider account and its stored key when no policy references it. | `200`: Provider removed. |
-| `POST` | `/admin/providers/{name}/key` | `admin` | Store or replace a provider API key — Saves `api_key` in OpenBao for a provider account and triggers model discovery. | `200`: Key save and discovery outcome JSON. |
-| `GET` | `/admin/usage` | `admin` | Query aggregated LLM usage — Aggregates requests, errors, and tokens from the request log grouped by `client`, `account`, `provider`, or `model` with optional `since_secs` and exact-match filters. | `200`: JSON array of usage rows. |
-| `GET` | `/admin/sessions` | `admin` | List recent LLM sessions — Returns the 100 most recent tracked conversations with context size, cache hit ratio, and context-lock state. | `200`: JSON array of session summaries. |
-| `GET` | `/admin/tools` | `admin` | List LLM tool call counts — Returns counts of tool calls observed in LLM responses, optionally filtered by client. | `200`: JSON array of tool call counts. |
-| `GET` | `/admin/mcp/servers` | `admin` | List upstream MCP servers — Returns configured and runtime MCP servers with connection state, tool count, and secret/OAuth status. | `200`: JSON array of MCP server summaries. |
-| `POST` | `/admin/mcp/servers` | `admin` | Create a runtime MCP server — Saves a new runtime MCP server definition in OpenBao. | `200`: Saved MCP server JSON. |
-| `PUT` | `/admin/mcp/servers/{name}` | `admin` | Update a runtime MCP server — Updates a runtime MCP server definition in OpenBao. | `200`: Updated MCP server JSON. |
-| `DELETE` | `/admin/mcp/servers/{name}` | `admin` | Delete a runtime MCP server — Removes a runtime MCP server and its secrets/OAuth tokens when no policy lists it. | `200`: MCP server removed. |
-| `GET` | `/admin/mcp/servers/{name}/tools` | `admin` | List tools for one MCP server — Returns the upstream server's unfiltered tool definitions. | `200`: JSON array of MCP tool definitions. |
-| `POST` | `/admin/mcp/servers/{name}/refresh` | `admin` | Refresh tools for one MCP server — Re-reads tool definitions from the named upstream MCP server. | `200`: Refresh outcome JSON. |
-| `PUT` | `/admin/mcp/servers/{name}/secret` | `admin` | Update MCP server header secret fields — Sets or removes named fields in OpenBao secret `mcp/<name>`. | `200`: Updated secret field status. |
-| `DELETE` | `/admin/mcp/servers/{name}/oauth` | `admin` | Forget MCP server OAuth tokens — Deletes saved OAuth tokens for the upstream MCP server. | `200`: OAuth tokens removed. |
-| `POST` | `/admin/mcp/servers/{name}/oauth/start` | `admin` | Start MCP server OAuth login — Begins an OAuth authorization flow for an upstream MCP server. | `200`: Flow ID and authorization URL JSON. |
-| `GET` | `/admin/mcp/oauth/flows/{id}` | `admin` | Poll MCP OAuth flow status — Returns current status of an in-progress MCP OAuth sign-in flow. | `200`: Flow state JSON. |
-| `POST` | `/admin/mcp/oauth/flows/{id}/complete` | `admin` | Complete manual MCP OAuth callback — Submits a pasted redirect URL to finish an MCP OAuth login flow. | `200`: OAuth login completed. |
-| `GET` | `/admin/mcp/oauth/callback` | `public` | Browser OAuth callback for MCP logins — Public endpoint where upstream OAuth authorization servers redirect browsers when `server.public_url` is set. | `200`: HTML completion page. |
-| `GET` | `/admin/mcp/oauth/client-metadata.json` | `public` | OAuth Client ID Metadata Document — Public JSON metadata document fetched by upstream MCP authorization servers when using `client-metadata-document` registration. | `200`: OAuth client metadata JSON. |
-| `POST` | `/admin/mcp/refresh` | `admin` | Refresh tools for all MCP servers — Re-reads tool definitions from every configured and runtime upstream MCP server. | `200`: Per-server refresh outcomes JSON. |
-| `GET` | `/admin/mcp/usage` | `admin` | Query aggregated MCP tool call usage — Aggregates MCP tool call counts, errors, and average latency grouped by `server`, `tool`, or `client`. | `200`: JSON array of MCP usage rows. |
-| `GET` | `/admin/mcp/calls` | `admin` | List recent MCP tool calls — Returns recent individual MCP tool calls with status (`ok`, `tool_error`, `error`, or `cancelled`). | `200`: JSON array of recent tool call entries. |
-| `POST` | `/admin/reload` | `admin` | Reload state from OpenBao — Reloads policies, client keys, pool accounts, provider accounts, and MCP servers from OpenBao and triggers background model discovery. | `200`: Reloaded counts JSON. |
-| `GET` | `/admin/status` | `admin` | Get deployment health and status — Returns OpenBao mount/prefix, SQLite and OpenBao health, unloaded policies, unsaved credentials, and dashboard URL. | `200`: Deployment status JSON. |
+| Method | Path | Scope | Request | Summary | Responses |
+|---|---|---|---|---|---|
+| `GET` | `/admin/session` | `public` | — | Read current web UI OIDC session — Returns authentication state, signed-in user, and CSRF token for the active session cookie. | `200`: Session status JSON. (`application/json`: [`SessionStatus`](#sessionstatus)) |
+| `DELETE` | `/admin/session` | `admin` | — | Sign out of the web UI — Clears the in-memory session and session cookie (requires `x-csrf-token`). | `200`: Session ended. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/session/login` | `public` | — | Start web UI OIDC sign-in — Redirects the browser to the configured OpenID Connect provider with PKCE. | `303`: Redirect to OIDC authorization endpoint. |
+| `GET` | `/admin/session/callback` | `public` | — | Complete web UI OIDC sign-in — Validates state, nonce, ID token signature, and `ui.oidc.admin_group`, then sets the `xolotl_session` cookie. | `303`: Redirect back to `/` (or `/?signin=<reason>` on failure). |
+| `GET` | `/admin/policies` | `admin` | — | List loaded policies — Returns every loaded policy definition. | `200`: JSON array of policies. (`application/json`: array of [`Policy`](#policy)) |
+| `GET` | `/admin/policies/{name}` | `admin` | — | Get one policy — Returns the stored policy JSON or 404 with any load error. | `200`: Policy JSON. (`application/json`: [`Policy`](#policy)); `404`: Policy does not exist or failed to load. (`application/json`: [`AdminError`](#adminerror)) |
+| `PUT` | `/admin/policies/{name}` | `admin` | `application/json`: [`Policy`](#policy) | Create or replace a policy — Validates and saves a policy in OpenBao; includes `warnings` when a subscription provider has no selected accounts. | `200`: Saved policy JSON (with optional `warnings` array). (`application/json`: [`Policy`](#policy)); `400`: Invalid policy definition. (`application/json`: [`AdminError`](#adminerror)) |
+| `DELETE` | `/admin/policies/{name}` | `admin` | — | Delete a policy — Deletes a policy when no live client keys reference it. | `200`: Deletion confirmation `{ "deleted": "<name>" }`. (`application/json`: [`JsonObject`](#jsonobject)); `400`: Policy still has keys or cannot be deleted. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/admin/policies/{name}/view` | `admin` | — | Inspect resolved routes for a saved policy — Returns the effective model routes, fallback chains, endpoints, subscription accounts, and MCP tools a key under the policy sees. | `200`: Resolved policy view JSON. (`application/json`: [`PolicyView`](#policyview)) |
+| `POST` | `/admin/policy-preview` | `admin` | `application/json`: [`Policy`](#policy) | Preview resolved routes for an unsaved policy — Evaluates a candidate policy payload against the current catalog without persisting it. | `200`: Resolved route preview JSON. (`application/json`: [`PolicyView`](#policyview)) |
+| `GET` | `/admin/catalog` | `admin` | — | Get discovered model map — Returns the provider-to-model-names map from the catalog. | `200`: JSON map of provider names to model lists. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/catalog/routes` | `admin` | — | Get catalog routes with metadata — Returns each discovered provider/model route together with its endpoints and resolved context/pricing metadata. | `200`: JSON array of catalog route rows. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `GET` | `/admin/catalog/status` | `admin` | — | Get provider model discovery status — Returns the last discovery timestamp, model counts, and per-provider discovery errors. | `200`: Discovery status JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/catalog/pricing` | `admin` | — | Get model pricing registry status — Returns the last successful pricing registry fetch timestamp, age, and latest refresh attempt error if any. | `200`: Pricing refresh status JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/catalog/refresh` | `admin` | — | Refresh model catalog and pricing registry — Re-discovers models from providers (optionally filtered by `?providers=a,b`) and refreshes the pricing metadata registry. | `200`: Refresh result JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/keys` | `admin or keys` | — | List client keys — Lists client keys with state, timestamps, OpenBao paths, and rate-limit consumption. A `keys`-scoped caller sees only keys under its `key_policies`. | `200`: JSON array of client key records (never includes secret values). (`application/json`: array of [`ClientKeyRecord`](#clientkeyrecord)) |
+| `POST` | `/admin/keys` | `admin or keys` | `application/json`: [`IssueKeyRequest`](#issuekeyrequest) | Issue a client key — Idempotently issues a client key into OpenBao at `keys/<policy>/<name>` without returning the secret. Returns 201 `created` for a new key or 200 `exists` for an existing live key. | `201`: Key created (`status: "created"`, includes `vault_path`). (`application/json`: [`IssueKeyResponse`](#issuekeyresponse)); `200`: Live key already exists (`status: "exists"`, no changes made). (`application/json`: [`IssueKeyResponse`](#issuekeyresponse)); `400`: Invalid key name, missing policy, or invalid `ttl_secs`. (`application/json`: [`AdminError`](#adminerror)); `403`: Caller is not allowed to issue keys for this policy. (`application/json`: [`AdminError`](#adminerror)); `409`: Concurrent modification conflict; retry safely. (`application/json`: [`AdminError`](#adminerror)); `500`: OpenBao write failed. (`application/json`: [`AdminError`](#adminerror)) |
+| `DELETE` | `/admin/keys/{policy}/{name}` | `admin or keys` | — | Revoke a client key — Idempotently revokes a client key and destroys all prior OpenBao versions (`status` is `revoked`, `already_revoked`, or `absent`). | `200`: Revocation result (`status` is `revoked`, `already_revoked`, or `absent`). (`application/json`: [`RevokeKeyResponse`](#revokekeyresponse)); `403`: Caller is not allowed to revoke keys for this policy. (`application/json`: [`AdminError`](#adminerror)); `500`: OpenBao error; retry to ensure versions are destroyed. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/admin/keys/{policy}/{name}/rotate` | `admin` | `application/json`: [`RotateKeyRequest`](#rotatekeyrequest) | Rotate a client key — Writes a new key to the same OpenBao path with an optional grace period (`grace_secs`). | `200`: Updated key metadata JSON. (`application/json`: [`ClientKeyRecord`](#clientkeyrecord)) |
+| `POST` | `/admin/keys/{policy}/{name}/enable` | `admin` | — | Enable a disabled client key — Re-enables a disabled client key. | `200`: Key enabled. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/keys/{policy}/{name}/disable` | `admin or keys` | — | Disable a client key — Stops a key from authenticating requests without revoking it. | `200`: Key disabled. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/account-kinds` | `admin` | — | List supported account kinds — Returns metadata describing each supported subscription and provider account kind. | `200`: JSON array of account kind descriptors. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `GET` | `/admin/accounts` | `admin` | — | List subscription pool accounts — Lists pool accounts with optional `?provider=` filter, state, priority, usage windows, and reset credit counts. | `200`: JSON array of pool accounts. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `POST` | `/admin/accounts` | `admin` | `application/json`: [`AddAccountRequest`](#addaccountrequest) | Add an API-key pool or runtime provider account — Creates an OpenCode Go pool account or a runtime provider account (`anthropic`, `openai`, `vercel`, `mistral`, `openai-compatible`) in OpenBao. | `200`: Created account JSON. (`application/json`: [`JsonObject`](#jsonobject)); `400`: Validation error. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/admin/accounts/import` | `admin` | `application/json`: [`ImportAccountRequest`](#importaccountrequest) | Import a CLI OAuth credential file — Imports Codex or Claude CLI login JSON into OpenBao and triggers model discovery. | `200`: Imported account and discovery outcome JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `DELETE` | `/admin/accounts/{id}` | `admin` | — | Remove a subscription pool account — Deletes the account from OpenBao and SQLite. | `200`: Account removed. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/accounts/{id}/enable` | `admin` | — | Enable a pool account — Puts a disabled pool account back into rotation. | `200`: Account enabled. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/accounts/{id}/disable` | `admin` | — | Disable a pool account — Removes a pool account from rotation without deleting it. | `200`: Account disabled. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/accounts/{id}/reset` | `admin` | — | Reset account cooldown and re-login state — Clears cooldown and auth-failure flags on the account and refreshes its provider's model catalog. | `200`: Account reset result. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/accounts/{id}/priority` | `admin` | `application/json`: [`PriorityRequest`](#priorityrequest) | Set pool account priority — Updates the signed 64-bit integer priority (higher priority is selected first). | `200`: Updated priority confirmation. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/accounts/{id}/usage` | `admin` | — | Poll account usage now — Queries the upstream provider for current usage windows and available reset credits. | `200`: Usage snapshot JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/accounts/{id}/key` | `admin` | `application/json`: [`ProviderKeyRequest`](#providerkeyrequest) | Replace an API-key pool account credential — Updates the API key stored in OpenBao for an OpenCode Go account in place and refreshes models. | `200`: Key replacement and discovery result. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/accounts/{id}/models` | `admin` | — | Refresh models for an account's provider — Triggers model discovery for the provider of the specified account. | `200`: Provider discovery result JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/auth/{provider}/start` | `admin` | `application/json`: [`StartLoginRequest`](#startloginrequest) | Start an interactive OAuth or device login flow — Initiates a Codex, Claude, or Grok subscription login flow and returns a flow ID plus authorization instructions. | `200`: Login flow details JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/auth/flows/{id}` | `admin` | — | Poll subscription login flow status — Returns whether a started device/OAuth flow is pending, completed, or failed. | `200`: Flow state JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/auth/flows/{id}/complete` | `admin` | `application/json`: [`CompleteLoginRequest`](#completeloginrequest) | Complete a manual-callback OAuth login flow — Submits a pasted callback URL or authorization code to finish a Claude or Codex browser login. | `200`: Saved account JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/providers` | `admin` | — | List gateway provider accounts — Lists config-file and runtime provider accounts with kind, source, base URL, and key state. | `200`: JSON array of provider accounts. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `PUT` | `/admin/providers/{name}` | `admin` | `application/json`: [`UpdateProviderRequest`](#updateproviderrequest) | Update a runtime provider account — Replaces a runtime provider account definition stored in OpenBao. | `200`: Updated provider JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `DELETE` | `/admin/providers/{name}` | `admin` | — | Remove a runtime provider account — Deletes a runtime provider account and its stored key when no policy references it. | `200`: Provider removed. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/providers/{name}/key` | `admin` | `application/json`: [`ProviderKeyRequest`](#providerkeyrequest) | Store or replace a provider API key — Saves `api_key` in OpenBao for a provider account and triggers model discovery. | `200`: Key save and discovery outcome JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/usage` | `admin` | — | Query aggregated LLM usage — Aggregates requests, errors, and tokens from the request log grouped by `client`, `account`, `provider`, or `model` with optional `since_secs` and exact-match filters. | `200`: JSON array of usage rows. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `GET` | `/admin/sessions` | `admin` | — | List recent LLM sessions — Returns the most recent tracked conversations with context size, cache hit ratio, and context-lock state. | `200`: JSON array of session summaries. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `GET` | `/admin/tools` | `admin` | — | List LLM tool call counts — Returns counts of tool calls observed in LLM responses, optionally filtered by client. | `200`: JSON array of tool call counts. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `GET` | `/admin/mcp/servers` | `admin` | — | List upstream MCP servers — Returns configured and runtime MCP servers with connection state, tool count, and secret/OAuth status. | `200`: JSON array of MCP server summaries. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `POST` | `/admin/mcp/servers` | `admin` | `application/json`: [`McpServerInput`](#mcpserverinput) | Create a runtime MCP server — Saves a new runtime MCP server definition in OpenBao. | `200`: Saved MCP server JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `PUT` | `/admin/mcp/servers/{name}` | `admin` | `application/json`: [`McpServerInput`](#mcpserverinput) | Update a runtime MCP server — Updates a runtime MCP server definition in OpenBao. | `200`: Updated MCP server JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `DELETE` | `/admin/mcp/servers/{name}` | `admin` | — | Delete a runtime MCP server — Removes a runtime MCP server and its secrets/OAuth tokens when no policy lists it. | `200`: MCP server removed. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/mcp/servers/{name}/tools` | `admin` | — | List tools for one MCP server — Returns the upstream server's unfiltered tool definitions. | `200`: JSON array of MCP tool definitions. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `POST` | `/admin/mcp/servers/{name}/refresh` | `admin` | — | Refresh tools for one MCP server — Re-reads tool definitions from the named upstream MCP server. | `200`: Refresh outcome JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `PUT` | `/admin/mcp/servers/{name}/secret` | `admin` | `application/json`: [`McpSecretRequest`](#mcpsecretrequest) | Update MCP server header secret fields — Sets or removes named fields in OpenBao secret `mcp/<name>`. | `200`: Updated secret field status. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `DELETE` | `/admin/mcp/servers/{name}/oauth` | `admin` | — | Forget MCP server OAuth tokens — Deletes saved OAuth tokens for the upstream MCP server. | `200`: OAuth tokens removed. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/mcp/servers/{name}/oauth/start` | `admin` | — | Start MCP server OAuth login — Begins an OAuth authorization flow for an upstream MCP server. | `200`: Flow ID and authorization URL JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/mcp/oauth/flows/{id}` | `admin` | — | Poll MCP OAuth flow status — Returns current status of an in-progress MCP OAuth sign-in flow. | `200`: Flow state JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/mcp/oauth/flows/{id}/complete` | `admin` | `application/json`: [`CompleteLoginRequest`](#completeloginrequest) | Complete manual MCP OAuth callback — Submits a pasted redirect URL to finish an MCP OAuth login flow. | `200`: OAuth login completed. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/mcp/oauth/callback` | `public` | — | Browser OAuth callback for MCP logins — Public endpoint where upstream OAuth authorization servers redirect browsers when `server.public_url` is set. | `200`: HTML completion page. (`text/html`: `string`) |
+| `GET` | `/admin/mcp/oauth/client-metadata.json` | `public` | — | OAuth Client ID Metadata Document — Public JSON metadata document fetched by upstream MCP authorization servers when using `client-metadata-document` registration. | `200`: OAuth client metadata JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/admin/mcp/refresh` | `admin` | — | Refresh tools for all MCP servers — Re-reads tool definitions from every configured and runtime upstream MCP server. | `200`: Per-server refresh outcomes JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/mcp/usage` | `admin` | — | Query aggregated MCP tool call usage — Aggregates MCP tool call counts, errors, and average latency grouped by `server`, `tool`, or `client`. | `200`: JSON array of MCP usage rows. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `GET` | `/admin/mcp/calls` | `admin` | — | List recent MCP tool calls — Returns recent individual MCP tool calls with status (`ok`, `tool_error`, `error`, or `cancelled`). | `200`: JSON array of recent tool call entries. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `POST` | `/admin/reload` | `admin` | — | Reload state from OpenBao — Reloads policies, client keys, pool accounts, provider accounts, and MCP servers from OpenBao and triggers background model discovery. | `200`: Reloaded counts JSON. (`application/json`: [`ReloadResponse`](#reloadresponse)) |
+| `GET` | `/admin/status` | `admin` | — | Get deployment health and status — Returns OpenBao mount/prefix, SQLite and OpenBao health, unloaded policies, unsaved credentials, and dashboard URL. | `200`: Deployment status JSON. (`application/json`: [`StatusResponse`](#statusresponse)) |
+
+## Schemas
+
+### `AdminError`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `error` | `object` | yes | — |
+
+### `ManagementError`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `error` | `string` | yes | CLIProxyAPI-compatible error string. |
+
+### `JsonObject`
+
+JSON object payload matching the upstream or endpoint-specific wire schema.
+
+### `JsonArray`
+
+JSON array of result objects.
+
+### `ModelsListResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `object` | `string` | no | Always `list` on OpenAI-format responses. |
+| `data` | `array` | yes | — |
+
+### `ChatCompletionRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | `string` | yes | Model name or alias exposed by the caller's policy. |
+| `messages` | `array` | yes | — |
+| `stream` | `boolean` | no | — |
+
+### `AnthropicMessageRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | `string` | yes | — |
+| `max_tokens` | `integer` | yes | — |
+| `messages` | `array` | yes | — |
+| `stream` | `boolean` | no | — |
+
+### `TokenCountResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `input_tokens` | `integer` | yes | — |
+| `estimated` | `boolean` | no | Present and `true` when computed locally for a translated target. |
+
+### `ResponsesRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `model` | `string` | yes | — |
+| `input` | `any` | no | String or array of response input items. |
+| `stream` | `boolean` | no | — |
+
+### `McpJsonRpcRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `jsonrpc` | `string` | yes | — Allowed: `2.0`. |
+| `id` | `any` | no | Request identifier (string or integer). |
+| `method` | `string` | yes | MCP JSON-RPC method such as `tools/list` or `tools/call`. |
+| `params` | `object` | no | — |
+
+### `McpJsonRpcResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `jsonrpc` | `string` | yes | — Allowed: `2.0`. |
+| `id` | `any` | no | Matching request identifier. |
+| `result` | `object` | no | — |
+| `error` | `object` | no | — |
+
+### `AuthFilesResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `observed_at` | `string` | yes | — |
+| `files` | `array` | yes | — |
+
+### `ApiCallRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `auth_index` | `string` | yes | Account `auth_index` returned by `GET /v0/management/auth-files`. |
+| `method` | `string` | yes | HTTP method (`GET` or `POST`). |
+| `url` | `string` | yes | Allowed provider usage or Codex credit-redemption URL. |
+| `header` | `object` | no | — |
+| `data` | `string` | no | Optional request body string. |
+
+### `ApiCallResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `status_code` | `integer` | yes | — |
+| `header` | `object` | no | — |
+| `body` | `string` | yes | — |
+
+### `ResetQuotaRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `auth_index` | `string` | yes | Account `auth_index` whose cooldown and last error should be cleared. |
+
+### `SessionStatus`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `authenticated` | `boolean` | yes | — |
+| `oidc_enabled` | `boolean` | no | — |
+| `user` | `string \| null` | no | — |
+| `csrf_token` | `string \| null` | no | — |
+
+### `Policy`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | — |
+| `description` | `string` | no | — |
+| `providers` | `array` | no | — |
+| `accounts` | `object` | no | — |
+| `rules` | `array` | no | — |
+| `models` | `object` | no | — |
+| `deny_other_models` | `boolean` | no | — |
+| `precedence` | `array` | no | — |
+| `winners` | `object` | no | — |
+| `aliases` | `object` | no | — |
+| `renames` | `object` | no | — |
+| `scopes` | `array` | no | — |
+| `mcp_servers` | `array` | no | — |
+| `allow_tools` | `array` | no | — |
+| `deny_tools` | `array` | no | — |
+| `key_policies` | `array` | no | — |
+| `limits` | `object` | no | — |
+| `warnings` | `array` | no | Returned on save when an allowed subscription provider has no selected accounts; ignored on input. |
+
+### `PolicyView`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `models` | `array` | no | — |
+| `accounts` | `object \| null` | no | — |
+| `mcp_tools` | `array` | no | — |
+
+### `IssueKeyRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `policy` | `string` | yes | Target policy name. |
+| `name` | `string` | yes | Client key name within the policy. |
+| `description` | `string` | no | Optional human-readable description. |
+| `ttl_secs` | `integer \| null` | no | Optional lifetime in seconds (`null` or omitted means no expiry). |
+
+### `IssueKeyResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `status` | `string` | yes | — Allowed: `created`, `exists`. |
+| `client_id` | `string` | yes | — |
+| `policy` | `string` | yes | — |
+| `description` | `string` | no | — |
+| `vault_path` | `string` | yes | — |
+| `disabled` | `boolean` | no | — |
+| `expires_at` | `string \| null` | no | — |
+
+### `RotateKeyRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `grace_secs` | `integer` | no | Seconds the previous key remains valid (`0` invalidates it immediately). |
+
+### `RevokeKeyResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `status` | `string` | yes | — Allowed: `revoked`, `already_revoked`, `absent`. |
+| `revoked` | `string` | yes | Client ID (`<policy>/<name>`). |
+
+### `ClientKeyRecord`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `client_id` | `string` | yes | — |
+| `policy` | `string` | yes | — |
+| `description` | `string` | no | — |
+| `vault_path` | `string` | yes | — |
+| `disabled` | `boolean` | yes | — |
+| `created_at` | `string` | no | — |
+| `rotated_at` | `string \| null` | no | — |
+| `expires_at` | `string \| null` | no | — |
+| `usage` | `object` | no | — |
+
+### `AddAccountRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `kind` | `string` | yes | — Allowed: `opencode-go`, `anthropic`, `openai`, `vercel`, `mistral`, `openai-compatible`. |
+| `name` | `string` | no | Required for provider account kinds. |
+| `label` | `string` | no | Optional label for pool account kinds. |
+| `api_key` | `string` | no | API key stored in OpenBao (omit when `no_auth` is `true`). |
+| `base_url` | `string` | no | Required for `openai-compatible`; overrides default URL for other provider kinds. |
+| `no_auth` | `boolean` | no | — |
+| `enabled` | `boolean` | no | — |
+| `headers` | `object` | no | — |
+
+### `ImportAccountRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `provider` | `string` | yes | — Allowed: `codex`, `claude`, `opencode-go`. |
+| `data` | `object` | yes | Credential JSON exported from the local CLI or `{ "api_key": "..." }` for `opencode-go`. |
+| `label` | `string \| null` | no | — |
+
+### `PriorityRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `priority` | `integer \| string` | yes | Signed 64-bit integer priority (string accepted to preserve 64-bit precision in JavaScript). |
+
+### `StartLoginRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `device` | `boolean` | no | Codex only; `true` uses device code flow, `false` uses browser PKCE flow. |
+
+### `CompleteLoginRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `code` | `string` | yes | Pasted callback URL or `CODE#STATE` authorization code. |
+
+### `ProviderKeyRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `api_key` | `string` | yes | — |
+
+### `UpdateProviderRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `kind` | `string` | yes | — Allowed: `anthropic`, `openai`, `vercel`, `mistral`, `openai-compatible`. |
+| `enabled` | `boolean \| null` | no | — |
+| `base_url` | `string \| null` | no | — |
+| `no_auth` | `boolean` | no | — |
+| `headers` | `object` | no | — |
+
+### `McpServerInput`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | no | Required on `POST /admin/mcp/servers`; taken from path on `PUT`. |
+| `url` | `string` | yes | — |
+| `description` | `string` | no | — |
+| `headers` | `object` | no | — |
+| `timeout_secs` | `integer \| null` | no | — |
+| `auth` | `string` | no | — Allowed: `headers`, `oauth`. |
+| `oauth` | `object` | no | — |
+
+### `McpSecretRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `fields` | `object` | yes | Map of secret field names to values (`null` removes the field). |
+
+### `ReloadResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `policies` | `integer` | no | — |
+| `keys` | `integer` | no | — |
+| `accounts` | `integer` | no | — |
+| `providers` | `integer` | no | — |
+| `mcp_servers` | `integer` | no | — |
+
+### `StatusResponse`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `vault_ok` | `boolean` | no | — |
+| `sqlite_ok` | `boolean` | no | — |
+| `vault_mount` | `string` | no | — |
+| `vault_prefix` | `string` | no | — |
+| `unloaded_policies` | `array` | no | — |
+| `unsaved_credentials` | `integer` | no | — |
+| `dashboard_url` | `string \| null` | no | — |
 

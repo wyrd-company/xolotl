@@ -9,26 +9,31 @@
     {
       "rank": 1,
       "source": "Built-in defaults",
-      "description": "Every section and optional field starts with its compiled default in src/config.rs."
+      "description": "Every section and optional field starts with its compiled default in `src/config.rs`."
     },
     {
       "rank": 2,
       "source": "TOML configuration file",
-      "description": "Loaded from the path given by --config / -c or XOLOTL_CONFIG. Unknown keys fail validation."
+      "description": "Loaded from the path chosen by `--config` / `-c` (highest file-path precedence), falling back to `XOLOTL_CONFIG` when the flag is omitted. Unknown keys fail validation."
     },
     {
       "rank": 3,
       "source": "Environment variables",
-      "description": "Non-empty environment variables listed in x-env override the corresponding TOML fields."
+      "description": "Non-empty environment variables listed in `x-env` override the corresponding TOML fields (`RUST_LOG` overrides `telemetry.log_filter`)."
     },
     {
       "rank": 4,
+      "source": "CLI flags",
+      "description": "Explicit command-line flags (such as `--config` / `-c`, `--url`, `--token`, and `--json`) take precedence over their corresponding environment variables."
+    },
+    {
+      "rank": 5,
       "source": "OpenBao secrets",
       "description": "Secrets under `<vault.mount>/<vault.prefix>/` hold credentials and override inline header/credential fields where documented."
     }
   ],
   "x-env": [
-    { "name": "XOLOTL_CONFIG", "target": "CLI --config / -c", "description": "Path to the TOML configuration file." },
+    { "name": "XOLOTL_CONFIG", "target": "CLI --config / -c (fallback)", "description": "Fallback path to the TOML configuration file when `--config` / `-c` is not passed." },
     { "name": "XOLOTL_LISTEN", "target": "server.listen", "description": "Main HTTP listener socket address." },
     { "name": "XOLOTL_DATABASE", "target": "database.path", "description": "Path to the SQLite runtime database file." },
     { "name": "BAO_ADDR", "aliases": ["VAULT_ADDR"], "target": "vault.address", "description": "OpenBao or Vault server base URL." },
@@ -38,6 +43,7 @@
     { "name": "XOLOTL_VAULT_SECRET_ID", "target": "vault.approle.secret_id", "description": "AppRole secret ID for OpenBao login." },
     { "name": "OTEL_EXPORTER_OTLP_ENDPOINT", "target": "telemetry.otlp_endpoint", "description": "OTLP/HTTP base endpoint for traces, metrics, and logs." },
     { "name": "XOLOTL_LOG_FORMAT", "target": "telemetry.log_format", "description": "Stdout log format (pretty or json)." },
+    { "name": "RUST_LOG", "target": "telemetry.log_filter", "description": "Tracing filter directive checked before falling back to `telemetry.log_filter` (or `warn` for CLI subcommands)." },
     { "name": "XOLOTL_CLICKHOUSE_URL", "target": "export.clickhouse.url", "description": "ClickHouse HTTP endpoint; enables [export.clickhouse] with defaults when omitted from the file." },
     { "name": "XOLOTL_NATS_URL", "target": "export.nats.url", "description": "NATS server URL list; enables [export.nats] with defaults when omitted from the file." }
   ],
@@ -232,7 +238,8 @@
         "log_filter": {
           "type": "string",
           "default": "info",
-          "description": "RUST_LOG-style tracing filter directive."
+          "x-env": "RUST_LOG",
+          "description": "RUST_LOG-style tracing filter directive (overridden by the `RUST_LOG` environment variable when set)."
         },
         "metrics_interval_secs": {
           "type": "integer",

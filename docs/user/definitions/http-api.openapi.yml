@@ -20,6 +20,529 @@ components:
       in: cookie
       name: xolotl_session
       description: Web UI OIDC session cookie paired with the `x-csrf-token` request header (admin API only).
+  schemas:
+    AdminError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [type, message]
+          properties:
+            type:
+              type: string
+              description: Error category derived from HTTP status (for example `invalid_request_error`, `authentication_error`, `permission_error`, `not_found_error`, `rate_limit_error`, `api_error`).
+            message:
+              type: string
+              description: Human-readable error message.
+    ManagementError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: CLIProxyAPI-compatible error string.
+    JsonObject:
+      type: object
+      additionalProperties: true
+      description: JSON object payload matching the upstream or endpoint-specific wire schema.
+    JsonArray:
+      type: array
+      items:
+        type: object
+        additionalProperties: true
+      description: JSON array of result objects.
+    ModelsListResponse:
+      type: object
+      required: [data]
+      properties:
+        object:
+          type: string
+          description: Always `list` on OpenAI-format responses.
+        data:
+          type: array
+          items:
+            type: object
+            required: [id]
+            properties:
+              id:
+                type: string
+              object:
+                type: string
+              owned_by:
+                type: string
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+          description: Model name or alias exposed by the caller's policy.
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        stream:
+          type: boolean
+    AnthropicMessageRequest:
+      type: object
+      required: [model, max_tokens, messages]
+      properties:
+        model:
+          type: string
+        max_tokens:
+          type: integer
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        stream:
+          type: boolean
+    TokenCountResponse:
+      type: object
+      required: [input_tokens]
+      properties:
+        input_tokens:
+          type: integer
+        estimated:
+          type: boolean
+          description: Present and `true` when computed locally for a translated target.
+    ResponsesRequest:
+      type: object
+      required: [model]
+      properties:
+        model:
+          type: string
+        input:
+          description: String or array of response input items.
+        stream:
+          type: boolean
+    McpJsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc:
+          type: string
+          enum: ['2.0']
+        id:
+          description: Request identifier (string or integer).
+        method:
+          type: string
+          description: MCP JSON-RPC method such as `tools/list` or `tools/call`.
+        params:
+          type: object
+          additionalProperties: true
+    McpJsonRpcResponse:
+      type: object
+      required: [jsonrpc]
+      properties:
+        jsonrpc:
+          type: string
+          enum: ['2.0']
+        id:
+          description: Matching request identifier.
+        result:
+          type: object
+          additionalProperties: true
+        error:
+          type: object
+          properties:
+            code:
+              type: integer
+            message:
+              type: string
+    AuthFilesResponse:
+      type: object
+      required: [observed_at, files]
+      properties:
+        observed_at:
+          type: string
+          format: date-time
+        files:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    ApiCallRequest:
+      type: object
+      required: [auth_index, method, url]
+      properties:
+        auth_index:
+          type: string
+          description: Account `auth_index` returned by `GET /v0/management/auth-files`.
+        method:
+          type: string
+          description: HTTP method (`GET` or `POST`).
+        url:
+          type: string
+          format: uri
+          description: Allowed provider usage or Codex credit-redemption URL.
+        header:
+          type: object
+          additionalProperties:
+            type: string
+        data:
+          type: string
+          description: Optional request body string.
+    ApiCallResponse:
+      type: object
+      required: [status_code, body]
+      properties:
+        status_code:
+          type: integer
+        header:
+          type: object
+          additionalProperties: true
+        body:
+          type: string
+    ResetQuotaRequest:
+      type: object
+      required: [auth_index]
+      properties:
+        auth_index:
+          type: string
+          description: Account `auth_index` whose cooldown and last error should be cleared.
+    SessionStatus:
+      type: object
+      required: [authenticated]
+      properties:
+        authenticated:
+          type: boolean
+        oidc_enabled:
+          type: boolean
+        user:
+          type: [string, 'null']
+        csrf_token:
+          type: [string, 'null']
+    Policy:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        providers:
+          type: array
+          items:
+            type: string
+        accounts:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        rules:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        models:
+          type: object
+          additionalProperties:
+            type: boolean
+        deny_other_models:
+          type: boolean
+        precedence:
+          type: array
+          items:
+            type: string
+        winners:
+          type: object
+          additionalProperties:
+            type: string
+        aliases:
+          type: object
+          additionalProperties: true
+        renames:
+          type: object
+          additionalProperties:
+            type: string
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [proxy, mcp, egress, management, keys, admin]
+        mcp_servers:
+          type: array
+          items:
+            type: string
+        allow_tools:
+          type: array
+          items:
+            type: string
+        deny_tools:
+          type: array
+          items:
+            type: string
+        key_policies:
+          type: array
+          items:
+            type: string
+        limits:
+          type: object
+          additionalProperties: true
+        warnings:
+          type: array
+          items:
+            type: string
+          description: Returned on save when an allowed subscription provider has no selected accounts; ignored on input.
+    PolicyView:
+      type: object
+      properties:
+        models:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        accounts:
+          type: [object, 'null']
+          additionalProperties: true
+        mcp_tools:
+          type: array
+          items:
+            type: string
+    IssueKeyRequest:
+      type: object
+      required: [policy, name]
+      properties:
+        policy:
+          type: string
+          description: Target policy name.
+        name:
+          type: string
+          description: Client key name within the policy.
+        description:
+          type: string
+          description: Optional human-readable description.
+        ttl_secs:
+          type: [integer, 'null']
+          description: Optional lifetime in seconds (`null` or omitted means no expiry).
+    IssueKeyResponse:
+      type: object
+      required: [status, client_id, policy, vault_path]
+      properties:
+        status:
+          type: string
+          enum: [created, exists]
+        client_id:
+          type: string
+        policy:
+          type: string
+        description:
+          type: string
+        vault_path:
+          type: string
+        disabled:
+          type: boolean
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+    RotateKeyRequest:
+      type: object
+      properties:
+        grace_secs:
+          type: integer
+          default: 0
+          description: Seconds the previous key remains valid (`0` invalidates it immediately).
+    RevokeKeyResponse:
+      type: object
+      required: [status, revoked]
+      properties:
+        status:
+          type: string
+          enum: [revoked, already_revoked, absent]
+        revoked:
+          type: string
+          description: Client ID (`<policy>/<name>`).
+    ClientKeyRecord:
+      type: object
+      required: [client_id, policy, vault_path, disabled]
+      properties:
+        client_id:
+          type: string
+        policy:
+          type: string
+        description:
+          type: string
+        vault_path:
+          type: string
+        disabled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        rotated_at:
+          type: [string, 'null']
+          format: date-time
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+        usage:
+          type: object
+          additionalProperties: true
+    AddAccountRequest:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [opencode-go, anthropic, openai, vercel, mistral, openai-compatible]
+        name:
+          type: string
+          description: Required for provider account kinds.
+        label:
+          type: string
+          description: Optional label for pool account kinds.
+        api_key:
+          type: string
+          description: API key stored in OpenBao (omit when `no_auth` is `true`).
+        base_url:
+          type: string
+          format: uri
+          description: Required for `openai-compatible`; overrides default URL for other provider kinds.
+        no_auth:
+          type: boolean
+        enabled:
+          type: boolean
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+    ImportAccountRequest:
+      type: object
+      required: [provider, data]
+      properties:
+        provider:
+          type: string
+          enum: [codex, claude, opencode-go]
+        data:
+          type: object
+          additionalProperties: true
+          description: 'Credential JSON exported from the local CLI or `{ "api_key": "..." }` for `opencode-go`.'
+        label:
+          type: [string, 'null']
+    PriorityRequest:
+      type: object
+      required: [priority]
+      properties:
+        priority:
+          type: [integer, string]
+          description: Signed 64-bit integer priority (string accepted to preserve 64-bit precision in JavaScript).
+    StartLoginRequest:
+      type: object
+      properties:
+        device:
+          type: boolean
+          default: true
+          description: Codex only; `true` uses device code flow, `false` uses browser PKCE flow.
+    CompleteLoginRequest:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+          description: Pasted callback URL or `CODE#STATE` authorization code.
+    ProviderKeyRequest:
+      type: object
+      required: [api_key]
+      properties:
+        api_key:
+          type: string
+    UpdateProviderRequest:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [anthropic, openai, vercel, mistral, openai-compatible]
+        enabled:
+          type: [boolean, 'null']
+        base_url:
+          type: [string, 'null']
+        no_auth:
+          type: boolean
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+    McpServerInput:
+      type: object
+      required: [url]
+      properties:
+        name:
+          type: string
+          description: Required on `POST /admin/mcp/servers`; taken from path on `PUT`.
+        url:
+          type: string
+          format: uri
+        description:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        timeout_secs:
+          type: [integer, 'null']
+        auth:
+          type: string
+          enum: [headers, oauth]
+        oauth:
+          type: object
+          properties:
+            client_id:
+              type: [string, 'null']
+            registration:
+              type: string
+              enum: [auto, dynamic, client-metadata-document]
+            scopes:
+              type: array
+              items:
+                type: string
+    McpSecretRequest:
+      type: object
+      required: [fields]
+      properties:
+        fields:
+          type: object
+          additionalProperties:
+            type: [string, 'null']
+          description: Map of secret field names to values (`null` removes the field).
+    ReloadResponse:
+      type: object
+      properties:
+        policies:
+          type: integer
+        keys:
+          type: integer
+        accounts:
+          type: integer
+        providers:
+          type: integer
+        mcp_servers:
+          type: integer
+    StatusResponse:
+      type: object
+      properties:
+        vault_ok:
+          type: boolean
+        sqlite_ok:
+          type: boolean
+        vault_mount:
+          type: string
+        vault_prefix:
+          type: string
+        unloaded_policies:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        unsaved_credentials:
+          type: integer
+        dashboard_url:
+          type: [string, 'null']
 tags:
   - name: Health
     description: Unauthenticated liveness and readiness probes.
@@ -42,7 +565,12 @@ paths:
       x-scope: public
       responses:
         '200':
-          description: Process is alive (`text/plain`).
+          description: Process is alive.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ok
   /readyz:
     get:
       tags: [Health]
@@ -51,9 +579,18 @@ paths:
       x-scope: public
       responses:
         '200':
-          description: SQLite and OpenBao are reachable.
+          description: SQLite and OpenBao are reachable (`ready`).
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ready
         '503':
           description: SQLite or OpenBao check failed.
+          content:
+            text/plain:
+              schema:
+                type: string
   /v1/models:
     get:
       tags: [LLM Proxy]
@@ -64,10 +601,22 @@ paths:
       responses:
         '200':
           description: Model catalog filtered to the client key's policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelsListResponse'
         '401':
           description: Missing, invalid, expired, disabled, or revoked key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '403':
           description: Key lacks the `proxy` scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /backend-api/codex/models:
     get:
       tags: [LLM Proxy]
@@ -78,32 +627,81 @@ paths:
       responses:
         '200':
           description: Codex-format model catalog JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
         '401':
           description: Unauthorized client key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '403':
           description: Key lacks the `proxy` scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /v1/messages:
     post:
       tags: [LLM Proxy]
       summary: Anthropic Messages inference
-      description: Serves Anthropic Messages requests natively on Claude/Anthropic/Vercel/OpenCode Go providers or translates them to Responses or Chat Completions.
+      description: Serves Anthropic Messages requests natively on Claude, Anthropic, Vercel, or OpenCode Go providers or translates them to Responses or Chat Completions.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnthropicMessageRequest'
       responses:
         '200':
           description: JSON message response or SSE stream (`text/event-stream`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+            text/event-stream:
+              schema:
+                type: string
         '400':
           description: Invalid request or model cannot be served on this endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '401':
           description: Unauthorized client key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '403':
           description: Missing scope or disallowed target.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '404':
           description: Model name not exposed by policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '429':
           description: All accounts cooling down or policy rate limit exceeded (`Retry-After` set).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '503':
           description: Export spool full or unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /v1/messages/count_tokens:
     post:
       tags: [LLM Proxy]
@@ -111,13 +709,31 @@ paths:
       description: 'Forwards to native Messages providers or returns a local UTF-8 byte estimate (`estimated: true`, `x-xolotl-token-count` header) for translated targets.'
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
       responses:
         '200':
           description: Token count JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenCountResponse'
         '400':
           description: Invalid payload.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '404':
           description: Model not exposed by policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /v1/responses:
     post:
       tags: [LLM Proxy]
@@ -125,15 +741,40 @@ paths:
       description: Serves OpenAI Responses requests natively on Codex, Grok, OpenAI, and Vercel providers or translates them to Chat Completions.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResponsesRequest'
       responses:
         '200':
           description: JSON response or SSE stream (`text/event-stream`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+            text/event-stream:
+              schema:
+                type: string
         '400':
           description: Invalid request or unsupported endpoint for model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '404':
           description: Model not exposed by policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '429':
           description: Pool cooling down or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
     get:
       tags: [LLM Proxy]
       summary: WebSocket upgrade probe (unsupported)
@@ -142,6 +783,10 @@ paths:
       responses:
         '426':
           description: WebSocket transport is not supported; use HTTP POST.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /v1/responses/compact:
     post:
       tags: [LLM Proxy]
@@ -149,11 +794,25 @@ paths:
       description: Native-only compaction endpoint forwarded to Responses providers.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
       responses:
         '200':
           description: Compacted response JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
         '400':
           description: Target does not support native Responses compaction.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /backend-api/codex/responses:
     post:
       tags: [LLM Proxy]
@@ -161,11 +820,28 @@ paths:
       description: Equivalent to `POST /v1/responses` for clients configured with a ChatGPT backend path.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResponsesRequest'
       responses:
         '200':
           description: JSON response or SSE stream.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+            text/event-stream:
+              schema:
+                type: string
         '429':
           description: Pool cooling down or rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
     get:
       tags: [LLM Proxy]
       summary: Codex WebSocket upgrade probe (unsupported)
@@ -174,6 +850,10 @@ paths:
       responses:
         '426':
           description: WebSocket transport is not supported.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /backend-api/codex/responses/compact:
     post:
       tags: [LLM Proxy]
@@ -181,9 +861,19 @@ paths:
       description: Equivalent to `POST /v1/responses/compact`.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
       responses:
         '200':
           description: Compacted response JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /v1/{rest}:
     post:
       tags: [LLM Proxy]
@@ -196,21 +886,47 @@ paths:
           in: path
           required: true
           description: Subpath under `/v1/`, for example `chat/completions` or `embeddings`.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatCompletionRequest'
       responses:
         '200':
           description: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+            text/event-stream:
+              schema:
+                type: string
         '400':
           description: Invalid payload or endpoint not supported by the target.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '404':
           description: Model not exposed by policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '429':
           description: Pool cooling down or policy rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /opencode-go/{rest}:
-    x-methods: [ANY]
     get:
       tags: [Passthroughs]
-      summary: Passthrough to OpenCode Go account pool
-      description: Forwards any HTTP method and subpath to the OpenCode Go subscription pool, replacing client credentials with a pool API key and checking policy provider/model access.
+      summary: Passthrough to OpenCode Go account pool (any HTTP method)
+      description: Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to the OpenCode Go subscription pool, replacing client credentials with a pool API key and checking policy provider/model access.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       parameters:
@@ -218,17 +934,58 @@ paths:
           in: path
           required: true
           description: Upstream path appended to `subscription.endpoints.opencode_go`.
+          schema:
+            type: string
       responses:
         '200':
           description: Upstream response body and status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
         '403':
           description: Policy does not permit `opencode-go` or the JSON body's `model`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+    post:
+      tags: [Passthroughs]
+      summary: POST passthrough to OpenCode Go account pool
+      description: Forwards a POST body to the OpenCode Go subscription pool; if the body is JSON with a `model` field, the policy must allow that model.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: rest
+          in: path
+          required: true
+          description: Upstream path appended to `subscription.endpoints.opencode_go`.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Upstream response body and status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+        '403':
+          description: Policy does not permit `opencode-go` or the JSON body's `model`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /{provider}/{rest}:
-    x-methods: [ANY]
     get:
       tags: [Passthroughs]
-      summary: Passthrough to a named provider account
-      description: Forwards any HTTP method and subpath to a configured or runtime provider account (`vercel`, `mistral`, `anthropic`, `openai`, or `openai-compatible`), injecting the provider's credential.
+      summary: Passthrough to a named provider account (any HTTP method)
+      description: Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to a configured or runtime provider account (`vercel`, `mistral`, `anthropic`, `openai`, or `openai-compatible`), injecting the provider's credential.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       parameters:
@@ -236,17 +993,71 @@ paths:
           in: path
           required: true
           description: Configured or runtime provider account name.
+          schema:
+            type: string
         - name: rest
           in: path
           required: true
           description: Upstream path forwarded to the provider base URL.
+          schema:
+            type: string
       responses:
         '200':
           description: Upstream response body and status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
         '403':
           description: Policy does not permit the provider or the JSON body's `model`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '404':
           description: Unknown provider name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+    post:
+      tags: [Passthroughs]
+      summary: POST passthrough to a named provider account
+      description: Forwards a POST body to a named provider account (for example OCR or batch endpoints), injecting the provider's credential.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: Configured or runtime provider account name.
+          schema:
+            type: string
+        - name: rest
+          in: path
+          required: true
+          description: Upstream path forwarded to the provider base URL.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Upstream response body and status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+        '403':
+          description: Policy does not permit the provider or the JSON body's `model`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /mcp:
     post:
       tags: [MCP Gateway]
@@ -254,15 +1065,37 @@ paths:
       description: Stateless MCP Streamable HTTP endpoint advertising `tools` (`search` and `execute`) scoped to the client key's `mcp_servers`, `allow_tools`, and `deny_tools`. Requests with an unlisted `Origin` header are rejected.
       x-scope: mcp
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpJsonRpcRequest'
       responses:
         '200':
-          description: JSON-RPC MCP response (`application/json`). Unsupported capability probes return JSON-RPC `-32601`.
+          description: JSON-RPC MCP response. Unsupported capability probes return JSON-RPC `-32601`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpJsonRpcResponse'
         '400':
           description: Malformed JSON-RPC request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '401':
           description: 'Missing or invalid client key (`WWW-Authenticate: Bearer`).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '403':
           description: Key lacks the `mcp` scope or `Origin` is not in `mcp.allowed_origins`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /v0/management/auth-files:
     get:
       tags: [Management Hubs]
@@ -272,9 +1105,17 @@ paths:
       security: [{ ClientKeyBearer: [] }]
       responses:
         '200':
-          description: JSON object `{ observed_at, files }`.
+          description: Pool account list and observation timestamp.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthFilesResponse'
         '401':
           description: Missing or unauthorized management key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagementError'
   /v0/management/api-call:
     post:
       tags: [Management Hubs]
@@ -282,13 +1123,31 @@ paths:
       description: Executes an authenticated request against the specified account's provider (usage endpoints and Codex credit redemption) using the account's stored credential.
       x-scope: management
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApiCallRequest'
       responses:
         '200':
           description: Upstream status code, headers, and body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiCallResponse'
         '400':
           description: Unknown account or disallowed target URL.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagementError'
         '401':
           description: Unauthorized management key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagementError'
   /v0/management/reset-quota:
     post:
       tags: [Management Hubs]
@@ -296,11 +1155,25 @@ paths:
       description: Clears the target account's cooldown and last error in Xolotl and schedules a usage refresh; sends nothing to the provider itself.
       x-scope: management
       security: [{ ClientKeyBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetQuotaRequest'
       responses:
         '200':
           description: Cooldown cleared.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
         '401':
           description: Unauthorized management key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagementError'
   /admin/session:
     get:
       tags: [Admin API]
@@ -310,6 +1183,10 @@ paths:
       responses:
         '200':
           description: Session status JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionStatus'
     delete:
       tags: [Admin API]
       summary: Sign out of the web UI
@@ -319,6 +1196,10 @@ paths:
       responses:
         '200':
           description: Session ended.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/session/login:
     get:
       tags: [Admin API]
@@ -334,6 +1215,19 @@ paths:
       summary: Complete web UI OIDC sign-in
       description: Validates state, nonce, ID token signature, and `ui.oidc.admin_group`, then sets the `xolotl_session` cookie.
       x-scope: public
+      parameters:
+        - name: code
+          in: query
+          required: false
+          description: OIDC authorization code.
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: false
+          description: OIDC state parameter.
+          schema:
+            type: string
       responses:
         '303':
           description: Redirect back to `/` (or `/?signin=<reason>` on failure).
@@ -347,6 +1241,12 @@ paths:
       responses:
         '200':
           description: JSON array of policies.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Policy'
   /admin/policies/{name}:
     get:
       tags: [Admin API]
@@ -359,11 +1259,21 @@ paths:
           in: path
           required: true
           description: Policy name.
+          schema:
+            type: string
       responses:
         '200':
           description: Policy JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
         '404':
           description: Policy does not exist or failed to load.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
     put:
       tags: [Admin API]
       summary: Create or replace a policy
@@ -375,11 +1285,27 @@ paths:
           in: path
           required: true
           description: Policy name (must match body `name` if set).
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Policy'
       responses:
         '200':
           description: Saved policy JSON (with optional `warnings` array).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
         '400':
           description: Invalid policy definition.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
     delete:
       tags: [Admin API]
       summary: Delete a policy
@@ -391,11 +1317,21 @@ paths:
           in: path
           required: true
           description: Policy name.
+          schema:
+            type: string
       responses:
         '200':
-          description: Deletion confirmation `{ deleted }`.
+          description: 'Deletion confirmation `{ "deleted": "<name>" }`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
         '400':
           description: Policy still has keys or cannot be deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /admin/policies/{name}/view:
     get:
       tags: [Admin API]
@@ -408,9 +1344,15 @@ paths:
           in: path
           required: true
           description: Policy name.
+          schema:
+            type: string
       responses:
         '200':
           description: Resolved policy view JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyView'
   /admin/policy-preview:
     post:
       tags: [Admin API]
@@ -418,9 +1360,19 @@ paths:
       description: Evaluates a candidate policy payload against the current catalog without persisting it.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Policy'
       responses:
         '200':
           description: Resolved route preview JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyView'
   /admin/catalog:
     get:
       tags: [Admin API]
@@ -431,6 +1383,10 @@ paths:
       responses:
         '200':
           description: JSON map of provider names to model lists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/catalog/routes:
     get:
       tags: [Admin API]
@@ -441,6 +1397,10 @@ paths:
       responses:
         '200':
           description: JSON array of catalog route rows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/catalog/status:
     get:
       tags: [Admin API]
@@ -451,6 +1411,10 @@ paths:
       responses:
         '200':
           description: Discovery status JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/catalog/pricing:
     get:
       tags: [Admin API]
@@ -461,16 +1425,31 @@ paths:
       responses:
         '200':
           description: Pricing refresh status JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/catalog/refresh:
     post:
       tags: [Admin API]
       summary: Refresh model catalog and pricing registry
-      description: Re-discovers models from providers and refreshes the pricing metadata registry.
+      description: Re-discovers models from providers (optionally filtered by `?providers=a,b`) and refreshes the pricing metadata registry.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: providers
+          in: query
+          required: false
+          description: Comma-separated provider names to refresh; omitted refreshes every provider.
+          schema:
+            type: string
       responses:
         '200':
           description: Refresh result JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/keys:
     get:
       tags: [Admin API]
@@ -481,25 +1460,61 @@ paths:
       responses:
         '200':
           description: JSON array of client key records (never includes secret values).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ClientKeyRecord'
     post:
       tags: [Admin API]
       summary: Issue a client key
       description: Idempotently issues a client key into OpenBao at `keys/<policy>/<name>` without returning the secret. Returns 201 `created` for a new key or 200 `exists` for an existing live key.
       x-scope: admin or keys
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueKeyRequest'
       responses:
         '201':
           description: 'Key created (`status: "created"`, includes `vault_path`).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueKeyResponse'
         '200':
           description: 'Live key already exists (`status: "exists"`, no changes made).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueKeyResponse'
         '400':
           description: Invalid key name, missing policy, or invalid `ttl_secs`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '403':
           description: Caller is not allowed to issue keys for this policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '409':
           description: Concurrent modification conflict; retry safely.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '500':
           description: OpenBao write failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /admin/keys/{policy}/{name}:
     delete:
       tags: [Admin API]
@@ -512,17 +1527,33 @@ paths:
           in: path
           required: true
           description: Policy name.
+          schema:
+            type: string
         - name: name
           in: path
           required: true
           description: Client key name.
+          schema:
+            type: string
       responses:
         '200':
           description: Revocation result (`status` is `revoked`, `already_revoked`, or `absent`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeKeyResponse'
         '403':
           description: Caller is not allowed to revoke keys for this policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '500':
           description: OpenBao error; retry to ensure versions are destroyed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /admin/keys/{policy}/{name}/rotate:
     post:
       tags: [Admin API]
@@ -535,13 +1566,27 @@ paths:
           in: path
           required: true
           description: Policy name.
+          schema:
+            type: string
         - name: name
           in: path
           required: true
           description: Client key name.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RotateKeyRequest'
       responses:
         '200':
           description: Updated key metadata JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientKeyRecord'
   /admin/keys/{policy}/{name}/enable:
     post:
       tags: [Admin API]
@@ -554,13 +1599,21 @@ paths:
           in: path
           required: true
           description: Policy name.
+          schema:
+            type: string
         - name: name
           in: path
           required: true
           description: Client key name.
+          schema:
+            type: string
       responses:
         '200':
           description: Key enabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/keys/{policy}/{name}/disable:
     post:
       tags: [Admin API]
@@ -573,13 +1626,21 @@ paths:
           in: path
           required: true
           description: Policy name.
+          schema:
+            type: string
         - name: name
           in: path
           required: true
           description: Client key name.
+          schema:
+            type: string
       responses:
         '200':
           description: Key disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/account-kinds:
     get:
       tags: [Admin API]
@@ -590,6 +1651,10 @@ paths:
       responses:
         '200':
           description: JSON array of account kind descriptors.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/accounts:
     get:
       tags: [Admin API]
@@ -597,20 +1662,46 @@ paths:
       description: Lists pool accounts with optional `?provider=` filter, state, priority, usage windows, and reset credit counts.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: provider
+          in: query
+          required: false
+          description: Filter by subscription provider (`codex`, `claude`, `grok`, `opencode-go`).
+          schema:
+            type: string
+            enum: [codex, claude, grok, opencode-go]
       responses:
         '200':
           description: JSON array of pool accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
     post:
       tags: [Admin API]
       summary: Add an API-key pool or runtime provider account
       description: Creates an OpenCode Go pool account or a runtime provider account (`anthropic`, `openai`, `vercel`, `mistral`, `openai-compatible`) in OpenBao.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddAccountRequest'
       responses:
         '200':
           description: Created account JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
         '400':
           description: Validation error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /admin/accounts/import:
     post:
       tags: [Admin API]
@@ -618,9 +1709,19 @@ paths:
       description: Imports Codex or Claude CLI login JSON into OpenBao and triggers model discovery.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportAccountRequest'
       responses:
         '200':
           description: Imported account and discovery outcome JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}:
     delete:
       tags: [Admin API]
@@ -633,9 +1734,15 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Account removed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}/enable:
     post:
       tags: [Admin API]
@@ -648,9 +1755,15 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Account enabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}/disable:
     post:
       tags: [Admin API]
@@ -663,9 +1776,15 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Account disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}/reset:
     post:
       tags: [Admin API]
@@ -678,9 +1797,15 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Account reset result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}/priority:
     post:
       tags: [Admin API]
@@ -693,9 +1818,21 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PriorityRequest'
       responses:
         '200':
           description: Updated priority confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}/usage:
     post:
       tags: [Admin API]
@@ -708,9 +1845,15 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Usage snapshot JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}/key:
     post:
       tags: [Admin API]
@@ -723,9 +1866,21 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProviderKeyRequest'
       responses:
         '200':
           description: Key replacement and discovery result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/accounts/{id}/models:
     post:
       tags: [Admin API]
@@ -738,9 +1893,15 @@ paths:
           in: path
           required: true
           description: Pool account ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Provider discovery result JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/auth/{provider}/start:
     post:
       tags: [Admin API]
@@ -753,9 +1914,22 @@ paths:
           in: path
           required: true
           description: Subscription provider (`codex`, `claude`, or `grok`).
+          schema:
+            type: string
+            enum: [codex, claude, grok]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartLoginRequest'
       responses:
         '200':
           description: Login flow details JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/auth/flows/{id}:
     get:
       tags: [Admin API]
@@ -768,9 +1942,15 @@ paths:
           in: path
           required: true
           description: Login flow ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Flow state JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/auth/flows/{id}/complete:
     post:
       tags: [Admin API]
@@ -783,9 +1963,21 @@ paths:
           in: path
           required: true
           description: Login flow ID.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteLoginRequest'
       responses:
         '200':
           description: Saved account JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/providers:
     get:
       tags: [Admin API]
@@ -796,6 +1988,10 @@ paths:
       responses:
         '200':
           description: JSON array of provider accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/providers/{name}:
     put:
       tags: [Admin API]
@@ -808,9 +2004,21 @@ paths:
           in: path
           required: true
           description: Provider account name.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProviderRequest'
       responses:
         '200':
           description: Updated provider JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
     delete:
       tags: [Admin API]
       summary: Remove a runtime provider account
@@ -822,9 +2030,15 @@ paths:
           in: path
           required: true
           description: Provider account name.
+          schema:
+            type: string
       responses:
         '200':
           description: Provider removed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/providers/{name}/key:
     post:
       tags: [Admin API]
@@ -837,9 +2051,21 @@ paths:
           in: path
           required: true
           description: Provider account name.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProviderKeyRequest'
       responses:
         '200':
           description: Key save and discovery outcome JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/usage:
     get:
       tags: [Admin API]
@@ -847,19 +2073,81 @@ paths:
       description: Aggregates requests, errors, and tokens from the request log grouped by `client`, `account`, `provider`, or `model` with optional `since_secs` and exact-match filters.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: group_by
+          in: query
+          required: false
+          description: Grouping dimension (`client`, `account`, `provider`, or `model`).
+          schema:
+            type: string
+            enum: [client, account, provider, model]
+            default: client
+        - name: since_secs
+          in: query
+          required: false
+          description: Look-back duration in seconds (default 86400).
+          schema:
+            type: integer
+            default: 86400
+        - name: client
+          in: query
+          required: false
+          description: Exact client filter (empty string matches bootstrap admin requests).
+          schema:
+            type: string
+        - name: account
+          in: query
+          required: false
+          description: Exact account filter (empty string matches gateway requests).
+          schema:
+            type: string
+        - name: provider
+          in: query
+          required: false
+          description: Exact provider filter.
+          schema:
+            type: string
+        - name: model
+          in: query
+          required: false
+          description: Exact model filter.
+          schema:
+            type: string
       responses:
         '200':
           description: JSON array of usage rows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/sessions:
     get:
       tags: [Admin API]
       summary: List recent LLM sessions
-      description: Returns the 100 most recent tracked conversations with context size, cache hit ratio, and context-lock state.
+      description: Returns the most recent tracked conversations with context size, cache hit ratio, and context-lock state.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: client
+          in: query
+          required: false
+          description: Optional client filter.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum sessions returned (default 100).
+          schema:
+            type: integer
+            default: 100
       responses:
         '200':
           description: JSON array of session summaries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/tools:
     get:
       tags: [Admin API]
@@ -867,9 +2155,20 @@ paths:
       description: Returns counts of tool calls observed in LLM responses, optionally filtered by client.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: client
+          in: query
+          required: false
+          description: Optional client filter.
+          schema:
+            type: string
       responses:
         '200':
           description: JSON array of tool call counts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/mcp/servers:
     get:
       tags: [Admin API]
@@ -880,15 +2179,29 @@ paths:
       responses:
         '200':
           description: JSON array of MCP server summaries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
     post:
       tags: [Admin API]
       summary: Create a runtime MCP server
       description: Saves a new runtime MCP server definition in OpenBao.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpServerInput'
       responses:
         '200':
           description: Saved MCP server JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/servers/{name}:
     put:
       tags: [Admin API]
@@ -901,9 +2214,21 @@ paths:
           in: path
           required: true
           description: MCP server name.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpServerInput'
       responses:
         '200':
           description: Updated MCP server JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
     delete:
       tags: [Admin API]
       summary: Delete a runtime MCP server
@@ -915,9 +2240,15 @@ paths:
           in: path
           required: true
           description: MCP server name.
+          schema:
+            type: string
       responses:
         '200':
           description: MCP server removed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/servers/{name}/tools:
     get:
       tags: [Admin API]
@@ -930,9 +2261,15 @@ paths:
           in: path
           required: true
           description: MCP server name.
+          schema:
+            type: string
       responses:
         '200':
           description: JSON array of MCP tool definitions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/mcp/servers/{name}/refresh:
     post:
       tags: [Admin API]
@@ -945,9 +2282,15 @@ paths:
           in: path
           required: true
           description: MCP server name.
+          schema:
+            type: string
       responses:
         '200':
           description: Refresh outcome JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/servers/{name}/secret:
     put:
       tags: [Admin API]
@@ -960,9 +2303,21 @@ paths:
           in: path
           required: true
           description: MCP server name.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpSecretRequest'
       responses:
         '200':
           description: Updated secret field status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/servers/{name}/oauth:
     delete:
       tags: [Admin API]
@@ -975,9 +2330,15 @@ paths:
           in: path
           required: true
           description: MCP server name.
+          schema:
+            type: string
       responses:
         '200':
           description: OAuth tokens removed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/servers/{name}/oauth/start:
     post:
       tags: [Admin API]
@@ -990,9 +2351,15 @@ paths:
           in: path
           required: true
           description: MCP server name.
+          schema:
+            type: string
       responses:
         '200':
           description: Flow ID and authorization URL JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/oauth/flows/{id}:
     get:
       tags: [Admin API]
@@ -1005,9 +2372,15 @@ paths:
           in: path
           required: true
           description: OAuth flow ID.
+          schema:
+            type: string
       responses:
         '200':
           description: Flow state JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/oauth/flows/{id}/complete:
     post:
       tags: [Admin API]
@@ -1020,18 +2393,47 @@ paths:
           in: path
           required: true
           description: OAuth flow ID.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteLoginRequest'
       responses:
         '200':
           description: OAuth login completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/oauth/callback:
     get:
       tags: [Admin API]
       summary: Browser OAuth callback for MCP logins
       description: Public endpoint where upstream OAuth authorization servers redirect browsers when `server.public_url` is set.
       x-scope: public
+      parameters:
+        - name: code
+          in: query
+          required: false
+          description: Authorization code returned by the upstream authorization server.
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: false
+          description: OAuth state parameter.
+          schema:
+            type: string
       responses:
         '200':
           description: HTML completion page.
+          content:
+            text/html:
+              schema:
+                type: string
   /admin/mcp/oauth/client-metadata.json:
     get:
       tags: [Admin API]
@@ -1041,6 +2443,10 @@ paths:
       responses:
         '200':
           description: OAuth client metadata JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/refresh:
     post:
       tags: [Admin API]
@@ -1051,6 +2457,10 @@ paths:
       responses:
         '200':
           description: Per-server refresh outcomes JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /admin/mcp/usage:
     get:
       tags: [Admin API]
@@ -1058,9 +2468,29 @@ paths:
       description: Aggregates MCP tool call counts, errors, and average latency grouped by `server`, `tool`, or `client`.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: group_by
+          in: query
+          required: false
+          description: Grouping dimension (`server`, `tool`, or `client`).
+          schema:
+            type: string
+            enum: [server, tool, client]
+            default: server
+        - name: since_secs
+          in: query
+          required: false
+          description: Look-back duration in seconds (default 86400).
+          schema:
+            type: integer
+            default: 86400
       responses:
         '200':
           description: JSON array of MCP usage rows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/mcp/calls:
     get:
       tags: [Admin API]
@@ -1071,6 +2501,10 @@ paths:
       responses:
         '200':
           description: JSON array of recent tool call entries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonArray'
   /admin/reload:
     post:
       tags: [Admin API]
@@ -1081,6 +2515,10 @@ paths:
       responses:
         '200':
           description: Reloaded counts JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReloadResponse'
   /admin/status:
     get:
       tags: [Admin API]
@@ -1091,3 +2529,7 @@ paths:
       responses:
         '200':
           description: Deployment status JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
