@@ -39,7 +39,7 @@ pub(super) fn record(endpoint: &str, status: u16) -> RequestRecord {
 pub(super) fn finished<'a>(record: &'a RequestRecord, tools: &'a [String], sse: bool) -> Finished<'a> {
     Finished {
         record,
-        started_at: DateTime::parse_from_rfc3339("2026-11-07T10:00:00.250Z").unwrap().with_timezone(&Utc),
+        started_at: "2026-11-07T10:00:00.250Z".parse().unwrap(),
         session_key: "abc",
         session_source: "claude-code",
         account_kind: "claude",
@@ -173,6 +173,17 @@ fn a_body_that_is_not_utf8_is_kept_in_base64() {
     let (text, encoding) = encode_body(binary.clone());
     assert_eq!(encoding, BASE64);
     assert_eq!(decoded(&json!(text), &json!(encoding)), binary);
+}
+
+#[test]
+fn existing_export_timestamps_round_trip_at_millisecond_precision() {
+    let stored = json!({"started_at": "2026-11-07 10:00:00.250", "finished_at": "2026-11-07 10:00:02.000"});
+    let row: Exchange = serde_json::from_value(stored.clone()).unwrap();
+    let serialized = serde_json::to_value(row).unwrap();
+    assert_eq!(serialized["started_at"], stored["started_at"]);
+    assert_eq!(serialized["finished_at"], stored["finished_at"]);
+    assert_eq!(timestamp("2026-11-07T02:00:00.250987654-08:00".parse().unwrap()), stored["started_at"].as_str().unwrap());
+    assert_eq!(timestamp("2026-11-07T10:00:02+00:00".parse().unwrap()), stored["finished_at"].as_str().unwrap());
 }
 
 #[tokio::test]
@@ -601,7 +612,7 @@ async fn inserts_into_a_real_clickhouse() {
     let dir = tempfile::tempdir().unwrap();
     let request = bytes_of(&json!({"model": "m", "messages": [{"role": "user", "content": "héllo"}]}));
     let binary: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 256) as u8).collect();
-    let started_at = Utc::now();
+    let started_at = Timestamp::now();
     {
         let exporter =
             Exporter::new(dir.path(), 1 << 32, vec![clickhouse::start(ch.clone(), user.clone(), password.clone()).unwrap()]).unwrap();

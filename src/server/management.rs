@@ -67,9 +67,9 @@ async fn auth_files(State(state): State<AppState>, headers: HeaderMap) -> Respon
                 e.insert("email".into(), json!(email));
             }
             if let Some(until) = r.cooldown_until.filter(|u| *u > t)
-                && let Some(ts) = chrono::DateTime::from_timestamp(until, 0)
+                && let Ok(ts) = jiff::Timestamp::from_second(until)
             {
-                e.insert("next_retry_after".into(), json!(ts.to_rfc3339()));
+                e.insert("next_retry_after".into(), json!(crate::timestamps::rfc3339_with_offset(ts)));
             }
             if r.provider == "codex" {
                 let mut tok = Map::new();
@@ -86,7 +86,7 @@ async fn auth_files(State(state): State<AppState>, headers: HeaderMap) -> Respon
         })
         .collect();
     files.sort_by_key(|f| f["name"].as_str().unwrap_or("").to_lowercase());
-    let observed = chrono::Utc::now().to_rfc3339();
+    let observed = crate::timestamps::rfc3339_with_offset(jiff::Timestamp::now());
     Json(json!({"observed_at": observed, "files": files})).into_response()
 }
 

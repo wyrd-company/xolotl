@@ -1573,21 +1573,26 @@ impl Idp {
         Idp { issuer, key }
     }
 
+    fn claims(&self, nonce: &str, groups: &[&str]) -> openidconnect::IdTokenClaims<session::Groups, openidconnect::core::CoreGenderClaim> {
+        let now = crate::db::now();
+        serde_json::from_value(json!({
+            "iss": self.issuer,
+            "aud": ["xolotl"],
+            "exp": now + 5 * 60,
+            "iat": now,
+            "sub": "u-1",
+            "preferred_username": "operator",
+            "groups": groups,
+            "nonce": nonce,
+        }))
+        .unwrap()
+    }
+
     fn id_token(&self, nonce: &str, groups: &[&str]) -> String {
+        use openidconnect::IdToken;
         use openidconnect::core::{CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm};
-        use openidconnect::{Audience, EndUserUsername, IdToken, IdTokenClaims, IssuerUrl, Nonce, StandardClaims, SubjectIdentifier};
-        let now = chrono::Utc::now();
-        let claims = IdTokenClaims::new(
-            IssuerUrl::new(self.issuer.clone()).unwrap(),
-            vec![Audience::new("xolotl".into())],
-            now + chrono::Duration::minutes(5),
-            now,
-            StandardClaims::new(SubjectIdentifier::new("u-1".into())).set_preferred_username(Some(EndUserUsername::new("operator".into()))),
-            session::Groups { groups: groups.iter().map(|g| g.to_string()).collect() },
-        )
-        .set_nonce(Some(Nonce::new(nonce.into())));
         IdToken::<_, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, _>::new(
-            claims,
+            self.claims(nonce, groups),
             &self.key,
             CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
             None,
@@ -1710,20 +1715,10 @@ async fn ui_sign_in_with_oidc_refusals() {
     // Signed with the client secret instead of the provider's key.
     let (state, pending) = idp
         .start_with(&h, |nonce| {
+            use openidconnect::IdToken;
             use openidconnect::core::{CoreGenderClaim, CoreHmacKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm};
-            use openidconnect::{Audience, IdToken, IdTokenClaims, IssuerUrl, Nonce, StandardClaims, SubjectIdentifier};
-            let now = chrono::Utc::now();
-            let claims = IdTokenClaims::new(
-                IssuerUrl::new(idp.issuer.clone()).unwrap(),
-                vec![Audience::new("xolotl".into())],
-                now + chrono::Duration::minutes(5),
-                now,
-                StandardClaims::new(SubjectIdentifier::new("u-1".into())),
-                session::Groups { groups: vec!["admins".into()] },
-            )
-            .set_nonce(Some(Nonce::new(nonce.into())));
             IdToken::<_, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, _>::new(
-                claims,
+                idp.claims(nonce, &["admins"]),
                 &CoreHmacKey::new("shh"),
                 CoreJwsSigningAlgorithm::HmacSha256,
                 None,

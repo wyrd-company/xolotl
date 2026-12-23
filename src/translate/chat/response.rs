@@ -102,7 +102,7 @@ pub fn encode_response(r: &Response, info: &ClientInfo) -> Value {
     json!({
         "id": new_id("chatcmpl-"),
         "object": "chat.completion",
-        "created": chrono::Utc::now().timestamp(),
+        "created": crate::db::now(),
         "model": info.model,
         "choices": [{"index": 0, "message": message, "finish_reason": stop_str(r.stop)}],
         "usage": usage_json(&r.usage),
@@ -231,7 +231,7 @@ pub struct StreamEncoder {
 
 impl StreamEncoder {
     pub fn new(info: ClientInfo) -> Self {
-        Self { info, id: new_id("chatcmpl-"), created: chrono::Utc::now().timestamp(), started: false, open: None, tools: 0 }
+        Self { info, id: new_id("chatcmpl-"), created: crate::db::now(), started: false, open: None, tools: 0 }
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>) -> String {

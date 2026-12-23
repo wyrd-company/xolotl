@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use http::HeaderMap;
+use jiff::Timestamp;
 use opentelemetry::{KeyValue, metrics::Counter};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -55,7 +55,7 @@ pub struct Forwarded {
     /// when neither answered.
     pub status: u16,
     /// From the guard: the UTC start, and the time to the end of forwarding.
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub latency_ms: u64,
     pub trace_id: String,
     /// What the bodies were, besides their bytes, which the sink spooled:
@@ -179,7 +179,7 @@ struct Terminal {
     error: Option<String>,
     relayed: [u64; 2],
     queued: [u64; 2],
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     latency_ms: u64,
 }
 
@@ -203,7 +203,7 @@ struct Guard {
     writer: Writer,
     waiting: Arc<AtomicUsize>,
     overflow: AtomicBool,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     started: Instant,
     state: Mutex<GuardState>,
 }
@@ -232,7 +232,7 @@ impl Tap {
             writer,
             waiting,
             overflow: AtomicBool::new(false),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             started: Instant::now(),
             state: Mutex::new(GuardState::default()),
         };
@@ -954,7 +954,7 @@ mod tests {
             };
             let (request, response) = (body(Direction::Request, cut_request), body(Direction::Response, !cut_request));
             let relayed = [if cut_request { 10 } else { 2 }, if cut_request { 2 } else { 10 }];
-            let terminal = Terminal { status: 200, error: None, relayed, queued: relayed, started_at: Utc::now(), latency_ms: 0 };
+            let terminal = Terminal { status: 200, error: None, relayed, queued: relayed, started_at: Timestamp::now(), latency_ms: 0 };
             let admission = Admission { client_id: "c".into(), host: "h.example".into(), path: "/p".into(), trace_id: String::new() };
             let (row, cut) = forwarded(admission, [request, response], [None, Some("gzip".into())], &terminal);
             assert!(cut, "cut request: {cut_request}");
@@ -1167,8 +1167,14 @@ mod tests {
             }
             let mut relayed = queued;
             relayed[direction as usize] += u64::from(frame_lost);
-            let terminal =
-                Terminal { status, error: forwarding_error.map(str::to_owned), relayed, queued, started_at: Utc::now(), latency_ms: 0 };
+            let terminal = Terminal {
+                status,
+                error: forwarding_error.map(str::to_owned),
+                relayed,
+                queued,
+                started_at: Timestamp::now(),
+                latency_ms: 0,
+            };
             let admission =
                 Admission { client_id: "c".into(), host: "h.example".into(), path: MODEL_PATHS[1].into(), trace_id: String::new() };
             let mut codings = [None, None];

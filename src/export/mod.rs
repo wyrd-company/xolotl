@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use jiff::{SignedDuration, Timestamp};
 use opentelemetry::KeyValue;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -239,7 +239,7 @@ impl Drop for InFlight {
 /// What a finished request adds to its capture.
 pub struct Finished<'a> {
     pub record: &'a RequestRecord,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     /// Empty for a request without a session.
     pub session_key: &'a str,
     pub session_source: &'a str,
@@ -320,7 +320,7 @@ impl Capture {
     /// The row of a finished attempt, without its bodies.
     fn row(&self, f: &Finished<'_>) -> Exchange {
         let r = f.record;
-        let finished = f.started_at + chrono::Duration::milliseconds(r.latency_ms);
+        let finished = f.started_at + SignedDuration::from_millis(r.latency_ms);
         Exchange {
             started_at: timestamp(f.started_at),
             finished_at: timestamp(finished),
@@ -409,8 +409,8 @@ fn error_text(kind: &str, message: &str) -> String {
     truncate(format!("{kind}: {message}"), MAX_ERROR_BYTES).0
 }
 
-fn timestamp(t: DateTime<Utc>) -> String {
-    t.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+fn timestamp(t: Timestamp) -> String {
+    t.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string()
 }
 
 fn stop_reason(s: ir::StopReason) -> &'static str {
@@ -824,7 +824,7 @@ impl Exporter {
             source: "gateway".into(),
             client_id: client_id.to_string(),
             endpoint: endpoint.to_string(),
-            started_at: timestamp(Utc::now()),
+            started_at: timestamp(Timestamp::now()),
             trace_id: crate::telemetry::current_trace_id().unwrap_or_default(),
             host: String::new(),
         };
@@ -907,7 +907,7 @@ impl CaptureSink for Exporter {
             source: "forward".into(),
             client_id: client_id.to_string(),
             endpoint: path.to_string(),
-            started_at: timestamp(Utc::now()),
+            started_at: timestamp(Timestamp::now()),
             trace_id: trace_id.to_string(),
             host: host.to_string(),
         };
@@ -951,7 +951,7 @@ fn forwarded_record(f: Forwarded) -> FinishedRecord {
     let usage = if f.observed.complete { f.observed.usage } else { TokenUsage::default() };
     let session_source = if f.observed.session_key.is_some() { SESSION_SOURCE } else { "" };
     let model = f.observed.model.unwrap_or_default();
-    let finished = f.started_at + chrono::Duration::milliseconds(f.latency_ms as i64);
+    let finished = f.started_at + SignedDuration::from_millis(f.latency_ms as i64);
     let row = Exchange {
         started_at: timestamp(f.started_at),
         finished_at: timestamp(finished),
