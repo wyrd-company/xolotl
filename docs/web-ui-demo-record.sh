@@ -62,9 +62,9 @@ click link 'Accounts'
 browser wait --text 'Team subscription'
 pause 1.8
 
-# 3. Create a policy
+# 3. Create a policy (wait for Policies redirect to #/policies/devcontainer before clicking New policy)
 click link 'Policies'
-browser wait --text 'New policy'
+browser wait --fn 'window.location.hash.startsWith("#/policies/") && window.location.hash !== "#/policies/" && document.querySelector("a[href=\"#/policies/+new\"]") !== null'
 click link 'New policy'
 browser wait '#p-name:enabled'
 browser find label Name fill build-agents --exact
