@@ -61,7 +61,7 @@ Each provider has its own path: `/claude`, `/codex`, `/grok`, `/opencode-go`, an
 - **Names belong to that provider.** Stage 2 above doesn't apply, because nothing else competes for a name. An alias works if it has a target on this provider, and uses only those targets.
 - **Nothing is translated.** The provider gets the request in the format the client sent.
 
-Policies, rate limits, sessions, context locks and failover between a provider's accounts work the same as on the shared URL. A model the policy refuses gets a `403`.
+Policies, rate limits, sessions, context locks and failover between a provider's accounts work the same as on the shared URL. Another provider's model gets a `404`, and one the policy refuses gets a `403`.
 
 ## Why excluding a model keeps active sessions running
 

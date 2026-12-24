@@ -1061,7 +1061,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '404':
-          description: Unknown provider name, or `claude`, `codex` or `grok` does not serve the path.
+          description: Unknown provider name, a `model` of another provider, or a path that `claude`, `codex` or `grok` does not serve.
           content:
             application/json:
               schema:
@@ -1108,7 +1108,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '404':
-          description: Unknown provider name, or `claude`, `codex` or `grok` does not serve the path.
+          description: Unknown provider name, a `model` of another provider, or a path that `claude`, `codex` or `grok` does not serve.
           content:
             application/json:
               schema:

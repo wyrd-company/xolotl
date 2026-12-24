@@ -491,7 +491,7 @@ impl Gateway {
         &self,
         target: &Target,
         method: Method,
-        path: &str,
+        path_and_query: &str,
         mut headers: HeaderMap,
         mut body: Value,
         client_id: Option<&str>,
@@ -499,6 +499,7 @@ impl Gateway {
         session: Option<&RequestSession>,
         capture: Option<&Arc<Capture>>,
     ) -> Response {
+        let path = path_and_query.split('?').next().unwrap_or(path_and_query);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("model".into(), Value::String(target.model.clone()));
             match self.kind(&target.provider) {
@@ -514,7 +515,7 @@ impl Gateway {
             .with_capture(capture.cloned())
             .with_target(self.kind(&target.provider).map(AccountKind::from), &target.model);
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
-        match self.send(&target.provider, method, path, headers, reqwest::Body::from(bytes)).await {
+        match self.send(&target.provider, method, path_and_query, headers, reqwest::Body::from(bytes)).await {
             Ok((r, kind)) => {
                 accounting.set_account_kind(kind.into());
                 proxy::relay(r, Some(accounting))

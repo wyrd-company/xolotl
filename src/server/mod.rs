@@ -31,7 +31,7 @@ use crate::gateway::Gateway;
 use crate::keys::{KeyManager, Principal, Scope};
 use crate::limits::{Charge, Exceeded, Limiter, Meter};
 use crate::mcp::McpHub;
-use crate::policy::{Target, View};
+use crate::policy::{Refused, Target, View};
 use crate::proxy::{self, forward_request_headers};
 use crate::secrets::Secrets;
 use crate::subscription::{SubProvider, Subscriptions};
@@ -71,6 +71,22 @@ impl AppState {
     pub fn view_on(&self, p: &Principal, provider: &str, kept: Vec<Target>) -> View {
         p.policy.resolve_on(provider, &self.catalog.models(), kept)
     }
+
+    /// The targets of a model requested on `provider`'s own path. The error is
+    /// the status and message of the refusal.
+    fn lookup_on(&self, p: &Principal, provider: &str, kept: Vec<Target>, model: &str) -> Result<Vec<Target>, (StatusCode, String)> {
+        p.policy.lookup_on(provider, &self.catalog.models(), kept, model).map_err(|refused| match refused {
+            Refused::NotHere => (StatusCode::NOT_FOUND, format!("model {model:?} is not a model of {provider}")),
+            Refused::Denied => (StatusCode::FORBIDDEN, format!("model {model} is not allowed for this key")),
+        })
+    }
+}
+
+/// The provider whose own path a request came in on, and the query it had.
+#[derive(Clone, Copy)]
+struct OwnPath<'a> {
+    provider: &'a str,
+    query: Option<&'a str>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -383,14 +399,21 @@ fn pool(provider: &str) -> Option<SubProvider> {
 /// translation.
 ///
 /// With `only`, the request came in on that provider's own path: the model is
-/// looked up on that provider alone, and the request goes to it as it is, in
-/// whatever format the client chose.
-async fn route_json(state: &AppState, principal: Principal, only: Option<&str>, path: &str, headers: HeaderMap, body: Bytes) -> Response {
+/// looked up on that provider alone, and the request goes to it in whatever
+/// format the client chose, with the query it had.
+async fn route_json(
+    state: &AppState,
+    principal: Principal,
+    only: Option<OwnPath<'_>>,
+    path: &str,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let anthropic = path.starts_with("/v1/messages");
     let err = |status: StatusCode, kind: &str, msg: String| {
         if anthropic { proxy::anthropic_error(status, kind, msg) } else { proxy::error_response(status, kind, msg) }
     };
-    if let Some(provider) = only.filter(|p| !principal.policy.allows_provider(p)) {
+    if let Some(provider) = only.map(|o| o.provider).filter(|p| !principal.policy.allows_provider(p)) {
         return err(StatusCode::FORBIDDEN, "permission_error", format!("this key may not use {provider}"));
     }
     let json: Value = match serde_json::from_slice(&body) {
@@ -407,9 +430,9 @@ async fn route_json(state: &AppState, principal: Principal, only: Option<&str>, 
         None => Vec::new(),
     };
     let targets = match only {
-        Some(provider) => match state.view_on(&principal, provider, kept.clone()).lookup_on(&principal.policy, provider, &model) {
-            Some(targets) => targets,
-            None => return err(StatusCode::FORBIDDEN, "permission_error", format!("model {model} is not allowed for this key")),
+        Some(own) => match state.lookup_on(&principal, own.provider, kept.clone(), &model) {
+            Ok(targets) => targets,
+            Err((status, msg)) => return err(status, status_kind(status), msg),
         },
         None => match state.view_keeping(&principal, kept.clone()).lookup(&principal.policy, &state.catalog.known_providers(), &model) {
             Some(targets) => targets,
@@ -514,6 +537,7 @@ async fn route_json(state: &AppState, principal: Principal, only: Option<&str>, 
                     state,
                     target,
                     upstream.path(),
+                    None,
                     translated_headers(&fwd, upstream),
                     body,
                     &principal,
@@ -530,6 +554,7 @@ async fn route_json(state: &AppState, principal: Principal, only: Option<&str>, 
                     state,
                     target,
                     path,
+                    only.and_then(|o| o.query),
                     fwd.clone(),
                     json.clone(),
                     &principal,
@@ -664,6 +689,7 @@ async fn send(
     state: &AppState,
     target: &Target,
     path: &str,
+    query: Option<&str>,
     headers: HeaderMap,
     mut body: Value,
     principal: &Principal,
@@ -675,13 +701,16 @@ async fn send(
     let client_id = principal.client_id();
     // Mistral and Grok drop `stream_options`; they report usage anyway.
     proxy::request_stream_usage(path, &mut body);
+    let with_query = path_and_query(path, query);
     match pool(&target.provider) {
         Some(p) => {
+            // The other pools serve fixed URLs.
+            let path = if p == SubProvider::OpencodeGo { &with_query } else { path };
             body["model"] = Value::String(target.model.clone());
             let bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
             state.subs.execute(p, Method::POST, path, headers, bytes, Some(principal), Some(model), charge, session, capture).await
         }
-        None => state.gateway.execute(target, Method::POST, path, headers, body, client_id, model, session, capture).await,
+        None => state.gateway.execute(target, Method::POST, &with_query, headers, body, client_id, model, session, capture).await,
     }
 }
 
@@ -722,6 +751,7 @@ async fn llm_dynamic(state: AppState, req: Request, only: Option<&str>, path: &s
         Ok(b) => b,
         Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
     };
+    let only = only.map(|provider| OwnPath { provider, query: parts.uri.query() });
     route_json(&state, principal, only, path, parts.headers, body).await
 }
 
@@ -856,7 +886,13 @@ async fn provider_path(State(state): State<AppState>, Path((provider, rest)): Pa
         return json_error(StatusCode::NOT_FOUND, "not found");
     }
     let pool = pool(&provider);
-    let path = format!("/{rest}");
+    let mut path = format!("/{rest}");
+    // The alias some Codex setups use, as on the shared endpoints.
+    if pool == Some(SubProvider::Codex)
+        && let Some(alias) = path.strip_prefix("/backend-api/codex/")
+    {
+        path = format!("/v1/{alias}");
+    }
     match (req.method(), path.as_str()) {
         (&Method::POST, p) if Wire::for_path(p).is_some() => return llm_dynamic(state, req, Some(&provider), p).await,
         (&Method::GET, "/v1/responses") if pool == Some(SubProvider::Codex) => return websocket_unsupported().await,
@@ -896,10 +932,8 @@ async fn passthrough_body(
     let Some(requested) = json.as_ref().and_then(|v| v.get("model")).and_then(Value::as_str).map(str::to_string) else {
         return Ok((Some(bytes), None, None));
     };
-    let targets = state.view_on(principal, provider, Vec::new()).lookup_on(&principal.policy, provider, &requested);
-    let Some(target) = targets.and_then(|ts| ts.into_iter().next()) else {
-        return Err(json_error(StatusCode::FORBIDDEN, format!("model {requested} is not allowed for this key")));
-    };
+    let mut targets = state.lookup_on(principal, provider, Vec::new(), &requested).map_err(|(status, msg)| json_error(status, msg))?;
+    let target = targets.remove(0);
     let bytes = match json {
         Some(mut v) if target.model != requested => {
             v["model"] = Value::String(target.model.clone());
@@ -910,13 +944,11 @@ async fn passthrough_body(
     Ok((Some(bytes), Some(target.model), None))
 }
 
-fn path_and_query(rest: &str, uri: &axum::http::Uri) -> String {
-    let mut path = format!("/{rest}");
-    if let Some(q) = uri.query() {
-        path.push('?');
-        path.push_str(q);
+fn path_and_query(path: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_string(),
     }
-    path
 }
 
 /// Raw passthrough to a gateway provider.
@@ -933,7 +965,7 @@ async fn passthrough(state: AppState, provider: String, rest: String, req: Reque
     if let Err(resp) = admit(&state, &principal, &[Meter::Total, Meter::Provider(&provider)], rest.starts_with("v1/messages")) {
         return resp;
     }
-    let path = path_and_query(&rest, &parts.uri);
+    let path = path_and_query(&format!("/{rest}"), parts.uri.query());
     let fwd = forward_request_headers(&parts.headers);
     let label = model.map(|m| format!("{provider}/{m}"));
     let capture = match capture_for(&state, &principal, &format!("/{rest}"), bytes.as_ref()).await {
@@ -975,7 +1007,7 @@ async fn opencode_go_passthrough(state: AppState, rest: String, req: Request) ->
         },
         (None, None) => Bytes::new(),
     };
-    let path = path_and_query(&rest, &parts.uri);
+    let path = path_and_query(&format!("/{rest}"), parts.uri.query());
     let fwd = forward_request_headers(&parts.headers);
     let label = model.map(|m| format!("{provider}/{m}"));
     // The pool counts the request with the account that serves it.

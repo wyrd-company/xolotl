@@ -192,6 +192,15 @@ pub enum TakenBy {
     Rename { target: String },
 }
 
+/// Why a model can't be used on a provider's own path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The name belongs to another provider.
+    NotHere,
+    /// The policy doesn't allow the model.
+    Denied,
+}
+
 /// The model names a policy exposes for a catalog.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct View {
@@ -585,6 +594,35 @@ impl Policy {
         self.resolve_targets(&own, kept, |p| p == provider)
     }
 
+    /// Resolve a model requested on `provider`'s own path: a name of
+    /// [`Policy::resolve_on`], else the provider's own name for a model the
+    /// policy allows or the session keeps, with or without `<provider>/` in
+    /// front. The provider needn't list that model, but a name that belongs
+    /// elsewhere is refused here rather than left to the provider: one another
+    /// provider lists or has in front, or one the policy made up for a model
+    /// that isn't here.
+    pub fn lookup_on(&self, provider: &str, catalog: &Catalog, kept: Vec<Target>, requested: &str) -> Result<Vec<Target>, Refused> {
+        let mut view = self.resolve_on(provider, catalog, kept);
+        if let Some(targets) = view.names.remove(requested) {
+            return Ok(targets);
+        }
+        let own = requested.strip_prefix(provider).and_then(|m| m.strip_prefix('/'));
+        let model = own.unwrap_or(requested);
+        if own.is_none() && !catalog.get(provider).is_some_and(|models| models.contains(model)) {
+            let elsewhere = catalog
+                .iter()
+                .filter(|(p, _)| *p != provider)
+                .any(|(p, models)| models.contains(model) || model.strip_prefix(p.as_str()).is_some_and(|m| m.starts_with('/')));
+            if elsewhere || self.aliases.contains_key(model) || self.renames.values().any(|name| name == model) {
+                return Err(Refused::NotHere);
+            }
+        }
+        if !self.allows_model_keeping(provider, model, &view.kept) {
+            return Err(Refused::Denied);
+        }
+        Ok(vec![Target { provider: provider.to_string(), model: model.to_string() }])
+    }
+
     fn resolve_targets(&self, catalog: &Catalog, kept: Vec<Target>, served: impl Fn(&str) -> bool) -> View {
         let mut view = View::default();
         for (model, providers) in self.by_model(catalog, &kept) {
@@ -654,20 +692,6 @@ impl View {
         }
         let t = Target::parse(requested)?;
         (known.contains(&t.provider) && policy.allows_model_keeping(&t.provider, &t.model, &self.kept)).then(|| vec![t])
-    }
-
-    /// Resolve a model requested on `provider`'s own path, for a view from
-    /// [`Policy::resolve_on`]: an exposed name, else any model of the provider
-    /// the policy allows or the view keeps, listed or not. `None` means the
-    /// policy refuses the model.
-    pub fn lookup_on(&self, policy: &Policy, provider: &str, requested: &str) -> Option<Vec<Target>> {
-        if let Some(t) = self.names.get(requested) {
-            return Some(t.clone());
-        }
-        let model = requested.strip_prefix(provider).and_then(|m| m.strip_prefix('/')).unwrap_or(requested);
-        policy
-            .allows_model_keeping(provider, model, &self.kept)
-            .then(|| vec![Target { provider: provider.to_string(), model: model.to_string() }])
     }
 }
 

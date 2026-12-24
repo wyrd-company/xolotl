@@ -42,7 +42,7 @@ async fn each_subscription_provider_has_its_own_path() {
             .and(header("authorization", format!("Bearer {provider}-tok").as_str()))
             .and(body_partial_json(json!({"model": model})))
             .respond_with(answer)
-            .expect(1)
+            .expect(if provider == "codex" { 2 } else { 1 })
             .mount(&h.upstream)
             .await;
     }
@@ -53,7 +53,11 @@ async fn each_subscription_provider_has_its_own_path() {
     assert_eq!((status, &out["type"]), (200, &json!("message")), "{out}");
     let body = json!({"model": "gpt-6-codex", "stream": true, "input": "hi"});
     assert_eq!(h.call("POST", "/codex/v1/responses", Some(&key), Some(body)).await.0, 200);
-    assert_eq!(h.call("GET", "/codex/v1/responses", Some(&key), None).await.0, 426, "Codex then falls back to HTTP");
+    let body = json!({"model": "gpt-6-codex", "stream": true, "input": "hi"});
+    assert_eq!(h.call("POST", "/codex/backend-api/codex/responses", Some(&key), Some(body)).await.0, 200, "the ChatGPT backend's path");
+    for uri in ["/codex/v1/responses", "/codex/backend-api/codex/responses"] {
+        assert_eq!(h.call("GET", uri, Some(&key), None).await.0, 426, "Codex then falls back to HTTP");
+    }
     // Grok only streams: a client that didn't ask to gets JSON.
     let (status, out) = h.call("POST", "/grok/v1/responses", Some(&key), Some(json!({"model": "grok-build", "input": "hi"}))).await;
     assert_eq!((status, &out["status"]), (200, &json!("completed")), "{out}");
@@ -68,27 +72,61 @@ async fn a_providers_path_never_reaches_another_provider() {
     })
     .await;
     oauth_account(&h, SubProvider::Claude).await;
-    Mock::given(path("/llama/v1/messages")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&h.upstream).await;
-    Mock::given(path("/v1/messages")).respond_with(ResponseTemplate::new(404).set_body_json(json!({}))).mount(&h.upstream).await;
-    let aliases = BTreeMap::from([("fast".to_string(), AliasTargets::Many(vec!["llama/qwen3".into(), "claude/claude-haiku-5-5".into()]))]);
-    let key = h.key(Policy { aliases, ..policy("p") }).await;
+    // Both would answer anything, so only xolotl can refuse.
+    for upstream in ["/llama/v1/messages", "/v1/messages"] {
+        Mock::given(path(upstream)).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&h.upstream).await;
+    }
+    let aliases = BTreeMap::from([
+        ("fast".to_string(), AliasTargets::Many(vec!["llama/qwen3".into(), "claude/claude-haiku-5-5".into()])),
+        ("local".to_string(), AliasTargets::One("llama/qwen3".into())),
+    ]);
+    let renames = BTreeMap::from([("llama/busy".to_string(), "house".to_string())]);
+    let key = h.key(Policy { aliases, renames, ..policy("p") }).await;
     let ask = |uri: &'static str, model: &'static str| {
         h.call("POST", uri, Some(&key), Some(json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]})))
     };
-    assert_eq!(ask("/v1/messages", "anthropic/claude-opus-5").await.0, 200, "the shared path does");
-    assert_eq!(asked(&h).await, ["/llama/v1/messages"]);
-
-    h.upstream.reset().await;
-    Mock::given(path("/llama/v1/messages")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&h.upstream).await;
-    Mock::given(path("/v1/messages")).respond_with(ResponseTemplate::new(404).set_body_json(json!({}))).mount(&h.upstream).await;
-    for model in ["anthropic/claude-opus-5", "llama/anthropic/claude-opus-5", "qwen3"] {
-        assert_eq!(ask("/claude/v1/messages", model).await.0, 404, "{model}");
+    // By its plain name, its full name, one its provider doesn't list, an alias and a rename.
+    for model in ["anthropic/claude-opus-5", "llama/anthropic/claude-opus-5", "llama/unlisted", "qwen3", "local", "house"] {
+        let (status, body) = ask("/claude/v1/messages", model).await;
+        assert_eq!((status, &body["error"]["type"]), (404, &json!("not_found_error")), "{model}: {body}");
     }
-    // An alias keeps its targets on the path's provider.
-    ask("/claude/v1/messages", "fast").await;
+    assert_eq!(asked(&h).await, Vec::<String>::new(), "xolotl refuses");
+    assert_eq!(ask("/v1/messages", "anthropic/claude-opus-5").await.0, 200);
+    assert_eq!(asked(&h).await, ["/llama/v1/messages"], "the shared path does reach it");
+
+    // An alias keeps its targets on the path's provider, and a model the
+    // provider hasn't listed is its own to answer for.
+    for (model, sent) in [("fast", "claude-haiku-5-5"), ("claude-new", "claude-new"), ("claude/claude-new", "claude-new")] {
+        assert_eq!(ask("/claude/v1/messages", model).await.0, 200, "{model}");
+        let requests = h.upstream.received_requests().await.unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!((last.url.path(), &last.body_json::<Value>().unwrap()["model"]), ("/v1/messages", &json!(sent)));
+    }
+}
+
+#[tokio::test]
+async fn a_providers_path_keeps_the_query() {
+    let h = harness().await;
+    h.account(Credential { provider: SubProvider::OpencodeGo, api_key: Some("ocg-key".into()), ..Default::default() }).await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&h.upstream).await;
+    let key = h.key(policy("p")).await;
+    let body = |model: &str| Some(json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}));
+    assert_eq!(h.call("POST", "/llama/v1/messages?beta=true&a=b", Some(&key), body("qwen3")).await.0, 200);
+    assert_eq!(h.call("POST", "/opencode-go/v1/messages?beta=true", Some(&key), body("claude-haiku-5-5")).await.0, 200);
     let requests = h.upstream.received_requests().await.unwrap();
-    assert!(requests.iter().all(|r| r.url.path() == "/v1/messages"), "{:?}", asked(&h).await);
-    assert_eq!(requests.last().unwrap().body_json::<Value>().unwrap()["model"], "claude-haiku-5-5");
+    let urls: Vec<_> = requests.iter().map(|r| (r.url.path(), r.url.query())).collect();
+    assert_eq!(urls, [("/llama/v1/messages", Some("beta=true&a=b")), ("/zen/go/v1/messages", Some("beta=true"))]);
+    // The log names the endpoint, without the query.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let rows: Vec<String> = sqlx::query_scalar("SELECT endpoint FROM request_log").fetch_all(&h.state.db.pool).await.unwrap();
+        if rows.len() == 2 {
+            assert_eq!(rows, ["/v1/messages", "/v1/messages"]);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{rows:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
