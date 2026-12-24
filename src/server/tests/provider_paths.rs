@@ -105,6 +105,25 @@ async fn a_providers_path_never_reaches_another_provider() {
 }
 
 #[tokio::test]
+async fn another_providers_alias_or_rename_does_not_take_a_providers_own_name() {
+    let h = harness().await;
+    oauth_account(&h, SubProvider::Claude).await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&h.upstream).await;
+    let aliases = BTreeMap::from([("claude-haiku-5-5".to_string(), AliasTargets::One("opencode-go/claude-haiku-5-5".into()))]);
+    let renames = BTreeMap::from([("opencode-go/kimi-k3".to_string(), "claude-opus-5".to_string())]);
+    let key = h.key(Policy { aliases, renames, ..policy("p") }).await;
+    let (_, list) = h.call("GET", "/claude/v1/models", Some(&key), None).await;
+    assert_eq!(ids(&list), ["claude-haiku-5-5", "claude-opus-5"], "Claude's own models");
+    for model in ["claude-haiku-5-5", "claude-opus-5"] {
+        let body = json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(h.call("POST", "/claude/v1/messages", Some(&key), Some(body)).await.0, 200);
+        let requests = h.upstream.received_requests().await.unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!((last.url.path(), &last.body_json::<Value>().unwrap()["model"]), ("/v1/messages", &json!(model)));
+    }
+}
+
+#[tokio::test]
 async fn a_providers_path_keeps_the_query() {
     let h = harness().await;
     h.account(Credential { provider: SubProvider::OpencodeGo, api_key: Some("ocg-key".into()), ..Default::default() }).await;
