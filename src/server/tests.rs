@@ -23,6 +23,7 @@ use crate::subscription::{Credential, SubProvider, auth_index};
 
 mod api_accounts;
 mod context;
+mod provider_paths;
 
 pub(crate) struct Harness {
     pub(crate) state: AppState,
@@ -717,22 +718,21 @@ async fn passthroughs_swap_credentials() {
         .await;
     h.account(Credential { provider: SubProvider::OpencodeGo, api_key: Some("ocg-key".into()), ..Default::default() }).await;
     Mock::given(method("GET"))
-        .and(path("/zen/go/v1/models"))
+        .and(path("/zen/go/v1/usage"))
         .and(header("authorization", "Bearer ocg-key"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "kimi-k3"}]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"usage": {}})))
         .mount(&h.upstream)
         .await;
     let key = h.key(policy("p")).await;
     let (status, body) = h.call("GET", "/llama/v1/props", Some(&key), None).await;
     assert_eq!(status, 200, "{body}");
-    let (status, body) = h.call("GET", "/opencode-go/v1/models", Some(&key), None).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"][0]["id"], "kimi-k3");
+    let (status, body) = h.call("GET", "/opencode-go/v1/usage", Some(&key), None).await;
+    assert_eq!((status, body), (200, json!({"usage": {}})));
     assert_eq!(h.call("GET", "/nope/v1/props", Some(&key), None).await.0, 404);
 
     let restricted = h.key(Policy { name: "r".into(), providers: vec!["claude".into()], ..Default::default() }).await;
     assert_eq!(h.call("GET", "/llama/v1/props", Some(&restricted), None).await.0, 403);
-    assert_eq!(h.call("GET", "/opencode-go/v1/models", Some(&restricted), None).await.0, 403);
+    assert_eq!(h.call("GET", "/opencode-go/v1/usage", Some(&restricted), None).await.0, 403);
 }
 
 #[tokio::test]
@@ -1093,12 +1093,12 @@ async fn policy_limits_answer_429_in_the_endpoint_shape() {
     assert_eq!((body["type"].as_str(), body["error"]["type"].as_str()), (Some("error"), Some("rate_limit_error")));
     let resp = raw("/llama/v1/props", None).await.unwrap();
     assert_eq!(resp.status(), 429);
-    let resp = raw("/opencode-go/v1/models", None).await.unwrap();
+    let resp = raw("/opencode-go/v1/usage", None).await.unwrap();
     assert_eq!(resp.status(), 429, "limited before the pool is asked");
     let resp = raw("/llama/v1/messages", Some(json!({"model": "qwen3"}))).await.unwrap();
     assert_eq!(resp.status(), 429);
     let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(body["type"], "error", "Anthropic shape on a Messages passthrough: {body}");
+    assert_eq!(body["type"], "error", "Anthropic shape on Messages: {body}");
     // Refused requests are not counted, whether by a limit or by the policy.
     assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(json!({"model": "nope"}))).await.0, 404);
     assert_eq!(h.state.limiter.consumption("lim/client", now()).requests_per_minute, 2);
@@ -1173,7 +1173,7 @@ async fn chat_streams_report_usage_for_token_limits() {
     let refused = json!({"model": "llama/qwen3", "messages": [], "stream": true, "stream_options": {"include_usage": false}});
     assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(omitted.clone())).await.0, 200);
     assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(refused.clone())).await.0, 200);
-    // The passthrough asks too.
+    // The provider's own path asks too.
     assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(refused)).await.0, 200);
     assert_eq!(h.state.limiter.consumption("st/client", now()).tokens_per_day, 18);
     assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(omitted)).await.0, 429);
@@ -3545,7 +3545,7 @@ async fn a_request_no_account_admits_counts_nowhere() {
     let (status, body) = h.call("POST", "/v1/responses", Some(&key), Some(responses.clone())).await;
     assert_eq!(status, 429, "the only account is at its limit: {body}");
     // The opencode-go passthrough reaches no account either.
-    assert_eq!(h.call("GET", "/opencode-go/v1/models", Some(&key), None).await.0, 503);
+    assert_eq!(h.call("GET", "/opencode-go/v1/usage", Some(&key), None).await.0, 503);
     let c = h.state.limiter.consumption("acct/client", now());
     assert_eq!(c.requests_per_day, 1, "refused in the pool: not counted in total");
     let p = h.state.limiter.policy_consumption("acct", Meter::Provider("codex"), now());

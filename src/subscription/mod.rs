@@ -905,6 +905,8 @@ impl Subscriptions {
         let Some(url) = url else {
             return self.error_for(provider, path, StatusCode::NOT_FOUND, "not_found_error", &format!("{provider} does not serve {path}"));
         };
+        // From here on only the endpoint matters.
+        let path = path.split('?').next().unwrap_or(path);
         let body_json: Option<Value> = if body.is_empty() { None } else { serde_json::from_slice(&body).ok() };
         let session = match provider {
             SubProvider::Codex => codex::session_key(&headers, body_json.as_ref().unwrap_or(&Value::Null)),

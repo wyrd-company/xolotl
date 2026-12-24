@@ -30,6 +30,8 @@ Override native wire assumptions with [`[catalog.wires]`](configuration.md#catal
 
 ## How translation works
 
+Translation happens only on the shared URL. On [a provider's own path](routing-and-sessions.md#one-path-per-provider), such as `/claude`, requests reach that provider as the client sent them. The shared URL and translation are going away in a later release ([#246](https://github.com/wyrd-company/xolotl/issues/246)).
+
 When a client calls an endpoint that the target provider does not speak natively, Xolotl converts the request through an intermediate representation, streams or forwards the upstream call, and converts responses and Server-Sent Events back into the caller's format. Errors are also rendered in the caller's wire format (Anthropic error JSON on `/v1/messages`, OpenAI error JSON on `/v1/responses` and `/v1/chat/completions`).
 
 ### Deliberate boundaries

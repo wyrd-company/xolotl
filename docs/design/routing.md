@@ -2,6 +2,8 @@
 
 A client sends a model name. Xolotl turns it into one or more **targets** (`provider/model`) using the key's policy and the model catalog, and sends the request to the first one, translating it when the target's provider doesn't speak the endpoint's wire format.
 
+Each provider also has [its own path](#provider-paths), where a request reaches that provider and no other, and nothing is translated. The shared endpoints, with translation, are to be removed once clients have moved to the provider paths ([#246](https://github.com/wyrd-company/xolotl/issues/246)).
+
 ## Model catalog
 
 `src/catalog.rs` keeps the list of models each provider serves and the [model metadata](model-metadata) used for client context hints and list-price accounting.
@@ -116,13 +118,26 @@ Errors use the shape of the endpoint that was called: Anthropic-style on `/v1/me
 
 `GET /v1/models` lists the view's names with their native and translated endpoints, in Anthropic's list format when the request carries `anthropic-version` (Claude Code).
 
-## Passthroughs
+## Provider paths
 
-| Path | Behaviour |
+`/<provider>/...` reaches one provider, a subscription pool (`claude`, `codex`, `grok`, `opencode-go`) or a provider account by its name. One path never serves another provider, even when both speak the same format, so a client pointed at `/claude` can't be offered, or billed for, a model that another provider resells. The provider must be allowed by the policy: 403 otherwise.
+
+| Path under `/<provider>` | Behaviour |
 |---|---|
-| `/<provider>/<path>` | Any method, to a provider account's base URL. The client's credentials are stripped and the provider key is injected. JSON bodies are buffered so `model` can be checked against the policy and the models the request's session keeps; other bodies (multipart uploads) are streamed. |
-| `/opencode-go/<path>` | Any method, to OpenCode Go through the account pool, so load balancing, failover and usage tracking still apply. The body is always buffered, because failover may resend it. |
+| `POST` on the wire-format endpoints: `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions` | `route_json`, as for [LLM requests](#llm-requests) on the shared endpoints, with the differences below. |
+| `GET /v1/models` | The model names the policy exposes on this provider, in the shape the shared list has for the client. |
+| `GET /backend-api/codex/models`, on `codex` | The same names in Codex's own catalog format. |
+| `/backend-api/codex/responses` and `/backend-api/codex/responses/compact`, on `codex` | Aliases of the `/v1` paths, as on the shared endpoints. |
+| `GET /v1/responses`, on `codex` | 426, as on the shared endpoint. |
+| Anything else, on a provider account | A raw passthrough to its base URL, with any method. The client's credentials are stripped and the provider's key is injected. JSON bodies are buffered so that `model` can be resolved and checked against the policy, and forwarded as they came unless the name changes; other bodies (multipart uploads) are streamed. |
+| Anything else, on `opencode-go` | The same passthrough through the account pool, so load balancing, failover and usage tracking still apply. The body is always buffered, because failover may resend it. |
+| Anything else, on `claude`, `codex` or `grok` | 404. |
 
-Both require the policy to allow the provider.
+An LLM request on a provider path differs from one on a shared endpoint in two ways:
+
+- **Names resolve within the provider** (`Policy::resolve_on`, `Policy::lookup_on`). No other provider competes for a plain name, so `precedence` and `winners` play no part. Renames apply. An alias keeps its targets on this provider, and one without any isn't there. So a model the provider lists keeps its plain name even when the policy gives that name to another provider's model alone, with an alias or a rename: on `/claude`, `claude-haiku-5-5` is Claude's, whatever it means on the shared endpoints. An alias that also has a target on this provider does take the name, for that target. A name that belongs elsewhere gets a 404 from xolotl, not from the provider: a model another provider lists, one with another provider's name in front, or an alias or rename of a model that isn't here. Any other name is taken as the provider's own model name and goes upstream if the policy allows it, because a provider account may serve models it doesn't list. `<provider>/` in front always means this provider's own model, which settles a name such as Vercel's `mistral/…` before discovery has listed it. A model the policy refuses gets a 403.
+- **The request goes out in the format it came in.** `[catalog.wires]` and the per-model format lists aren't consulted; a format the provider doesn't speak is the provider's error to give. The pools refuse a path they have no upstream for with a 404. A provider account and OpenCode Go also get the query the client sent; the other pools have fixed URLs.
+
+Limits, sessions, the context lock, the models a session keeps, account failover and the export work the same on both. A session belongs to the client key and the client's session id, not to the path, so a conversation keeps its lock when its client moves from the shared endpoint to the provider's path.
 
 Upstream redirects are never followed, on any route: a 3xx is relayed to the client as is, so provider credentials and account tokens never reach another origin.

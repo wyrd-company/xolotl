@@ -192,6 +192,15 @@ pub enum TakenBy {
     Rename { target: String },
 }
 
+/// Why a model can't be used on a provider's own path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The name belongs to another provider.
+    NotHere,
+    /// The policy doesn't allow the model.
+    Denied,
+}
+
 /// The model names a policy exposes for a catalog.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct View {
@@ -574,6 +583,47 @@ impl Policy {
     /// gets back a name the exclusion took from it, and the name keeps going
     /// to it rather than to another provider of the same model.
     pub fn resolve_keeping(&self, catalog: &Catalog, kept: Vec<Target>) -> View {
+        self.resolve_targets(catalog, kept, |_| true)
+    }
+
+    /// Resolve the names on `provider`'s own path: its models under the names
+    /// the policy gives them, and the aliases with a target on it. No other
+    /// provider competes for a name there.
+    pub fn resolve_on(&self, provider: &str, catalog: &Catalog, kept: Vec<Target>) -> View {
+        let own = catalog.get_key_value(provider).map(|(p, models)| (p.clone(), models.clone())).into_iter().collect();
+        self.resolve_targets(&own, kept, |p| p == provider)
+    }
+
+    /// Resolve a model requested on `provider`'s own path: a name of
+    /// [`Policy::resolve_on`], else the provider's own name for a model the
+    /// policy allows or the session keeps, with or without `<provider>/` in
+    /// front. The provider needn't list that model, but a name that belongs
+    /// elsewhere is refused here rather than left to the provider: one another
+    /// provider lists or has in front, or one the policy made up for a model
+    /// that isn't here.
+    pub fn lookup_on(&self, provider: &str, catalog: &Catalog, kept: Vec<Target>, requested: &str) -> Result<Vec<Target>, Refused> {
+        let mut view = self.resolve_on(provider, catalog, kept);
+        if let Some(targets) = view.names.remove(requested) {
+            return Ok(targets);
+        }
+        let own = requested.strip_prefix(provider).and_then(|m| m.strip_prefix('/'));
+        let model = own.unwrap_or(requested);
+        if own.is_none() && !catalog.get(provider).is_some_and(|models| models.contains(model)) {
+            let elsewhere = catalog
+                .iter()
+                .filter(|(p, _)| *p != provider)
+                .any(|(p, models)| models.contains(model) || model.strip_prefix(p.as_str()).is_some_and(|m| m.starts_with('/')));
+            if elsewhere || self.aliases.contains_key(model) || self.renames.values().any(|name| name == model) {
+                return Err(Refused::NotHere);
+            }
+        }
+        if !self.allows_model_keeping(provider, model, &view.kept) {
+            return Err(Refused::Denied);
+        }
+        Ok(vec![Target { provider: provider.to_string(), model: model.to_string() }])
+    }
+
+    fn resolve_targets(&self, catalog: &Catalog, kept: Vec<Target>, served: impl Fn(&str) -> bool) -> View {
         let mut view = View::default();
         for (model, providers) in self.by_model(catalog, &kept) {
             let winner = self.winner(model, &providers);
@@ -589,8 +639,12 @@ impl Policy {
         }
         // Aliases are explicit grants and shadow catalog names.
         for (name, targets) in &self.aliases {
-            let ts: Vec<Target> =
-                targets.list().into_iter().filter_map(Target::parse).filter(|t| self.allows_provider(&t.provider)).collect();
+            let ts: Vec<Target> = targets
+                .list()
+                .into_iter()
+                .filter_map(Target::parse)
+                .filter(|t| self.allows_provider(&t.provider) && served(&t.provider))
+                .collect();
             if !ts.is_empty() {
                 view.names.insert(name.clone(), ts);
             }

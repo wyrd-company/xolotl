@@ -50,7 +50,7 @@ CLI commands also accept `XOLOTL_URL` and `XOLOTL_ADMIN_TOKEN`; see the [CLI ref
 
 ## `[server]`
 
-Main HTTP listener serving LLM endpoints, passthroughs, /mcp, /v0/management, /admin, and the web UI.
+Main HTTP listener serving LLM endpoints, provider paths, /mcp, /v0/management, /admin, and the web UI.
 
 | Field | Type | Default | Env | Description |
 |---|---|---|---|---|

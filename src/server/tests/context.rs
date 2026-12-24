@@ -174,6 +174,23 @@ async fn a_locked_session_stays_on_its_account_past_the_soft_limit() {
 }
 
 #[tokio::test]
+async fn a_session_keeps_its_lock_when_its_client_moves_to_the_providers_path() {
+    let (h, _, _) = pool(|_| {}).await;
+    reset_to(&h, answer(5000), answer(5000)).await;
+    let key = h.key(policy("p")).await;
+    let auth = format!("Bearer {key}");
+    let headers = [("authorization", auth.as_str()), (SESSION, "s")];
+    let body = json!({"model": "claude-opus-5", "messages": [{"role": "user", "content": "x"}]});
+    assert_eq!(h.call_with("POST", "/v1/messages", &headers, Some(body.clone())).await.0, 200);
+    session_row(&h, "p/client", 1).await;
+    for _ in 0..3 {
+        assert_eq!(h.call_with("POST", "/claude/v1/messages", &headers, Some(body.clone())).await.0, 200);
+    }
+    let used = tokens(&h).await;
+    assert_eq!(used, vec![used[0].clone(); 4], "round robin would alternate");
+}
+
+#[tokio::test]
 async fn upstream_errors_stay_on_the_lock_until_max_attempts_in_a_row() {
     let (h, a, b) = pool(|_| {}).await;
     let key = h.key(policy("p")).await;
@@ -635,6 +652,7 @@ async fn accounting_leaves_the_forwarded_bytes_and_upstream_calls_alone() {
     let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1).await;
     let key = h.key(policy("p")).await;
     Mock::given(path("/llama/v1/chat/completions")).respond_with(chat_answer(5)).mount(&h.upstream).await;
+    Mock::given(path("/llama/v1/embeddings")).respond_with(chat_answer(5)).mount(&h.upstream).await;
     let raw = "{ \"model\" : \"qwen3\",\n \"messages\":[ {\"role\":\"user\",\"content\":\"x\"} ] }";
     let send_raw = |uri: &str, key: &str| {
         Request::builder()
@@ -647,7 +665,7 @@ async fn accounting_leaves_the_forwarded_bytes_and_upstream_calls_alone() {
     };
     // A passthrough forwards the client's bytes as they came.
     let app = router(h.state.clone());
-    assert_eq!(app.clone().oneshot(send_raw("/llama/v1/chat/completions", &key)).await.unwrap().status(), 200);
+    assert_eq!(app.clone().oneshot(send_raw("/llama/v1/embeddings", &key)).await.unwrap().status(), 200);
     // A routed request forwards the same bytes with a session as without one:
     // the admin token has none.
     let routed = json!({"model": "llama/qwen3", "messages": [{"role": "user", "content": "x"}]});
@@ -686,14 +704,14 @@ async fn only_a_client_keys_conversations_have_sessions() {
 }
 
 #[tokio::test]
-async fn passthroughs_are_counted_and_only_a_pool_can_lock() {
+async fn a_providers_own_path_is_counted_and_locks_like_the_shared_one() {
     let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1000).await;
     let key = h.key(policy("p")).await;
     Mock::given(path("/llama/v1/chat/completions")).respond_with(chat_answer(5000)).mount(&h.upstream).await;
     let body = json!({"model": "qwen3", "messages": [{"role": "user", "content": "x"}]});
     assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(body.clone())).await.0, 200);
     let row = session_row(&h, "p/client", 1).await;
-    assert_eq!((row.current_tokens, row.lock_provider), (5000, None), "nothing routes a gateway passthrough");
+    assert_eq!((row.current_tokens, row.lock_provider.as_deref(), row.lock_account), (5000, Some("llama"), None));
 
     let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1000).await;
     let key = h.key(policy("p")).await;
@@ -702,7 +720,7 @@ async fn passthroughs_are_counted_and_only_a_pool_can_lock() {
     let body = json!({"model": "kimi-k3", "messages": [{"role": "user", "content": "x"}]});
     assert_eq!(h.call("POST", "/opencode-go/v1/chat/completions", Some(&key), Some(body)).await.0, 200);
     let row = session_row(&h, "p/client", 1).await;
-    assert_eq!((row.lock_account.as_ref(), row.lock_name.as_deref()), (Some(&id), Some("opencode-go/kimi-k3")));
+    assert_eq!((row.lock_account.as_ref(), row.lock_name.as_deref()), (Some(&id), Some("kimi-k3")));
 }
 
 async fn tools_of(h: &Harness) -> Vec<(String, String, i64)> {

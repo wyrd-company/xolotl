@@ -53,8 +53,18 @@ A policy maps every catalog model to the names a client sees in four stages:
 3. **Renames:** Entries in `renames` expose a model under a new name and remove it from plain-name contention.
 4. **Aliases:** Entries in `aliases` add custom names pointing to one target or an ordered fallback chain tried on `429` or `5xx`.
 
+## One path per provider
+
+Each provider has its own path: `/claude`, `/codex`, `/grok`, `/opencode-go`, and `/<name>` for each provider account. The endpoints are the same as on the shared URL, such as `/claude/v1/messages` or `/codex/v1/responses`, with three differences:
+
+- **Only that provider serves the request.** Another provider's model is never offered there, and never used, even when both providers speak the same format. A gateway that resells Claude models can't end up serving Claude Code.
+- **Names belong to that provider.** Stage 2 above doesn't apply, because nothing else competes for a name. An alias works if it has a target on this provider, and uses only those targets. An alias or rename for another provider's model alone doesn't take a name away from a model this provider lists.
+- **Nothing is translated.** The provider gets the request in the format the client sent.
+
+Policies, rate limits, sessions, context locks and failover between a provider's accounts work the same as on the shared URL. Another provider's model gets a `404`, and one the policy refuses gets a `403`.
+
 ## Why excluding a model keeps active sessions running
 
-Excluding a model via `rules`, `models`, or `deny_other_models` is designed for graceful maintenance and deprecation. Xolotl checks policy model allowance when a session first uses a model; once a completed answer succeeds, that session keeps using the model across turns, compactions, and subagents until the session ages past `database.retention_days`. New sessions receive `404` (or `403` on passthroughs). Removing a provider from `providers`, removing an account from `accounts`, or revoking and reissuing the key applies immediately to every session.
+Excluding a model via `rules`, `models`, or `deny_other_models` is designed for graceful maintenance and deprecation. Xolotl checks policy model allowance when a session first uses a model; once a completed answer succeeds, that session keeps using the model across turns, compactions, and subagents until the session ages past `database.retention_days`. New sessions receive `404` (or `403` on a provider's own path). Removing a provider from `providers`, removing an account from `accounts`, or revoking and reissuing the key applies immediately to every session.
 
 For step-by-step configuration, see [Accounts](accounts.md) and [Policies and client keys](policies-and-keys.md).

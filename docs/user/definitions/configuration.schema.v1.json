@@ -64,7 +64,7 @@
   "properties": {
     "server": {
       "type": "object",
-      "description": "Main HTTP listener serving LLM endpoints, passthroughs, /mcp, /v0/management, /admin, and the web UI.",
+      "description": "Main HTTP listener serving LLM endpoints, provider paths, /mcp, /v0/management, /admin, and the web UI.",
       "additionalProperties": false,
       "properties": {
         "listen": {

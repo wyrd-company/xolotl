@@ -1,6 +1,6 @@
 # Sessions and context
 
-Every LLM request of a client key belongs to a **session**: one conversation. Xolotl records how full each session is, and once a session's prompt cache is worth keeping, it **locks** the session to the account and model that hold that cache. A session also **keeps** the models it has used after the key's policy excludes them. `src/context/` holds the identity, the accounting, the lock and the models a session keeps; the pool (`src/subscription/mod.rs`) and `route_json` (`src/server/mod.rs`) apply the lock, and `route_json` and the passthroughs apply the kept models.
+Every LLM request of a client key belongs to a **session**: one conversation. Xolotl records how full each session is, and once a session's prompt cache is worth keeping, it **locks** the session to the account and model that hold that cache. A session also **keeps** the models it has used after the key's policy excludes them. `src/context/` holds the identity, the accounting, the lock and the models a session keeps; the pool (`src/subscription/mod.rs`) and `route_json` (`src/server/mod.rs`) apply the lock and the kept models.
 
 ## Session identity
 
@@ -17,7 +17,7 @@ Every LLM request of a client key belongs to a **session**: one conversation. Xo
 
 The key is a truncated SHA-256 of the source and the value, so the database holds neither a client's identifier nor its prompt. A session is keyed by client key plus session key: two keys never share one.
 
-Sessions exist on the three wire formats, including through a passthrough. `count_tokens` is not a turn, other endpoints have no conversation, and the bootstrap admin token has no client key, so none of these has a session.
+Sessions exist on the three wire formats, on the shared endpoints and under a [provider path](routing.md#provider-paths) alike. `count_tokens` is not a turn, other endpoints have no conversation, and the bootstrap admin token has no client key, so none of these has a session.
 
 The `content` source treats two conversations with the same system prompt and first turn as one, and a client that rewrites its first turn starts a new one. A client that sends an identifier has neither limit.
 
@@ -33,7 +33,7 @@ Metrics carry provider and model, never the session key, so that their cardinali
 
 ## Context lock
 
-A successful request whose session has reached `sessions.lock_tokens` (default 60 000, 0 disables) forms a lock on what served it: the requested name, the provider and model, and the account when there is one. Passthroughs to a provider account are counted but not locked, as nothing routes them.
+A successful request whose session has reached `sessions.lock_tokens` (default 60 000, 0 disables) forms a lock on what served it: the requested name, the provider and model, and the account when there is one. The lock names a target, not a path: a session keeps it when its client moves between a shared endpoint and the provider's own path.
 
 While the lock holds, a request for the locked name goes to the locked target and account, ahead of alias order, session affinity, `soft_limit_percent` and the strategy. It breaks, with the reason recorded on the session, as a metric and in the log, when:
 
@@ -79,7 +79,7 @@ So a model is checked against the key's policy when a session first uses it. Onc
 
 ### Lookup and use
 
-`route_json`, counting tokens and the passthroughs read the session's models before the policy (`context::models`), and look the name up in a view resolved as if the policy still allowed them (`Policy::resolve_keeping`). A kept model gets back the plain name or rename the exclusion took from it, ahead of another provider that serves the same name, and its `provider/model` form works again. Its lock, if it has one, holds.
+`route_json`, which also serves counting tokens, reads the session's models before the policy (`context::models`), and looks the name up in a view resolved as if the policy still allowed them (`Policy::resolve_keeping`). A kept model gets back the plain name or rename the exclusion took from it, ahead of another provider that serves the same name, and its `provider/model` form works again. Its lock, if it has one, holds.
 
 Every request of a session the client names reads them. A `content` session is xolotl's guess from the system prompt and first user turn. There, only a request that carries an earlier assistant message or a Responses output item reads them, so a script that repeats a one-shot request keeps nothing.
 

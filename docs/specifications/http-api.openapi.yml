@@ -4,7 +4,7 @@ info:
   version: 0.8.2
   description: >-
     Product-owned HTTP contract for Xolotl: health probes, LLM inference and
-    model catalog endpoints, provider passthroughs, the code-mode MCP gateway,
+    model catalog endpoints, provider paths, the code-mode MCP gateway,
     T3 Code management hub endpoints, and the administration API.
 servers:
   - url: http://127.0.0.1:8317
@@ -585,8 +585,8 @@ tags:
     description: Unauthenticated liveness and readiness probes.
   - name: LLM Proxy
     description: Model listing, inference, token counting, and compaction endpoints authenticated with a `proxy`-scoped client key.
-  - name: Passthroughs
-    description: Raw HTTP passthrough to provider accounts and the OpenCode Go pool authenticated with a `proxy`-scoped client key.
+  - name: Provider Paths
+    description: Each provider's own path, `/<provider>/...`, authenticated with a `proxy`-scoped client key. Requests reach that provider and no other, and are never translated.
   - name: MCP Gateway
     description: Code-mode Streamable HTTP MCP server exposing `search` and `execute` authenticated with an `mcp`-scoped client key.
   - name: Management Hubs
@@ -959,94 +959,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-  /opencode-go/{rest}:
+  /{provider}/v1/models:
     get:
-      tags: [Passthroughs]
-      summary: Passthrough to OpenCode Go account pool (any HTTP method)
-      description: Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to the OpenCode Go subscription pool, replacing client credentials with a pool API key and checking policy provider/model access.
-      x-scope: proxy
-      security: [{ ClientKeyBearer: [] }]
-      parameters:
-        - name: rest
-          in: path
-          required: true
-          description: Upstream path appended to `subscription.endpoints.opencode_go`.
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Upstream response body and status.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/JsonObject'
-        '403':
-          description: Policy does not permit `opencode-go` or the JSON body's `model`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminError'
-    post:
-      tags: [Passthroughs]
-      summary: POST passthrough to OpenCode Go account pool
-      description: Forwards a POST body to the OpenCode Go subscription pool; if the body is JSON with a `model` field, the policy must allow that model.
-      x-scope: proxy
-      security: [{ ClientKeyBearer: [] }]
-      parameters:
-        - name: rest
-          in: path
-          required: true
-          description: Upstream path appended to `subscription.endpoints.opencode_go`.
-          schema:
-            type: string
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/JsonObject'
-      responses:
-        '200':
-          description: Upstream response body and status.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/JsonObject'
-        '403':
-          description: Policy does not permit `opencode-go` or the JSON body's `model`.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminError'
-  /{provider}/{rest}:
-    get:
-      tags: [Passthroughs]
-      summary: Passthrough to a named provider account (any HTTP method)
-      description: Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to a configured or runtime provider account (`vercel`, `mistral`, `anthropic`, `openai`, or `openai-compatible`), injecting the provider's credential.
+      tags: [Provider Paths]
+      summary: List one provider's policy-exposed models
+      description: Returns the model names the caller's policy exposes on this provider, in OpenAI or Anthropic format (depending on client headers).
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       parameters:
         - name: provider
           in: path
           required: true
-          description: Configured or runtime provider account name.
-          schema:
-            type: string
-        - name: rest
-          in: path
-          required: true
-          description: Upstream path forwarded to the provider base URL.
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
           schema:
             type: string
       responses:
         '200':
-          description: Upstream response body and status.
+          description: The provider's models, filtered to the client key's policy.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/JsonObject'
+                $ref: '#/components/schemas/ModelsListResponse'
+        '401':
+          description: Missing, invalid, expired, disabled, or revoked key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
         '403':
-          description: Policy does not permit the provider or the JSON body's `model`.
+          description: Key lacks the `proxy` scope, or the policy does not permit the provider.
           content:
             application/json:
               schema:
@@ -1057,23 +998,91 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-    post:
-      tags: [Passthroughs]
-      summary: POST passthrough to a named provider account
-      description: Forwards a POST body to a named provider account (for example OCR or batch endpoints), injecting the provider's credential.
+  /codex/backend-api/codex/models:
+    get:
+      tags: [Provider Paths]
+      summary: List Codex models in Codex's own format
+      description: Returns Codex-native model metadata for the `codex` provider's models, and aliases of them, filtered to the caller's policy.
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      responses:
+        '200':
+          description: Codex-format model catalog JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+        '401':
+          description: Unauthorized client key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Key lacks the `proxy` scope, or the policy does not permit `codex`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /{provider}/{rest}:
+    get:
+      tags: [Provider Paths]
+      summary: Passthrough to one provider (any HTTP method)
+      description: Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to a provider account's base URL, or to the OpenCode Go account pool, injecting the provider's credential. `claude`, `codex` and `grok` serve only the LLM endpoints and the model lists.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       parameters:
         - name: provider
           in: path
           required: true
-          description: Configured or runtime provider account name.
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
           schema:
             type: string
         - name: rest
           in: path
           required: true
-          description: Upstream path forwarded to the provider base URL.
+          description: Path as on the provider's API, for example `v1/messages`.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Upstream response body and status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+            text/event-stream:
+              schema:
+                type: string
+        '403':
+          description: Policy does not permit the provider or the JSON body's `model`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '404':
+          description: Unknown provider name, a `model` of another provider, or a path that `claude`, `codex` or `grok` does not serve.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+    post:
+      tags: [Provider Paths]
+      summary: Inference and other POST requests on one provider
+      description: Serves `v1/messages`, `v1/messages/count_tokens`, `v1/responses`, `v1/responses/compact` and `v1/chat/completions` as on the shared endpoints, for this provider alone and without translation. The `model` is a name the policy exposes on the provider, or the provider's own model name. Other paths are passed through to a provider account or OpenCode Go (for example OCR or batch endpoints).
+      x-scope: proxy
+      security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
+          schema:
+            type: string
+        - name: rest
+          in: path
+          required: true
+          description: Path as on the provider's API, for example `v1/messages`.
           schema:
             type: string
       requestBody:
@@ -1089,8 +1098,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonObject'
+            text/event-stream:
+              schema:
+                type: string
         '403':
           description: Policy does not permit the provider or the JSON body's `model`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '404':
+          description: Unknown provider name, a `model` of another provider, or a path that `claude`, `codex` or `grok` does not serve.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '429':
+          description: All accounts cooling down or policy rate limit exceeded (`Retry-After` set).
           content:
             application/json:
               schema:

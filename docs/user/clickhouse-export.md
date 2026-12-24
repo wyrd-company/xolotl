@@ -22,7 +22,7 @@ instead.
 One row for each request with a client key that xolotl sends to an account, of
 any kind: subscription pools, provider accounts and API key accounts alike. That
 is the LLM endpoints (`/v1/messages`, `/v1/responses`, `/v1/chat/completions`),
-the other `/v1/...` endpoints such as embeddings and OCR, and passthroughs. Two
+the other `/v1/...` endpoints such as embeddings and OCR, and the provider paths. Two
 kinds of request are not exported: `count_tokens`, which is not an exchange, and
 requests with the bootstrap admin token, which have no client key. A request
 that moves to the next target of an alias gives one row per target, like the
