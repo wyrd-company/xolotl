@@ -174,6 +174,23 @@ async fn a_locked_session_stays_on_its_account_past_the_soft_limit() {
 }
 
 #[tokio::test]
+async fn a_session_keeps_its_lock_when_its_client_moves_to_the_providers_path() {
+    let (h, _, _) = pool(|_| {}).await;
+    reset_to(&h, answer(5000), answer(5000)).await;
+    let key = h.key(policy("p")).await;
+    let auth = format!("Bearer {key}");
+    let headers = [("authorization", auth.as_str()), (SESSION, "s")];
+    let body = json!({"model": "claude-opus-5", "messages": [{"role": "user", "content": "x"}]});
+    assert_eq!(h.call_with("POST", "/v1/messages", &headers, Some(body.clone())).await.0, 200);
+    session_row(&h, "p/client", 1).await;
+    for _ in 0..3 {
+        assert_eq!(h.call_with("POST", "/claude/v1/messages", &headers, Some(body.clone())).await.0, 200);
+    }
+    let used = tokens(&h).await;
+    assert_eq!(used, vec![used[0].clone(); 4], "round robin would alternate");
+}
+
+#[tokio::test]
 async fn upstream_errors_stay_on_the_lock_until_max_attempts_in_a_row() {
     let (h, a, b) = pool(|_| {}).await;
     let key = h.key(policy("p")).await;
