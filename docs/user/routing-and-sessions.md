@@ -58,7 +58,7 @@ A policy maps every catalog model to the names a client sees in four stages:
 Each provider has its own path: `/claude`, `/codex`, `/grok`, `/opencode-go`, and `/<name>` for each provider account. The endpoints are the same as on the shared URL, such as `/claude/v1/messages` or `/codex/v1/responses`, with three differences:
 
 - **Only that provider serves the request.** Another provider's model is never offered there, and never used, even when both providers speak the same format. A gateway that resells Claude models can't end up serving Claude Code.
-- **Names belong to that provider.** Stage 2 above doesn't apply, because nothing else competes for a name. An alias works if it has a target on this provider, and uses only those targets. An alias or rename for another provider's model never takes a name away from this provider's own.
+- **Names belong to that provider.** Stage 2 above doesn't apply, because nothing else competes for a name. An alias works if it has a target on this provider, and uses only those targets. An alias or rename for another provider's model alone doesn't take a name away from a model this provider lists.
 - **Nothing is translated.** The provider gets the request in the format the client sent.
 
 Policies, rate limits, sessions, context locks and failover between a provider's accounts work the same as on the shared URL. Another provider's model gets a `404`, and one the policy refuses gets a `403`.
