@@ -66,6 +66,11 @@ impl AppState {
     pub fn view_keeping(&self, p: &Principal, kept: Vec<Target>) -> View {
         p.policy.resolve_keeping(&self.catalog.models(), kept)
     }
+
+    /// The model names a principal's policy exposes on `provider`'s own path.
+    pub fn view_on(&self, p: &Principal, provider: &str, kept: Vec<Target>) -> View {
+        p.policy.resolve_on(provider, &self.catalog.models(), kept)
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -90,8 +95,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/{*rest}", post(unified))
         .nest("/v0/management", management::router())
         .nest("/admin", admin::router().merge(session::router()))
-        .route("/opencode-go/{*rest}", any(opencode_go_passthrough))
-        .route("/{provider}/{*rest}", any(passthrough))
+        .route("/{provider}/v1/models", get(provider_models))
+        .route("/codex/backend-api/codex/models", get(provider_codex_models))
+        .route("/{provider}/{*rest}", any(provider_path))
         .merge(mcp)
         .layer(DefaultBodyLimit::max(max_body))
         .layer(
@@ -375,11 +381,18 @@ fn pool(provider: &str) -> Option<SubProvider> {
 /// trying an alias's targets in order (falling back on 429 / 5xx). A target
 /// whose provider doesn't speak the endpoint's format is reached through
 /// translation.
-async fn route_json(state: &AppState, principal: Principal, path: &str, headers: HeaderMap, body: Bytes) -> Response {
+///
+/// With `only`, the request came in on that provider's own path: the model is
+/// looked up on that provider alone, and the request goes to it as it is, in
+/// whatever format the client chose.
+async fn route_json(state: &AppState, principal: Principal, only: Option<&str>, path: &str, headers: HeaderMap, body: Bytes) -> Response {
     let anthropic = path.starts_with("/v1/messages");
     let err = |status: StatusCode, kind: &str, msg: String| {
         if anthropic { proxy::anthropic_error(status, kind, msg) } else { proxy::error_response(status, kind, msg) }
     };
+    if let Some(provider) = only.filter(|p| !principal.policy.allows_provider(p)) {
+        return err(StatusCode::FORBIDDEN, "permission_error", format!("this key may not use {provider}"));
+    }
     let json: Value = match serde_json::from_slice(&body) {
         Ok(v @ Value::Object(_)) => v,
         _ => return err(StatusCode::BAD_REQUEST, "invalid_request_error", "request body must be a JSON object".into()),
@@ -388,20 +401,29 @@ async fn route_json(state: &AppState, principal: Principal, path: &str, headers:
         return err(StatusCode::BAD_REQUEST, "invalid_request_error", "missing `model`".into());
     };
     let model = if anthropic { model.strip_suffix("[1m]").unwrap_or(&model).to_string() } else { model };
-    let known = state.catalog.known_providers();
     let mut session_models = session_models_for(state, &principal, path, &headers, &json);
     let kept = match &session_models {
         Some(c) => c.kept().await,
         None => Vec::new(),
     };
-    let Some(targets) = state.view_keeping(&principal, kept.clone()).lookup(&principal.policy, &known, &model) else {
-        return err(StatusCode::NOT_FOUND, "not_found_error", format!("model {model:?} is not available to this key"));
+    let targets = match only {
+        Some(provider) => match state.view_on(&principal, provider, kept.clone()).lookup_on(&principal.policy, provider, &model) {
+            Some(targets) => targets,
+            None => return err(StatusCode::FORBIDDEN, "permission_error", format!("model {model} is not allowed for this key")),
+        },
+        None => match state.view_keeping(&principal, kept.clone()).lookup(&principal.policy, &state.catalog.known_providers(), &model) {
+            Some(targets) => targets,
+            None => return err(StatusCode::NOT_FOUND, "not_found_error", format!("model {model:?} is not available to this key")),
+        },
     };
 
     let wire = Wire::for_path(path);
-    let route = |t: &Target| wire.and_then(|w| state.catalog.route(&t.provider, &t.model, w, path));
+    let route = |t: &Target| match only {
+        Some(_) => Some(Route::Native),
+        None => wire.and_then(|w| state.catalog.route(&t.provider, &t.model, w, path)),
+    };
     // Counting a translated Messages request is local: no provider call or quota charge.
-    if path == "/v1/messages/count_tokens" {
+    if only.is_none() && path == "/v1/messages/count_tokens" {
         let first = &targets[0];
         if !state.catalog.wires(&first.provider, &first.model).contains(&Wire::Messages) && first.provider != "claude" {
             if json.get("messages").and_then(Value::as_array).is_none() {
@@ -429,7 +451,7 @@ async fn route_json(state: &AppState, principal: Principal, path: &str, headers:
     }
     // What the session may keep: a target the policy allows by name, or one it keeps now.
     let keepable = |t: &Target| principal.policy.allows_model_keeping(&t.provider, &t.model, &kept);
-    let session = session_for(state, &principal, path, &headers, &json, &model, true).await;
+    let session = session_for(state, &principal, path, &headers, &json, &model).await;
     let capture = match capture_for(state, &principal, path, Some(&body)).await {
         Ok(c) => c,
         Err(msg) => return err(StatusCode::SERVICE_UNAVAILABLE, "api_error", msg),
@@ -605,7 +627,6 @@ fn session_models_for(state: &AppState, principal: &Principal, path: &str, heade
 
 /// The session of an LLM request. Only a client key's requests on the wire
 /// formats have one, and counting tokens is not a turn of the conversation.
-#[allow(clippy::too_many_arguments)]
 async fn session_for(
     state: &AppState,
     principal: &Principal,
@@ -613,12 +634,11 @@ async fn session_for(
     headers: &HeaderMap,
     body: &Value,
     requested: &str,
-    lockable: bool,
 ) -> Option<RequestSession> {
     if Wire::for_path(path).is_none() || path == "/v1/messages/count_tokens" {
         return None;
     }
-    RequestSession::begin(&state.db, &state.cfg, principal.client_id()?, headers, body, requested, lockable).await
+    RequestSession::begin(&state.db, &state.cfg, principal.client_id()?, headers, body, requested).await
 }
 
 /// The export of a request ([`crate::export`]): every request of a client key
@@ -636,24 +656,6 @@ async fn capture_for(state: &AppState, principal: &Principal, path: &str, body: 
         Ok(capture) => Ok(Some(capture)),
         Err(e) => Err(format!("xolotl can't keep this exchange for export, so it was not sent: {e}")),
     }
-}
-
-/// The session of a passthrough request, whose body is only parsed here.
-async fn passthrough_session(
-    state: &AppState,
-    principal: &Principal,
-    rest: &str,
-    headers: &HeaderMap,
-    body: Option<&Bytes>,
-    label: Option<&str>,
-    lockable: bool,
-) -> Option<RequestSession> {
-    let path = format!("/{rest}");
-    Wire::for_path(&path)?;
-    let raw = body?;
-    let json: Value = serde_json::from_slice(raw).ok()?;
-    let requested = label.unwrap_or_default();
-    session_for(state, principal, &path, headers, &json, requested, lockable && label.is_some()).await
 }
 
 /// Send a JSON request to one target: a subscription pool or a gateway provider.
@@ -701,16 +703,16 @@ fn translated_headers(fwd: &HeaderMap, upstream: Wire) -> HeaderMap {
 }
 
 async fn llm(State(state): State<AppState>, req: Request, path: &'static str) -> Response {
-    llm_dynamic(state, req, path).await
+    llm_dynamic(state, req, None, path).await
 }
 
 /// Any other `POST /v1/...` JSON endpoint (chat/completions, embeddings, ocr...).
 async fn unified(State(state): State<AppState>, Path(rest): Path<String>, req: Request) -> Response {
     let path = format!("/v1/{rest}");
-    llm_dynamic(state, req, &path).await
+    llm_dynamic(state, req, None, &path).await
 }
 
-async fn llm_dynamic(state: AppState, req: Request, path: &str) -> Response {
+async fn llm_dynamic(state: AppState, req: Request, only: Option<&str>, path: &str) -> Response {
     let (parts, body) = req.into_parts();
     let principal = match authorize(&state, &parts.headers, Scope::Proxy).await {
         Ok(p) => p,
@@ -720,19 +722,19 @@ async fn llm_dynamic(state: AppState, req: Request, path: &str) -> Response {
         Ok(b) => b,
         Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
     };
-    route_json(&state, principal, path, parts.headers, body).await
+    route_json(&state, principal, only, path, parts.headers, body).await
 }
 
-/// The caller's model list: in the Grok CLI's shape for `grok-shell` clients,
-/// in Anthropic's shape when the request carries `anthropic-version` (Claude
-/// Code). Each entry names the endpoints its first target is served on
-/// natively and through translation.
+/// The model list in Codex's own shape.
 async fn codex_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let principal = match authorize(&state, &headers, Scope::Proxy).await {
-        Ok(p) => p,
+    codex_model_list(&state, &headers, None).await
+}
+
+async fn codex_model_list(state: &AppState, headers: &HeaderMap, only: Option<&str>) -> Response {
+    let view = match model_view(state, headers, only).await {
+        Ok(v) => v,
         Err(r) => return r,
     };
-    let view = state.view(&principal);
     let entries: Vec<Value> = view
         .names
         .iter()
@@ -750,21 +752,40 @@ async fn codex_models(State(state): State<AppState>, headers: HeaderMap) -> Resp
     response
 }
 
+/// The names a model list shows: everything the caller's policy exposes, or
+/// with `only` what it exposes on that provider's own path.
+async fn model_view(state: &AppState, headers: &HeaderMap, only: Option<&str>) -> Result<View, Response> {
+    let principal = authorize(state, headers, Scope::Proxy).await?;
+    match only {
+        Some(p) if !principal.policy.allows_provider(p) => Err(json_error(StatusCode::FORBIDDEN, format!("this key may not use {p}"))),
+        Some(p) => Ok(state.view_on(&principal, p, Vec::new())),
+        None => Ok(state.view(&principal)),
+    }
+}
+
 async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let principal = match authorize(&state, &headers, Scope::Proxy).await {
-        Ok(p) => p,
+    model_list(&state, &headers, None).await
+}
+
+/// The caller's model list: in the Grok CLI's shape for `grok-shell` clients,
+/// in Anthropic's shape when the request carries `anthropic-version` (Claude
+/// Code). Each entry names the endpoints its first target is served on
+/// natively and through translation, which a provider's own path never does.
+async fn model_list(state: &AppState, headers: &HeaderMap, only: Option<&str>) -> Response {
+    let view = match model_view(state, headers, only).await {
+        Ok(v) => v,
         Err(r) => return r,
     };
-    let view = state.view(&principal);
     let endpoints = |ts: &Vec<Target>| {
         let (native, translated) = ts.first().map(|t| state.catalog.endpoints(&t.provider, &t.model)).unwrap_or_default();
-        (json!(native), json!(translated))
+        (json!(native), json!(if only.is_some() { Vec::new() } else { translated }))
     };
     // The Grok CLI reads its own shape and speaks only Responses: list the
     // names some target serves there, natively or through translation.
-    if crate::subscription::grok::is_grok_shell(&headers) {
+    if crate::subscription::grok::is_grok_shell(headers) {
         let responses = |ts: &Vec<Target>| {
-            ts.iter().any(|t| state.catalog.route(&t.provider, &t.model, Wire::Responses, Wire::Responses.path()).is_some())
+            only.is_some()
+                || ts.iter().any(|t| state.catalog.route(&t.provider, &t.model, Wire::Responses, Wire::Responses.path()).is_some())
         };
         let data: Vec<Value> = view
             .names
@@ -810,20 +831,54 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
-/// A passthrough's body: buffered bytes or a stream, the `model` it names,
-/// and the models its session has used.
-type PassthroughBody = (Option<Bytes>, Option<String>, Option<Body>, Option<SessionModels>);
+/// Whether `/<provider>/...` is a path xolotl serves.
+fn is_provider(state: &AppState, provider: &str) -> bool {
+    pool(provider).is_some() || state.gateway.has_provider(provider)
+}
+
+/// The model list on a provider's own path.
+async fn provider_models(State(state): State<AppState>, Path(provider): Path<String>, headers: HeaderMap) -> Response {
+    if !is_provider(&state, &provider) {
+        return json_error(StatusCode::NOT_FOUND, "not found");
+    }
+    model_list(&state, &headers, Some(&provider)).await
+}
+
+async fn provider_codex_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    codex_model_list(&state, &headers, Some(SubProvider::Codex.as_str())).await
+}
+
+/// `/<provider>/<rest>`: a provider's own path. The LLM endpoints work as they
+/// do without the prefix, for this provider alone. Anything else is passed
+/// through to a provider account or OpenCode Go.
+async fn provider_path(State(state): State<AppState>, Path((provider, rest)): Path<(String, String)>, req: Request) -> Response {
+    if !is_provider(&state, &provider) {
+        return json_error(StatusCode::NOT_FOUND, "not found");
+    }
+    let pool = pool(&provider);
+    let path = format!("/{rest}");
+    match (req.method(), path.as_str()) {
+        (&Method::POST, p) if Wire::for_path(p).is_some() => return llm_dynamic(state, req, Some(&provider), p).await,
+        (&Method::GET, "/v1/responses") if pool == Some(SubProvider::Codex) => return websocket_unsupported().await,
+        _ => {}
+    }
+    match pool {
+        Some(SubProvider::OpencodeGo) => opencode_go_passthrough(state, rest, req).await,
+        Some(_) => json_error(StatusCode::NOT_FOUND, format!("{provider} does not serve {path}")),
+        None => passthrough(state, provider, rest, req).await,
+    }
+}
+
+/// A passthrough's body: buffered bytes or a stream, and the `model` it names.
+type PassthroughBody = (Option<Bytes>, Option<String>, Option<Body>);
 
 /// Read a passthrough body: JSON bodies are buffered so their `model` can be
-/// checked against the policy, and against the models the request's session
-/// keeps; anything else streams. With `stream_usage`, a Chat
-/// Completions stream is asked for its usage chunk (rate limits count it).
+/// checked against the policy; anything else streams. A name the policy gives
+/// a model is replaced with the provider's own.
 async fn passthrough_body(
     state: &AppState,
     principal: &Principal,
     provider: &str,
-    path: &str,
-    stream_usage: bool,
     headers: &HeaderMap,
     body: Body,
 ) -> Result<PassthroughBody, Response> {
@@ -832,41 +887,27 @@ async fn passthrough_body(
         return Err(json_error(StatusCode::FORBIDDEN, format!("this key may not use {provider}")));
     }
     if !is_json {
-        return Ok((None, None, Some(body), None));
+        return Ok((None, None, Some(body)));
     }
     let bytes = axum::body::to_bytes(body, state.cfg.server.max_body_bytes)
         .await
         .map_err(|_| json_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"))?;
-    let mut json = serde_json::from_slice::<Value>(&bytes).ok();
-    let model = json.as_ref().and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string));
-    let session_models = json.as_ref().and_then(|body| session_models_for(state, principal, &format!("/{path}"), headers, body));
-    if let Some(m) = &model
-        && !principal.policy.allows_model(provider, m)
-    {
-        let kept = match &session_models {
-            Some(c) => c.kept().await,
-            None => Vec::new(),
-        };
-        if !principal.policy.allows_model_keeping(provider, m, &kept) {
-            return Err(json_error(StatusCode::FORBIDDEN, format!("model {m} is not allowed for this key")));
-        }
-    }
-    let rewrite = stream_usage && json.as_mut().is_some_and(|v| proxy::request_stream_usage(path, v));
+    let json = serde_json::from_slice::<Value>(&bytes).ok();
+    let Some(requested) = json.as_ref().and_then(|v| v.get("model")).and_then(Value::as_str).map(str::to_string) else {
+        return Ok((Some(bytes), None, None));
+    };
+    let targets = state.view_on(principal, provider, Vec::new()).lookup_on(&principal.policy, provider, &requested);
+    let Some(target) = targets.and_then(|ts| ts.into_iter().next()) else {
+        return Err(json_error(StatusCode::FORBIDDEN, format!("model {requested} is not allowed for this key")));
+    };
     let bytes = match json {
-        Some(v) if rewrite => Bytes::from(serde_json::to_vec(&v).unwrap_or_default()),
+        Some(mut v) if target.model != requested => {
+            v["model"] = Value::String(target.model.clone());
+            Bytes::from(serde_json::to_vec(&v).unwrap_or_default())
+        }
         _ => bytes,
     };
-    Ok((Some(bytes), model, None, session_models))
-}
-
-/// Record the model a passthrough used for its session, once its answer
-/// completes ([`SessionModels::uses`]). The policy or the session allowed the
-/// model before the request got here.
-fn passthrough_uses(session_models: Option<SessionModels>, rest: &str, label: Option<&str>, resp: Response) -> Response {
-    match session_models.zip(label.and_then(Target::parse)).filter(|_| rest != "v1/messages/count_tokens") {
-        Some((s, target)) => s.uses(Some(target), resp),
-        None => resp,
-    }
+    Ok((Some(bytes), Some(target.model), None))
 }
 
 fn path_and_query(rest: &str, uri: &axum::http::Uri) -> String {
@@ -878,30 +919,23 @@ fn path_and_query(rest: &str, uri: &axum::http::Uri) -> String {
     path
 }
 
-/// `/<provider>/<rest>`: raw passthrough to a gateway provider.
-async fn passthrough(State(state): State<AppState>, Path((provider, rest)): Path<(String, String)>, req: Request) -> Response {
-    if !state.gateway.has_provider(&provider) {
-        return json_error(StatusCode::NOT_FOUND, "not found");
-    }
+/// Raw passthrough to a gateway provider.
+async fn passthrough(state: AppState, provider: String, rest: String, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let principal = match authorize(&state, &parts.headers, Scope::Proxy).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let stream_usage = state.gateway.kind(&provider) != Some(crate::config::ProviderKind::Mistral);
-    let (bytes, model, stream, session_models) =
-        match passthrough_body(&state, &principal, &provider, &rest, stream_usage, &parts.headers, body).await {
-            Ok(x) => x,
-            Err(r) => return r,
-        };
+    let (bytes, model, stream) = match passthrough_body(&state, &principal, &provider, &parts.headers, body).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
     if let Err(resp) = admit(&state, &principal, &[Meter::Total, Meter::Provider(&provider)], rest.starts_with("v1/messages")) {
         return resp;
     }
     let path = path_and_query(&rest, &parts.uri);
     let fwd = forward_request_headers(&parts.headers);
     let label = model.map(|m| format!("{provider}/{m}"));
-    // Nothing routes a passthrough, so there is nothing for a lock to pin.
-    let session = passthrough_session(&state, &principal, &rest, &parts.headers, bytes.as_ref(), label.as_deref(), false).await;
     let capture = match capture_for(&state, &principal, &format!("/{rest}"), bytes.as_ref()).await {
         Ok(c) => c,
         Err(msg) => return json_error(StatusCode::SERVICE_UNAVAILABLE, msg),
@@ -913,37 +947,25 @@ async fn passthrough(State(state): State<AppState>, Path((provider, rest)): Path
         (None, Some(s), _) => reqwest::Body::wrap_stream(s.into_data_stream()),
         (None, None, _) => reqwest::Body::from(Vec::new()),
     };
-    let resp = state
+    state
         .gateway
-        .passthrough(
-            &provider,
-            parts.method,
-            &path,
-            fwd,
-            upstream,
-            principal.client_id(),
-            label.as_deref(),
-            session.as_ref(),
-            capture.as_ref(),
-        )
-        .await;
-    passthrough_uses(session_models, &rest, label.as_deref(), resp)
+        .passthrough(&provider, parts.method, &path, fwd, upstream, principal.client_id(), label.as_deref(), capture.as_ref())
+        .await
 }
 
-/// `/opencode-go/<rest>`: raw OpenCode Go API through the account pool
-/// (load balancing, failover and usage tracking still apply).
-async fn opencode_go_passthrough(State(state): State<AppState>, Path(rest): Path<String>, req: Request) -> Response {
+/// Raw passthrough to the OpenCode Go API through the account pool (load
+/// balancing, failover and usage tracking still apply).
+async fn opencode_go_passthrough(state: AppState, rest: String, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let principal = match authorize(&state, &parts.headers, Scope::Proxy).await {
         Ok(p) => p,
         Err(r) => return r,
     };
     let provider = SubProvider::OpencodeGo.as_str();
-    let (bytes, model, stream, session_models) =
-        match passthrough_body(&state, &principal, provider, &rest, true, &parts.headers, body).await {
-            Ok(x) => x,
-            Err(r) => return r,
-        };
+    let (bytes, model, stream) = match passthrough_body(&state, &principal, provider, &parts.headers, body).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
     // Failover may resend the body, so it is always buffered here.
     let bytes = match (bytes, stream) {
         (Some(b), _) => b,
@@ -964,12 +986,11 @@ async fn opencode_go_passthrough(State(state): State<AppState>, Path(rest): Path
         return limited(&principal, &e, rest.starts_with("v1/messages"));
     }
     let mut charge = Charge::new(&meters);
-    let session = passthrough_session(&state, &principal, &rest, &parts.headers, Some(&bytes), label.as_deref(), true).await;
     let capture = match capture_for(&state, &principal, &format!("/{rest}"), Some(&bytes)).await {
         Ok(c) => c,
         Err(msg) => return json_error(StatusCode::SERVICE_UNAVAILABLE, msg),
     };
-    let resp = state
+    state
         .subs
         .execute(
             SubProvider::OpencodeGo,
@@ -980,11 +1001,10 @@ async fn opencode_go_passthrough(State(state): State<AppState>, Path(rest): Path
             Some(&principal),
             label.as_deref(),
             &mut charge,
-            session.as_ref(),
+            None,
             capture.as_ref(),
         )
-        .await;
-    passthrough_uses(session_models, &rest, label.as_deref(), resp)
+        .await
 }
 
 #[cfg(test)]

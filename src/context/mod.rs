@@ -131,27 +131,17 @@ pub struct RequestSession {
     requested: String,
     estimate: i64,
     lock_tokens: u64,
-    lockable: bool,
     max_failures: i64,
     lock: Mutex<Option<Lock>>,
 }
 
 impl RequestSession {
-    /// Identify the request's session and read its lock. A session can't form
-    /// a lock when `lockable` is false: nothing routes the request. A database
-    /// failure costs the lock, not the request.
-    pub async fn begin(
-        db: &Db,
-        cfg: &Config,
-        client: &str,
-        headers: &HeaderMap,
-        body: &Value,
-        requested: &str,
-        lockable: bool,
-    ) -> Option<Self> {
+    /// Identify the request's session and read its lock. A database failure
+    /// costs the lock, not the request.
+    pub async fn begin(db: &Db, cfg: &Config, client: &str, headers: &HeaderMap, body: &Value, requested: &str) -> Option<Self> {
         let id = resolve(headers, body)?;
         let lock_tokens = cfg.sessions.lock_tokens;
-        let lock = if lock_tokens == 0 || !lockable {
+        let lock = if lock_tokens == 0 {
             None
         } else {
             db.session_lock(client, &id.key).await.unwrap_or_else(|e| {
@@ -166,7 +156,6 @@ impl RequestSession {
             requested: requested.to_string(),
             estimate: crate::metadata::estimate_tokens(body) as i64,
             lock_tokens,
-            lockable,
             max_failures: cfg.subscription.max_attempts as i64,
             lock: Mutex::new(lock),
         })
@@ -241,7 +230,7 @@ impl RequestSession {
             model: model.to_string(),
             window: window.map(|w| w as i64),
             estimate: self.estimate,
-            lock_tokens: if self.lockable { self.lock_tokens as i64 } else { 0 },
+            lock_tokens: self.lock_tokens as i64,
             side: self.lock.lock().as_ref().is_some_and(|l| l.name != self.requested),
         }
     }

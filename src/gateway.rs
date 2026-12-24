@@ -538,7 +538,6 @@ impl Gateway {
         body: reqwest::Body,
         client_id: Option<&str>,
         model: Option<&str>,
-        session: Option<&RequestSession>,
         capture: Option<&Arc<Capture>>,
     ) -> Response {
         let endpoint = path_and_query.split('?').next().unwrap_or(path_and_query);
@@ -550,7 +549,6 @@ impl Gateway {
         let mut accounting = Accounting::new(self.db.clone(), provider, endpoint, client_id, model)
             .with_limiter(&self.limiter)
             .with_prices(prices)
-            .with_session(session.map(|s| s.track(upstream_model, self.window(provider, upstream_model))))
             .with_capture(capture.cloned())
             .with_target(self.kind(provider).map(AccountKind::from), upstream_model);
         match self.send(provider, method, path_and_query, headers, body).await {
@@ -889,9 +887,8 @@ mod tests {
         assert_eq!(g.kind("p"), Some(ProviderKind::OpenaiCompatible));
         let body = bytes::Bytes::from_static(b"{\"model\":\"m\",\"input\":\"a\"}");
         let capture = export.capture("/v1/embeddings", "c", Some(&body)).await.unwrap();
-        let resp = g
-            .passthrough("p", Method::POST, "/v1/embeddings", HeaderMap::new(), body.into(), Some("c"), Some("p/m"), None, Some(&capture))
-            .await;
+        let resp =
+            g.passthrough("p", Method::POST, "/v1/embeddings", HeaderMap::new(), body.into(), Some("c"), Some("p/m"), Some(&capture)).await;
         axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         drop(capture);
         tokio::time::sleep(Duration::from_millis(50)).await;

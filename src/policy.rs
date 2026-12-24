@@ -574,6 +574,18 @@ impl Policy {
     /// gets back a name the exclusion took from it, and the name keeps going
     /// to it rather than to another provider of the same model.
     pub fn resolve_keeping(&self, catalog: &Catalog, kept: Vec<Target>) -> View {
+        self.resolve_targets(catalog, kept, |_| true)
+    }
+
+    /// Resolve the names on `provider`'s own path: its models under the names
+    /// the policy gives them, and the aliases with a target on it. No other
+    /// provider competes for a name there.
+    pub fn resolve_on(&self, provider: &str, catalog: &Catalog, kept: Vec<Target>) -> View {
+        let own = catalog.get_key_value(provider).map(|(p, models)| (p.clone(), models.clone())).into_iter().collect();
+        self.resolve_targets(&own, kept, |p| p == provider)
+    }
+
+    fn resolve_targets(&self, catalog: &Catalog, kept: Vec<Target>, served: impl Fn(&str) -> bool) -> View {
         let mut view = View::default();
         for (model, providers) in self.by_model(catalog, &kept) {
             let winner = self.winner(model, &providers);
@@ -589,8 +601,12 @@ impl Policy {
         }
         // Aliases are explicit grants and shadow catalog names.
         for (name, targets) in &self.aliases {
-            let ts: Vec<Target> =
-                targets.list().into_iter().filter_map(Target::parse).filter(|t| self.allows_provider(&t.provider)).collect();
+            let ts: Vec<Target> = targets
+                .list()
+                .into_iter()
+                .filter_map(Target::parse)
+                .filter(|t| self.allows_provider(&t.provider) && served(&t.provider))
+                .collect();
             if !ts.is_empty() {
                 view.names.insert(name.clone(), ts);
             }
@@ -638,6 +654,20 @@ impl View {
         }
         let t = Target::parse(requested)?;
         (known.contains(&t.provider) && policy.allows_model_keeping(&t.provider, &t.model, &self.kept)).then(|| vec![t])
+    }
+
+    /// Resolve a model requested on `provider`'s own path, for a view from
+    /// [`Policy::resolve_on`]: an exposed name, else any model of the provider
+    /// the policy allows or the view keeps, listed or not. `None` means the
+    /// policy refuses the model.
+    pub fn lookup_on(&self, policy: &Policy, provider: &str, requested: &str) -> Option<Vec<Target>> {
+        if let Some(t) = self.names.get(requested) {
+            return Some(t.clone());
+        }
+        let model = requested.strip_prefix(provider).and_then(|m| m.strip_prefix('/')).unwrap_or(requested);
+        policy
+            .allows_model_keeping(provider, model, &self.kept)
+            .then(|| vec![Target { provider: provider.to_string(), model: model.to_string() }])
     }
 }
 
