@@ -40,7 +40,7 @@ assets:
 products:
   xolotl:
     name: xolotl
-    version: 0.8.3
+    version: 0.8.4
     docs-version: 0.1.6
     tagline: One proxy for your LLM subscriptions, AI gateways and MCP servers.
     blurb: >-
