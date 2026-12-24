@@ -33,7 +33,7 @@ const MODEL_PATHS: [&str; 2] = ["/v1internal:streamGenerateContent", "/v1interna
 pub(super) const QUEUE_LIMIT: usize = 8 * 1024 * 1024;
 /// The most of one SSE event, or of a JSON response, read for metadata.
 const MAX_JSON_SCAN: usize = 4 * 1024 * 1024;
-/// The longest `model` or `request.session_id` kept.
+/// The longest model or session identifier kept.
 const MAX_FIELD: usize = 256;
 const MAX_TOOL_CALLS: usize = 256;
 const MAX_TOOL_NAME: usize = 128;
@@ -724,8 +724,8 @@ impl Sse {
     }
 }
 
-/// Reads the top-level `model` and `request.session_id` strings of a JSON
-/// object as it streams, and keeps nothing else.
+/// Reads the top-level `model` and the `request.session_id` or
+/// `request.sessionId` string as a JSON object streams.
 #[derive(Default)]
 struct Scanner {
     depth: usize,
@@ -799,7 +799,9 @@ impl Scanner {
             (1, true) => Some(Role::TopKey),
             (2, true) if self.in_request => Some(Role::RequestKey),
             (1, false) if self.top_key.as_deref() == Some(b"model") => Some(Role::Model),
-            (2, false) if self.in_request && self.request_key.as_deref() == Some(b"session_id") => Some(Role::Session),
+            (2, false) if self.in_request && matches!(self.request_key.as_deref(), Some(b"session_id" | b"sessionId")) => {
+                Some(Role::Session)
+            }
             _ => None,
         };
         self.string = role.map(|role| Capture { role, bytes: Vec::new(), overflow: false });
@@ -1250,6 +1252,8 @@ mod tests {
         }
         assert_eq!(scan(br#"[{"model":"no"}]"#, 1), (None, None, false));
         assert_eq!(scan(br#"{"model":7,"request":"session_id"}"#, 1), (None, None, false));
+        assert_eq!(scan(br#"{"request":{"sessionId":"checkpoint-session"}}"#, 1), (None, Some("checkpoint-session".into()), false));
+        assert_eq!(scan(br#"{"sessionId":"top","request":{"labels":{"sessionId":"nested"}}}"#, 1), (None, None, false));
         let long = format!(r#"{{"model":"{}"}}"#, "m".repeat(MAX_FIELD + 1));
         assert_eq!(scan(long.as_bytes(), 7), (None, None, true));
         let exact = format!(r#"{{"model":"{}"}}"#, "m".repeat(MAX_FIELD));

@@ -428,7 +428,8 @@ async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     let s = setup(&origin, Some(export.clone()), TEST_TIMEOUT).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root, &origin.ca], false);
 
-    let compressed_request = gzip(REQUEST_BODY).await;
+    let request_body = REQUEST_BODY.replace("session_id", "sessionId");
+    let compressed_request = gzip(&request_body).await;
     let mut model = model_request(&client).header("content-encoding", "gzip").body(compressed_request.clone()).build().unwrap();
     model.url_mut().query_pairs_mut().append_pair("compressed", "1");
     let model = client.execute(model).await.unwrap();
@@ -466,7 +467,7 @@ async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     assert_eq!((row.model.as_str(), row.upstream_model.as_str()), ("gemini-3-pro", "gemini-3-pro"));
     assert_eq!((row.session_source.as_str(), row.session_key), ("cloud-code", SessionId::sent("cloud-code", "sess-1").key));
     assert_eq!((row.input_tokens, row.output_tokens, row.cached_tokens), (Some(10), Some(5), Some(4)));
-    assert_eq!((row.request.as_str(), row.response.as_str()), (REQUEST_BODY, SSE_BODY));
+    assert_eq!((row.request.as_str(), row.response.as_str()), (request_body.as_str(), SSE_BODY));
     assert!(row.streamed && row.error.is_empty());
     assert_eq!((row.output_text.as_str(), row.stop_reason.as_str()), ("PONG", "tool_use"));
     assert_eq!(row.tool_calls, ["read_file"]);

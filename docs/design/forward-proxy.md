@@ -211,7 +211,7 @@ It reads metadata from each direction's body, separately for each direction. It 
 
 1. **Decode.** For each nonempty body, capture accepts identity or one of `gzip`, `x-gzip`, `deflate`, `br` and `zstd`. It skips an unsupported coding or a stack of codings, so each body uses at most one decoder and has no intermediate decoded stream. It processes up to `server.max_body_bytes` of decoded output (64 MiB by default). For a coded body it also passes at most `server.max_body_bytes` plus 64 KiB of compressed input to the decoder, even if decoding produces no output. Exceeding either limit stops the reading. Decode errors describe problems decoding a complete coded body. If the upstream ends an upload early, a decoder error on that partial upload only stops the reading. Forwarding errors take precedence. The client always gets the bytes the upstream sent. The export decodes the spooled body again, whole, when it builds the row, and keeps it as sent when that fails.
 2. **Read metadata** into `Observed`:
-   - **From the request:** a streaming JSON scanner keeps only the top-level `model` and `request.session_id`. `request.session_id` becomes the session digest at once: the truncated SHA-256 of source `cloud-code` and the value ([Session identity](sessions.md#session-identity)).
+   - **From the request:** a streaming JSON scanner reads the top-level `model` and the session identifier from `request.session_id` or `request.sessionId`. The capture stores the truncated SHA-256 of source `cloud-code` and the identifier ([Session identity](sessions.md#session-identity)).
    - **From the response:** each SSE `data:` event, or the JSON body, gives the last `usageMetadata`, and one tool call entry per `functionCall` part.
 
 These limits bound the capture. Every limit marked † skips metadata, which sets `Observed.complete` to false, and then the row leaves its token columns empty.
@@ -223,7 +223,7 @@ These limits bound the capture. Every limit marked † skips metadata, which set
 | Compressed input per body † | `server.max_body_bytes` plus 64 KiB for compression framing |
 | Coding layers † | One supported coding per body |
 | One SSE event, or a JSON response, read for metadata † | 4 MiB, the gateway's `MAX_JSON_SCAN` |
-| `model` and `request.session_id` † | 256 bytes each |
+| `model` and session identifier † | 256 bytes each |
 | Tool call entries † | 256 per response, names cut at 128 characters |
 
 ### The interface
@@ -325,7 +325,7 @@ The export keeps these out of every row:
 - **OAuth and sign-in.** `oauth2.googleapis.com`, `accounts.google.com` and every other host off the capture list are tunnels that xolotl can't read. On a capture host, only the two model calls are captured.
 - **Requests that are not model requests,** on any host.
 
-Bodies are exported as the client and the upstream sent them, decoded. The Code Assist envelope's own fields are not credentials. The conversation inside is exported verbatim, and can hold whatever the user, a tool or the model put in it, as every exported conversation can ([Privacy](export.md#privacy)). A destination that takes bodies has the raw `request.session_id` in its request body, as does the spool until every destination has it. A destination that doesn't keeps only the digest.
+Bodies are exported as the client and the upstream sent them, decoded. The Code Assist envelope's own fields are not credentials. The conversation inside is exported verbatim, and can hold whatever the user, a tool or the model put in it, as every exported conversation can ([Privacy](export.md#privacy)). A destination that takes bodies has the raw session identifier in its request body, as does the spool until every destination has it. A destination that doesn't keeps only the digest.
 
 ## Shutdown
 
