@@ -89,7 +89,7 @@ xolotl policies put examples/policies/devcontainer.toml
 xolotl keys issue --policy devcontainer --name laptop --ttl 90d
 
 # Use
-export ANTHROPIC_BASE_URL=http://xolotl:8317
+export ANTHROPIC_BASE_URL=http://xolotl:8317/claude
 export ANTHROPIC_AUTH_TOKEN=$(bao kv get -field=api_key secret/xolotl/keys/devcontainer/laptop)
 claude
 ```

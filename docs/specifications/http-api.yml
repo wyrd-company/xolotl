@@ -1,9 +1,9 @@
 title: Xolotl HTTP API specification
-summary: Canonical product-owned OpenAPI 3.1 contract for Xolotl's LLM proxy, passthrough, MCP gateway, management hub, health, and admin HTTP endpoints.
+summary: Canonical product-owned OpenAPI 3.1 contract for Xolotl's LLM proxy, provider path, MCP gateway, management hub, health, and admin HTTP endpoints.
 scope:
   - Public health probes (/healthz, /readyz).
   - LLM inference, model catalog, token count, and compaction endpoints (/v1/*, /backend-api/codex/*).
-  - Provider and OpenCode Go passthrough routes (/{provider}/{rest}, /opencode-go/{rest}).
+  - Provider paths (/{provider}/v1/models, /{provider}/{rest}), including the OpenCode Go passthrough.
   - Streamable HTTP code-mode MCP server (/mcp).
   - CLIProxyAPI-compatible T3 Code management hub endpoints (/v0/management/*).
   - Admin and browser session API (/admin/*).

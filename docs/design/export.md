@@ -18,7 +18,7 @@ What the guarantee depends on:
 
 ## Capture
 
-The export follows `Accounting`, which every account kind shares: the pool (`Subscriptions::execute`) and the gateway (`Gateway::execute`, `Gateway::passthrough`) each build one for each attempt, and it writes the request log row. So the export covers every request of a client key that reaches an account, of any kind, with or without a session ([Sessions and context](sessions.md)): the wire formats, the other `/v1/...` endpoints such as embeddings and OCR, and passthroughs. It leaves out `count_tokens`, which is not an exchange, and the bootstrap admin token, which has no client key. A new kind of account is exported once its requests go through `Accounting` with the capture, with no code of its own in the export.
+The export follows `Accounting`, which every account kind shares: the pool (`Subscriptions::execute`) and the gateway (`Gateway::execute`, `Gateway::passthrough`) each build one for each attempt, and it writes the request log row. So the export covers every request of a client key that reaches an account, of any kind, with or without a session ([Sessions and context](sessions.md)): the wire formats, the other `/v1/...` endpoints such as embeddings and OCR, and everything under a provider path. It leaves out `count_tokens`, which is not an exchange, and the bootstrap admin token, which has no client key. A new kind of account is exported once its requests go through `Accounting` with the capture, with no code of its own in the export.
 
 | Part | Taken by | When |
 |---|---|---|

@@ -40,11 +40,11 @@ Every upstream credential is an account of one kind ([Accounts and account kinds
 
 ## Request path
 
-One router on one listener (`server.listen`) serves every route: the LLM endpoints, the passthroughs, `/mcp`, `/v0/management`, `/admin` and the web UI. Access is split by key scope, not by port.
+One router on one listener (`server.listen`) serves every route: the LLM endpoints, the provider paths, `/mcp`, `/v0/management`, `/admin` and the web UI. Access is split by key scope, not by port.
 
 1. `authorize` takes the key from `Authorization` (Bearer or bare), `x-api-key` or `x-management-key`, and resolves it to a principal: client id plus policy. The bootstrap admin token resolves to an unrestricted policy. Without a key, an `/admin` route also accepts a web UI session.
 2. The route checks the scope it needs (`proxy`, `mcp`, `management`, `keys` or `admin`).
-3. LLM endpoints resolve `model` through the policy, count the request against the policy's [rate limits](limits.md) (429 when one is reached) and dispatch to a pool or a provider account, translating the request when the provider doesn't speak the endpoint's format ([Routing](routing.md)). Passthroughs check only the provider (and `model`, when the body is JSON).
+3. LLM endpoints resolve `model` through the policy, count the request against the policy's [rate limits](limits.md) (429 when one is reached) and dispatch to a pool or a provider account, translating the request when the provider doesn't speak the endpoint's format ([Routing](routing.md)). On a [provider path](routing.md#provider-paths), LLM requests take the same way for that provider alone and are never translated; anything else is passed through after checking the provider (and `model`, when the body is JSON).
 4. Responses are relayed as they arrive. `TapStream` (`src/proxy.rs`) reads token usage from the upstream JSON or SSE body on the way through, and `Accounting` writes the request log row and metrics, counts the tokens against the rate limits, and updates the request's session and its key's tool counts, when the response finishes. A translated response is translated after this tap, so usage always comes from what the upstream sent.
 
 ## Background tasks
@@ -72,7 +72,7 @@ On graceful shutdown the server makes one last attempt to save unsaved credentia
 |---|---|
 | `src/main.rs`, `src/cli.rs` | CLI parsing; `serve` and the admin API client |
 | `src/config.rs` | TOML config, defaults, validation |
-| `src/server/mod.rs` | Router, auth, LLM routing, passthroughs, background tasks |
+| `src/server/mod.rs` | Router, auth, LLM routing, provider paths, background tasks |
 | `src/server/admin.rs` | `/admin` API used by the CLI and the web UI |
 | `src/server/session.rs`, `src/server/ui.rs` | Web UI sign-in and sessions; its static files |
 | `ui/` | Web UI source (Vite, React, Tailwind, shadcn/ui) |

@@ -4,7 +4,7 @@ order: 18
 product: xolotl
 ---
 
-This guide shows how to call Xolotl's LLM endpoints, provider passthroughs, code-mode MCP server, and T3 Code management hub endpoints from application code. All examples use `XOLOTL_URL` (for example `http://xolotl:8317`) and `XOLOTL_API_KEY` (a client key issued under a policy with the required scope).
+This guide shows how to call Xolotl's LLM endpoints, provider paths, code-mode MCP server, and T3 Code management hub endpoints from application code. All examples use `XOLOTL_URL` (for example `http://xolotl:8317`) and `XOLOTL_API_KEY` (a client key issued under a policy with the required scope).
 
 Xolotl accepts client keys in `Authorization: Bearer <key>`, bare `Authorization`, `x-api-key`, or `x-management-key`.
 
@@ -48,9 +48,16 @@ curl -fsS "$XOLOTL_URL/v1/messages" \
 
 To estimate prompt size before inference, call `POST /v1/messages/count_tokens`. Native Messages providers answer directly; translated targets return a local UTF-8 byte estimate with `"estimated": true` and an `x-xolotl-token-count` header.
 
-## Use provider passthroughs
+## Call one provider on its own path
 
-Call `/<provider>/<path>` (or `/opencode-go/<path>`) with any HTTP method to reach provider-specific endpoints outside standard chat, such as OCR, embeddings, or account billing queries. Xolotl strips the client key and injects the provider credential from OpenBao:
+Put a provider's name in front of the path to reach that provider and no other: `/claude`, `/codex`, `/grok`, `/opencode-go`, or the name of a provider account such as `/vercel`. An SDK works there with only its base URL changed:
+
+- OpenAI SDKs: `<XOLOTL_URL>/<provider>/v1`
+- Anthropic SDKs: `<XOLOTL_URL>/<provider>`
+
+`GET /<provider>/v1/models` lists the models your key can use there. Requests are not translated, so call an endpoint the provider speaks. See [One path per provider](routing-and-sessions.md#one-path-per-provider).
+
+On a provider account and `/opencode-go`, every other path and method is passed through too, such as OCR, embeddings, or account billing queries. Xolotl strips the client key and injects the provider credential from OpenBao:
 
 ```sh
 curl -fsS "$XOLOTL_URL/mistral/v1/ocr" \

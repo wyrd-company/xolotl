@@ -130,7 +130,7 @@ Expected output: a JSON-RPC result with `"isError": false` and the matched note 
 
 We verified server readiness, listed policy-filtered models, completed a chat request through `/v1/chat/completions`, discovered allowed MCP tools with `search`, and invoked an upstream tool inside the QuickJS sandbox with `execute`.
 
-- Explore SDK snippets, passthroughs, and `execute` patterns in [Integrate SDKs and MCP code mode](integrate-sdks.md).
+- Explore SDK snippets, provider paths, and `execute` patterns in [Integrate SDKs and MCP code mode](integrate-sdks.md).
 - Automate client key creation and revocation in [Automate client key provisioning](automate-keys.md).
 - Look up every endpoint, request/response schema, and error shape in the [HTTP API reference](api-reference.md) or download [http-api.openapi.yml](definitions/http-api.openapi.yml).
 - Check server settings, precedence, and defaults in the [Configuration reference](configuration.md) or download [configuration.schema.v1.json](definitions/configuration.schema.v1.json).

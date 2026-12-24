@@ -88,7 +88,7 @@ A model's switch in the editor writes `models`.
 | `rules` | Allow and deny globs on `model` or `provider/model`, in order: `{ allow = "…" }` or `{ deny = "…" }`. The first that matches decides. See [Model names](#model-names) |
 | `models` | `provider/model` → `true` or `false`, for models no rule matches |
 | `deny_other_models` | `true` denies a model that no rule matches and `models` does not list. Default `false` |
-| `precedence` | Provider order for a model name that several providers serve |
+| `precedence` | Provider order for a model name that several providers serve. Not used on a [provider's own path](routing-and-sessions.md#one-path-per-provider) |
 | `winners` | Per-model provider choice, before `precedence` |
 | `renames` | `provider/model` → the name keys see instead of its plain name |
 | `aliases` | Extra names. Each maps to one `provider/model`, or to a list tried in order |
@@ -102,7 +102,7 @@ A model's switch in the editor writes `models`.
 
 | Scope | Allows |
 |---|---|
-| `proxy` | The LLM endpoints (`/v1/...`) and the passthroughs |
+| `proxy` | The LLM endpoints (`/v1/...`) and each provider's own path (`/<provider>/...`) |
 | `mcp` | The MCP gateway at `/mcp` |
 | `egress` | HTTPS CONNECT on the [forward proxy](forward-proxy.md) |
 | `management` | The T3 Code hubs endpoints (`/v0/management/...`) |
@@ -283,7 +283,7 @@ When you exclude the model later, with a rule, its `models` switch or
   that stays on one account ([Context lock](accounts.md#context-lock)) stays
   there.
 - A session that never used the model can't use it. It gets a 404, or a 403
-  through a passthrough.
+  on a provider's own path.
 
 Xolotl tells sessions apart by the session ID each client sends: Claude Code,
 Codex, Grok and OpenCode all send one. A client that sends no session ID gets a
@@ -333,7 +333,7 @@ Every field is optional. A missing limit is no limit. A limit must be at least
 
 | Limit | Counts |
 |---|---|
-| `requests_per_minute`, `requests_per_day` | Requests to `/v1/...`, `/backend-api/codex/...`, the passthroughs and `/opencode-go/...`. An alias that falls back to its next target counts once |
+| `requests_per_minute`, `requests_per_day` | Requests to `/v1/...`, `/backend-api/codex/...` and the provider paths (`/<provider>/...`). An alias that falls back to its next target counts once |
 | `tokens_per_minute`, `tokens_per_day` | Input plus output tokens, as the upstream reports them. Input includes cache reads and writes |
 
 - **Windows** slide: a minute is the last 60 seconds, a day the last 24 hours.

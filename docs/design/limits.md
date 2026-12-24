@@ -23,12 +23,12 @@ Every field is optional; a missing one is unlimited. Values must be at least 1: 
 
 | Limit | Counts |
 |---|---|
-| `requests_per_minute`, `requests_per_day` | Requests admitted to an LLM endpoint: `/v1/...`, `/backend-api/codex/...`, gateway passthroughs (`/<provider>/...`) and `/opencode-go/...`. An alias that falls back to its next target is one request. |
-| `tokens_per_minute`, `tokens_per_day` | Input plus output tokens, as the upstream reports them in the response. Input includes cache reads and writes. A streamed Chat Completions request (also through a passthrough) always asks the upstream for its usage chunk (`stream_options.include_usage`), so the client gets one extra chunk with empty `choices` even if it didn't ask for it. |
+| `requests_per_minute`, `requests_per_day` | Requests admitted to an LLM endpoint: `/v1/...`, `/backend-api/codex/...` and the provider paths (`/<provider>/...`). An alias that falls back to its next target is one request. |
+| `tokens_per_minute`, `tokens_per_day` | Input plus output tokens, as the upstream reports them in the response. Input includes cache reads and writes. A streamed Chat Completions request always asks the upstream for its usage chunk (`stream_options.include_usage`), so the client gets one extra chunk with empty `choices` even if it didn't ask for it. |
 
 There is no spend limit. Subscription accounts have no per-request price, and xolotl has no price list for provider accounts. Token budgets apply to both.
 
-`/v1/models`, `/mcp`, the management API and the admin API are not limited.
+The model lists (`/v1/models`, `/<provider>/v1/models`), `/mcp`, the management API and the admin API are not limited.
 
 ## Windows and counting
 
@@ -49,7 +49,7 @@ Every 60 s keys with nothing left in the day window are dropped.
 
 ## Responses
 
-A request over a limit gets `429` with `retry-after`: the seconds until enough of the window has passed for the limit to admit a request. For tokens this is when consumption drops below the limit. The body is a `rate_limit_error` in the shape of the endpoint that was called: Anthropic's for `/v1/messages` (and passthrough paths under `v1/messages`), OpenAI's otherwise. The message names the limit and whether it counts the key or the policy.
+A request over a limit gets `429` with `retry-after`: the seconds until enough of the window has passed for the limit to admit a request. For tokens this is when consumption drops below the limit. The body is a `rate_limit_error` in the shape of the endpoint that was called: Anthropic's for `/v1/messages` (also under a provider path), OpenAI's otherwise. The message names the limit and whether it counts the key or the policy.
 
 ## Visibility
 
