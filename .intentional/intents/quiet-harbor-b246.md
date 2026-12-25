@@ -9,6 +9,7 @@ Policies name models with `renames` alone, and each rename belongs to its provid
 - A model has one name. An alias is dropped, with a warning in the log, if its model already has a rename or another alias.
 - A renamed model is listed under its new name only. Its own name still works in requests.
 - An alias could reach a model that the policy's rules deny. A rename can't: add an allow rule for the model.
+- An alias could give the name of a model the provider lists to one it serves without listing it. A rename can't: the listed model keeps its name.
 - An alias no longer falls back to its other targets.
 
 `xolotl policies put` refuses a file that still has a removed field. `translated_endpoints` is gone from the model lists and the admin API. In a policy's view, each entry of `models` has a `provider`, a `name` and a `model` instead of `targets` and `alias`, `taken_by` is the name of a model, and `shared` is gone.

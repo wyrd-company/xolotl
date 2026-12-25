@@ -215,11 +215,12 @@ export function toDraft(p: Policy | null): Draft {
 }
 
 export function toPolicy(d: Draft): Policy {
-  // A blank name, or the model's own, is no rename.
+  // A blank name is no rename. The model's own name can be one: it says that the
+  // provider serves a model it doesn't list.
   const renames = Object.fromEntries(
     Object.entries(d.renames)
       .map(([t, n]) => [t, n.trim()])
-      .filter(([t, n]) => n && n !== t.slice(t.indexOf("/") + 1)),
+      .filter(([, n]) => n),
   );
   const all = d.providers.includes("*");
   const allows = (p: string) => all || d.providers.includes(p);

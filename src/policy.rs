@@ -246,10 +246,10 @@ fn upgrade_rules(stored: &mut Map<String, Value>, changes: &mut Vec<String>) -> 
 /// - `precedence` and `winners` chose the provider of a shared name, and have
 ///   no meaning now.
 /// - An alias named one or more `provider/model` targets. It becomes a rename
-///   of its first target on each provider, unless it is that model's own name,
-///   which works without one. A model has one name, so an alias of a model that
+///   of its first target on each provider. A model has one name, so an alias of a model that
 ///   already has a rename is dropped, and `changes` says so because requests
-///   for that name stop working.
+///   for that name stop working. An alias that is the model's own name gives
+///   way to any other, as the model's own name works beside a rename.
 fn upgrade_names(stored: &mut Map<String, Value>, changes: &mut Vec<String>) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -267,6 +267,7 @@ fn upgrade_names(stored: &mut Map<String, Value>, changes: &mut Vec<String>) -> 
         Some(renames) => serde_json::from_value(renames).context("renames")?,
         None => BTreeMap::new(),
     };
+    let mut own_names = Vec::new();
     for (alias, targets) in aliases {
         let targets = match targets {
             Targets::One(target) => vec![target],
@@ -277,6 +278,7 @@ fn upgrade_names(stored: &mut Map<String, Value>, changes: &mut Vec<String>) -> 
             let t = Target::parse(&target).with_context(|| format!("alias {alias:?}: target {target:?} must be provider/model"))?;
             let first = providers.insert(t.provider);
             if first && t.model == alias {
+                own_names.push((target, alias.clone()));
                 continue;
             }
             if first && !renames.contains_key(&target) {
@@ -286,6 +288,10 @@ fn upgrade_names(stored: &mut Map<String, Value>, changes: &mut Vec<String>) -> 
                     .push(format!("alias {alias:?} no longer reaches {target}: a model has one name, and a name one model of a provider"));
             }
         }
+    }
+    // A rename under any name keeps the model's own name working.
+    for (target, alias) in own_names {
+        renames.entry(target).or_insert(alias);
     }
     stored.insert("renames".into(), serde_json::to_value(renames)?);
     Ok(())
@@ -526,7 +532,7 @@ impl Policy {
     /// The provider needn't list that model, but a name that belongs elsewhere
     /// is refused here rather than left to the provider: one another provider
     /// lists or has in front, or one the policy made up for a model that isn't
-    /// here.
+    /// here. A model the policy renames on this provider is here, listed or not.
     pub fn lookup(&self, provider: &str, catalog: &Catalog, kept: &[Target], requested: &str) -> Result<Target, Refused> {
         let target = |model: &str| Target { provider: provider.to_string(), model: model.to_string() };
         if let Some(model) = self.names(provider, catalog, kept).get(requested) {
@@ -534,7 +540,8 @@ impl Policy {
         }
         let own = requested.strip_prefix(provider).and_then(|m| m.strip_prefix('/'));
         let model = own.unwrap_or(requested);
-        if own.is_none() && !catalog.get(provider).is_some_and(|models| models.contains(model)) {
+        let here = catalog.get(provider).is_some_and(|models| models.contains(model)) || self.rename(provider, model).is_some();
+        if own.is_none() && !here {
             let elsewhere = catalog
                 .iter()
                 .filter(|(p, _)| *p != provider)
@@ -633,6 +640,14 @@ mod tests {
         assert_eq!(model("vercel", "anthropic/claude-opus-5"), Ok("anthropic/claude-opus-5".into()), "its own name keeps working");
         assert_eq!(model("claude", "claude-opus-5"), Ok("claude-opus-5".into()));
         assert_eq!(model("claude", "kimi"), Err(Refused::NotHere), "another provider's name");
+
+        // A renamed model is the provider's, even if only another provider lists it.
+        assert_eq!(model("claude", "minimax-m3"), Err(Refused::NotHere));
+        p.renames.insert("claude/minimax-m3".into(), "mini".into());
+        for name in ["mini", "minimax-m3"] {
+            assert_eq!(p.lookup("claude", &catalog(), &[], name).map(|t| t.qualified()), Ok("claude/minimax-m3".into()), "{name}");
+        }
+        p.renames.remove("claude/minimax-m3");
 
         // A model the provider no longer lists takes no name from one it does.
         p.renames.insert("claude/retired".into(), "claude-haiku-5-5".into());
@@ -835,6 +850,7 @@ mod tests {
                 "fast": ["codex/gpt-6-codex", "vercel/kimi-k3", "vercel/anthropic/claude-opus-5"],
                 "go": "opencode-go/kimi-k3", "go-too": "opencode-go/kimi-k3", "big": "claude/claude-opus-5",
                 "claude-haiku-5-5": "claude/claude-haiku-5-5", "small": "claude/claude-haiku-5-5",
+                "minimax-m3": "vercel/minimax-m3",
             },
         })))
         .unwrap();
@@ -846,7 +862,10 @@ mod tests {
             ("codex/gpt-6-codex", "fast"),
             ("opencode-go/kimi-k3", "go"),
             ("vercel/kimi-k3", "fast"),
+            ("vercel/minimax-m3", "minimax-m3"),
         ];
+        // Vercel serves it without listing it, and another provider lists it.
+        assert!(p.lookup("vercel", &catalog(), &[], "minimax-m3").is_ok());
         assert_eq!(p.renames, want.into_iter().map(|(m, n)| (m.to_string(), n.to_string())).collect(), "one name per model");
 
         for (record, why) in [
