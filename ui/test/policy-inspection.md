@@ -14,8 +14,8 @@ Seed the fixture before starting Xolotl:
 
 - Configure static `fixture-model` entries for both `codex` and `claude`.
 - Store policy `routes` with providers `codex` and `claude`, scope `proxy`,
-  `accounts.codex = ["*"]` and alias `fast = ["codex/fixture-model",
-  "claude/fixture-model"]`. No subscription accounts are needed.
+  `accounts.codex = ["*"]` and rename `"codex/fixture-model" = "fast"`. No
+  subscription accounts are needed.
 - Store policies `broken` and `blocked` with `name`, empty providers,
   scope `management`, and an unknown field so they cannot load.
 - Store an active synthetic key `blocked/client` under `blocked` with
@@ -35,7 +35,7 @@ node policy-inspection.browser.cjs
 `PLAYWRIGHT_MODULE` optionally names a module path when Playwright is installed
 outside the script directory. The output `acceptance.json` starts failed and
 becomes passed only after every assertion completes. It records each completed
-check and runtime errors. Screenshots include resolved routes, status/account
+check and runtime errors. Screenshots include resolved models, status/account
 failures, rejected deletion, save warnings, the untouched form and draft validation. `policy-routes.png` regenerates
 `docs/user/assets/policy-routes.png` at a 1440px desktop viewport.
 

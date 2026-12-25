@@ -1,5 +1,5 @@
 // The policy editor's model list: ordered rules, per-model switches,
-// sorting, aliases, and provider health.
+// sorting, and provider health.
 
 import { hasCredential } from "./api";
 
@@ -10,21 +10,10 @@ export interface Candidate {
   allowed: boolean;
   /** The glob that decided, if any. */
   rule: string | null;
-  /** The name that reaches it first; null if denied, it lost its plain name, or the name was taken. */
+  /** The name keys see it under; null if it is denied or the name was taken. */
   name: string | null;
-  /** What serves the name it would have had instead. */
-  taken_by?: { kind: "alias" } | { kind: "rename"; target: string };
-}
-
-/**
- * Every alias with `target` among its targets. Aliases are explicit grants:
- * they reach the target even when the policy denies it.
- */
-export function aliasesReaching(aliases: { name: string; targets: string[] }[], target: string) {
-  return aliases.flatMap((a, index) => {
-    const at = a.targets.indexOf(target);
-    return at < 0 ? [] : [{ index, name: a.name, fallback: at > 0 }];
-  });
+  /** The provider's model that is renamed to the name this one would have had. */
+  taken_by?: string;
 }
 
 export const qualified = (c: { provider: string; model: string }) => `${c.provider}/${c.model}`;

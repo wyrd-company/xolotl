@@ -41,23 +41,27 @@ async fn claude_code() {
     let turn = |model: &str, messages: Vec<Value>| json!({"model": model, "stream": true, "messages": messages});
     let said = |t: &str| json!({"role": "assistant", "content": text(t)});
     let asked = |t: &str| json!({"role": "user", "content": text(t)});
-    assert_eq!(post(&h, &key, "/v1/messages", &session, turn("qwen3", vec![first])).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/messages", &session, turn("qwen3", vec![first])).await, 200);
     put(&h, excluding_qwen().remove(0).1).await;
 
     let later = messages(vec![said("ok"), asked("again please")]);
-    assert_eq!(post(&h, &key, "/v1/messages", &session, turn("qwen3", later.clone())).await, 200, "the next turn");
+    assert_eq!(post(&h, &key, "/llama/v1/messages", &session, turn("qwen3", later.clone())).await, 200, "the next turn");
     let compact = [later.clone(), vec![said("ok"), asked("CRITICAL: Respond with TEXT ONLY. Summarize the conversation.")]].concat();
-    assert_eq!(post(&h, &key, "/v1/messages", &session, turn("qwen3", compact)).await, 200, "the compaction");
+    assert_eq!(post(&h, &key, "/llama/v1/messages", &session, turn("qwen3", compact)).await, 200, "the compaction");
     let compacted =
         vec![asked("This session is being continued from a previous conversation. Summary: ..."), said("ok"), asked("after compaction")];
-    assert_eq!(post(&h, &key, "/v1/messages", &session, turn("qwen3", compacted.clone())).await, 200, "the turn after it");
+    assert_eq!(post(&h, &key, "/llama/v1/messages", &session, turn("qwen3", compacted.clone())).await, 200, "the turn after it");
     let agent = [session[0], ("x-claude-code-agent-id", "aa90a739fc2754e4c")];
-    assert_eq!(post(&h, &key, "/v1/messages", &agent, turn("qwen3", vec![asked("Say hi from the subagent.")])).await, 200, "a subagent");
+    assert_eq!(
+        post(&h, &key, "/llama/v1/messages", &agent, turn("qwen3", vec![asked("Say hi from the subagent.")])).await,
+        200,
+        "a subagent"
+    );
     let switched = vec![compacted[0].clone(), said("ok"), asked("after compaction"), said("ok"), asked("switching model")];
-    assert_eq!(post(&h, &key, "/v1/messages", &session, turn("busy", switched.clone())).await, 200, "a switch");
-    assert_eq!(post(&h, &key, "/v1/messages", &session, turn("qwen3", switched)).await, 200, "and back");
+    assert_eq!(post(&h, &key, "/llama/v1/messages", &session, turn("busy", switched.clone())).await, 200, "a switch");
+    assert_eq!(post(&h, &key, "/llama/v1/messages", &session, turn("qwen3", switched)).await, 200, "and back");
     let other = [("x-claude-code-session-id", "another-session")];
-    assert_eq!(post(&h, &key, "/v1/messages", &other, turn("qwen3", vec![reminder()])).await, 404);
+    assert_eq!(post(&h, &key, "/llama/v1/messages", &other, turn("qwen3", vec![reminder()])).await, 403);
 }
 
 #[tokio::test]
@@ -76,13 +80,13 @@ async fn codex() {
     };
     let turn = |model: &str, input: Vec<Value>| json!({"model": model, "stream": true, "prompt_cache_key": thread, "input": input});
     let first = [opening(), vec![msg("user", "hello there")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", first.clone())).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", first.clone())).await, 200);
     put(&h, excluding_qwen().remove(0).1).await;
 
     let later = [first, vec![msg("assistant", "ok"), msg("user", "again please")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", later.clone())).await, 200, "the next turn");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", later.clone())).await, 200, "the next turn");
     let compact = [later, vec![msg("assistant", "ok"), msg("user", "You are performing a CONTEXT CHECKPOINT COMPACTION.")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", compact)).await, 200, "the compaction");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", compact)).await, 200, "the compaction");
     // After it, the history is rebuilt: the first user turn moves, and no earlier output is left.
     let compacted = vec![
         msg("developer", "You are a coding agent running in the Codex CLI."),
@@ -91,13 +95,13 @@ async fn codex() {
         msg("user", "Another language model started to solve this problem..."),
         msg("user", "after compaction"),
     ];
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", compacted.clone())).await, 200, "the turn after it");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", compacted.clone())).await, 200, "the turn after it");
     let switched = [compacted, vec![msg("assistant", "ok"), msg("developer", "<model_switch>"), msg("user", "switching model")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("busy", switched.clone())).await, 200, "a switch");
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", switched)).await, 200, "and back");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("busy", switched.clone())).await, 200, "a switch");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", switched)).await, 200, "and back");
     let other = [("session-id", "another-thread"), ("thread-id", "another-thread")];
     let start = [opening(), vec![msg("user", "hello there")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &other, turn("qwen3", start)).await, 404);
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &other, turn("qwen3", start)).await, 403);
 }
 
 #[tokio::test]
@@ -117,20 +121,20 @@ async fn grok() {
     let turn =
         |model: &str, cache: &str, input: Vec<Value>| json!({"model": model, "stream": true, "prompt_cache_key": cache, "input": input});
     let first = [opening(), vec![msg("user", "<user_query> hello there </user_query>")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", id, first.clone())).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", id, first.clone())).await, 200);
     put(&h, excluding_qwen().remove(0).1).await;
 
     let later = [first, vec![msg("assistant", "ok"), msg("user", "<user_query> again please </user_query>")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", id, later.clone())).await, 200, "the next turn");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", id, later.clone())).await, 200, "the next turn");
     // A turn summary: the same session, another conversation, on the conversation's model.
     let summary = [("x-grok-session-id", id), ("x-grok-conv-id", "turn-summary-5a491466")];
     let line = vec![msg("system", "Write an ultra-short dashboard line."), msg("user", "<user_message> hello there </user_message>")];
-    assert_eq!(post(&h, &key, "/v1/responses", &summary, turn("qwen3", "turn-summary-5a491466", line)).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &summary, turn("qwen3", "turn-summary-5a491466", line)).await, 200);
     // A title refresh carries the conversation on its model.
     let title = [("x-grok-session-id", id), ("x-grok-conv-id", "title-refresh-fcb31d47")];
     let refresh =
         [later.clone(), vec![msg("assistant", "ok"), msg("user", "<system-reminder>Generate a session title</system-reminder>")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &title, turn("qwen3", id, refresh)).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &title, turn("qwen3", id, refresh)).await, 200);
     // After a compaction the first user turn stays, and no earlier output is left.
     let compacted = [
         opening(),
@@ -140,16 +144,20 @@ async fn grok() {
         ],
     ]
     .concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", id, compacted.clone())).await, 200, "the turn after a compaction");
+    assert_eq!(
+        post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", id, compacted.clone())).await,
+        200,
+        "the turn after a compaction"
+    );
     let summary_after =
         vec![msg("system", "Write an ultra-short dashboard line."), msg("user", "<user_message> after compaction </user_message>")];
-    assert_eq!(post(&h, &key, "/v1/responses", &summary, turn("qwen3", "turn-summary-89267f56", summary_after)).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &summary, turn("qwen3", "turn-summary-89267f56", summary_after)).await, 200);
     let switched = [compacted, vec![msg("assistant", "ok"), msg("user", "<user_query> switching model </user_query>")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("busy", id, switched.clone())).await, 200, "a switch");
-    assert_eq!(post(&h, &key, "/v1/responses", &session, turn("qwen3", id, switched)).await, 200, "and back");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("busy", id, switched.clone())).await, 200, "a switch");
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &session, turn("qwen3", id, switched)).await, 200, "and back");
     let other = [("x-grok-session-id", "another-session"), ("x-grok-conv-id", "another-session")];
     let start = [opening(), vec![msg("user", "<user_query> hello there </user_query>")]].concat();
-    assert_eq!(post(&h, &key, "/v1/responses", &other, turn("qwen3", "another-session", start)).await, 404);
+    assert_eq!(post(&h, &key, "/llama/v1/responses", &other, turn("qwen3", "another-session", start)).await, 403);
 }
 
 #[tokio::test]
@@ -167,26 +175,26 @@ async fn opencode() {
         msg("user", "Generate a title for this conversation: "),
         msg("user", "\"hello there\""),
     ];
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &session, turn("busy", title)).await, 200);
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &session, turn("qwen3", first.clone())).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &session, turn("busy", title)).await, 200);
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &session, turn("qwen3", first.clone())).await, 200);
     put(&h, excluding_qwen().remove(0).1).await;
 
     let later = [first, vec![msg("assistant", "ok"), msg("user", "again please")]].concat();
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &session, turn("qwen3", later)).await, 200, "the next turn");
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &session, turn("qwen3", later)).await, 200, "the next turn");
     // A compaction starts over from a summary: a new first user turn.
     let compact = vec![msg("system", "You are opencode."), msg("user", "Summarize the conversation so far.")];
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &session, turn("qwen3", compact)).await, 200, "the compaction");
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &session, turn("qwen3", compact)).await, 200, "the compaction");
     let compacted = vec![
         msg("system", "You are opencode."),
         msg("user", "What did we do so far? ..."),
         msg("assistant", "ok"),
         msg("user", "after compaction"),
     ];
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &session, turn("qwen3", compacted.clone())).await, 200, "the turn after it");
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &session, turn("qwen3", compacted.clone())).await, 200, "the turn after it");
     let switched = [compacted, vec![msg("assistant", "ok"), msg("user", "switching model")]].concat();
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &session, turn("busy", switched.clone())).await, 200, "a switch");
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &session, turn("qwen3", switched)).await, 200, "and back");
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &session, turn("busy", switched.clone())).await, 200, "a switch");
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &session, turn("qwen3", switched)).await, 200, "and back");
     let other = [("x-opencode-session-id", "ses_another")];
     let start = vec![msg("system", "You are opencode, an interactive CLI tool."), msg("user", "\"hello there\"")];
-    assert_eq!(post(&h, &key, "/v1/chat/completions", &other, turn("qwen3", start)).await, 404);
+    assert_eq!(post(&h, &key, "/llama/v1/chat/completions", &other, turn("qwen3", start)).await, 403);
 }

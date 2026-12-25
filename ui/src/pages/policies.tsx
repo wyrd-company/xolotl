@@ -183,9 +183,6 @@ export interface Draft {
   models: Record<string, boolean>;
   /** Deny models that no rule matches and that have no switch. */
   denyOther: boolean;
-  precedence: string[];
-  winners: Record<string, string>;
-  aliases: { id: string; name: string; targets: string[] }[];
   renames: Record<string, string>;
   mcpServers: string[];
   allowTools: string;
@@ -208,9 +205,6 @@ export function toDraft(p: Policy | null): Draft {
     rules: (p?.rules ?? []).map((r) => ("allow" in r ? { id: rowId(), pattern: r.allow, allow: true } : { id: rowId(), pattern: r.deny, allow: false })),
     models: p?.models ?? {},
     denyOther: p?.deny_other_models ?? false,
-    precedence: p?.precedence ?? [],
-    winners: p?.winners ?? {},
-    aliases: Object.entries(p?.aliases ?? {}).map(([name, t]) => ({ id: rowId(), name, targets: Array.isArray(t) ? t : [t] })),
     renames: p?.renames ?? {},
     mcpServers: p?.mcp_servers ?? [],
     allowTools: (p?.allow_tools ?? []).join("\n"),
@@ -221,12 +215,7 @@ export function toDraft(p: Policy | null): Draft {
 }
 
 export function toPolicy(d: Draft): Policy {
-  const aliases: Record<string, string | string[]> = {};
-  for (const a of d.aliases) {
-    const targets = a.targets.map((t) => t.trim()).filter(Boolean);
-    if (a.name.trim()) aliases[a.name.trim()] = targets.length === 1 ? targets[0] : targets;
-  }
-  // A blank name, or the plain name itself, is no rename.
+  // A blank name, or the model's own, is no rename.
   const renames = Object.fromEntries(
     Object.entries(d.renames)
       .map(([t, n]) => [t, n.trim()])
@@ -257,9 +246,6 @@ export function toPolicy(d: Draft): Policy {
     rules: d.rules.filter((r) => r.pattern.trim()).map((r) => (r.allow ? { allow: r.pattern.trim() } : { deny: r.pattern.trim() })),
     models: d.models,
     deny_other_models: d.denyOther || undefined,
-    precedence: d.precedence,
-    winners: d.winners,
-    aliases,
     renames,
     mcp_servers: d.mcpServers,
     allow_tools: lines(d.allowTools),
@@ -267,12 +253,6 @@ export function toPolicy(d: Draft): Policy {
     key_policies: lines(d.keyPolicies),
     limits,
   };
-}
-
-/** The server's default order: subscription pools, then gateway providers alphabetically. */
-function defaultOrder(providers: string[]): string[] {
-  const subs = SUB_PROVIDERS.filter((p) => providers.includes(p));
-  return [...subs, ...providers.filter((p) => !(SUB_PROVIDERS as string[]).includes(p)).sort()];
 }
 
 function useDebounced<T>(value: T, ms: number): T {
@@ -296,8 +276,6 @@ function PolicyEditor({ initial, keyCount, keysReady, onSaved }: { initial: Poli
   const health = (p: string) => providerHealth(p, SUB_PROVIDERS, accounts.data ?? [], gateway.data ?? [], draft.accounts);
   const all = draft.providers.includes("*");
   const allowed = all ? known : known.filter((p) => draft.providers.includes(p));
-  // Precedence as shown: the saved order first, then the rest in default order.
-  const order = [...draft.precedence.filter((p) => allowed.includes(p)), ...defaultOrder(allowed).filter((p) => !draft.precedence.includes(p))];
 
   const policy = useMemo(() => toPolicy(draft), [draft]);
   const debounced = useDebounced(policy, 400);
@@ -326,12 +304,6 @@ function PolicyEditor({ initial, keyCount, keysReady, onSaved }: { initial: Poli
     success: `Deleted policy ${initial?.name}`,
     onSuccess: () => navigate("/policies"),
   });
-
-  function move(i: number, by: number) {
-    const next = [...order];
-    [next[i], next[i + by]] = [next[i + by], next[i]];
-    set("precedence", next);
-  }
 
   return (
     <form
@@ -435,7 +407,6 @@ function PolicyEditor({ initial, keyCount, keysReady, onSaved }: { initial: Poli
         fetching={previewPending}
         error={previewError}
         health={health}
-        precedence={{ order, move, reset: draft.precedence.length > 0 ? () => set("precedence", []) : undefined }}
       />
 
       <PolicyInspection view={previewData} error={previewError} pending={previewPending} retry={() => preview.refetch()} />

@@ -137,10 +137,8 @@ impl Outcome {
 impl SessionModels {
     /// Record that the session used `target` once `resp` has answered: a
     /// 2xx response whose body completes ([`Outcome`]). A failed stream, or
-    /// a client that leaves before the end, records nothing. `None` for a
-    /// target the session can't keep, one only an alias reaches: the turn
-    /// still keeps the session active ([`SessionModels::record`]).
-    pub fn uses(self, target: Option<Target>, resp: Response) -> Response {
+    /// a client that leaves before the end, records nothing.
+    pub fn uses(self, target: Target, resp: Response) -> Response {
         if !resp.status().is_success() {
             return resp;
         }
@@ -159,16 +157,11 @@ struct Relay<S> {
     /// not a stream, its last chunk), held until the use is written.
     held: Vec<Bytes>,
     ready: VecDeque<Result<Bytes, axum::Error>>,
-    uses: Option<(SessionModels, Option<Target>)>,
+    uses: Option<(SessionModels, Target)>,
     done: bool,
 }
 
-fn completion<S>(
-    inner: S,
-    outcome: Outcome,
-    session: SessionModels,
-    target: Option<Target>,
-) -> impl Stream<Item = Result<Bytes, axum::Error>>
+fn completion<S>(inner: S, outcome: Outcome, session: SessionModels, target: Target) -> impl Stream<Item = Result<Bytes, axum::Error>>
 where
     S: Stream<Item = Result<Bytes, axum::Error>> + Unpin + Send + 'static,
 {
@@ -203,7 +196,7 @@ where
                     if r.outcome.succeeded()
                         && let Some((session, target)) = r.uses.take()
                     {
-                        session.record(target.as_ref()).await;
+                        session.record(&target).await;
                     }
                     r.ready.extend(r.held.drain(..).map(Ok));
                 }
@@ -297,7 +290,7 @@ mod tests {
         let target = Target { provider: "llama".into(), model: "busy".into() };
         let chunks = ["{\"choices\":[{\"message\":", "{\"content\":\"hi\"}}]}"];
         let upstream = futures::stream::iter(chunks.map(|c| Ok(Bytes::from(c))));
-        let mut relayed = Box::pin(completion(upstream, Outcome::new(false), session(), Some(target.clone())));
+        let mut relayed = Box::pin(completion(upstream, Outcome::new(false), session(), target.clone()));
         assert_eq!(relayed.next().await.unwrap().unwrap(), chunks[0]);
         assert!(session().kept().await.is_empty());
         assert_eq!(relayed.next().await.unwrap().unwrap(), chunks[1], "the last chunk");
@@ -322,7 +315,7 @@ mod tests {
             "data: [DONE]\n\n",
         ];
         let upstream = futures::stream::iter(chunks.map(|c| Ok(Bytes::from(c))));
-        let mut relayed = Box::pin(completion(upstream, Outcome::new(true), session(), Some(target.clone())));
+        let mut relayed = Box::pin(completion(upstream, Outcome::new(true), session(), target.clone()));
         assert_eq!(relayed.next().await.unwrap().unwrap(), chunks[0]);
         assert!(session().kept().await.is_empty());
         assert_eq!(relayed.next().await.unwrap().unwrap(), chunks[1], "the final event");

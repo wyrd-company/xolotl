@@ -153,7 +153,7 @@ async fn delete_policy(State(s): State<AppState>, h: HeaderMap, Path(name): Path
     ok(json!({"deleted": name}))
 }
 
-/// The resolved model names a policy exposes, with targets and reachable endpoints.
+/// The model names a policy exposes on each provider's path, and their endpoints.
 async fn policy_view(State(s): State<AppState>, h: HeaderMap, Path(name): Path<String>) -> Res {
     admin(&s, &h).await?;
     let policy = s.keys.policy(&name).ok_or_else(|| no_policy(&s, &name))?;
@@ -194,20 +194,12 @@ async fn view_accounts(s: &AppState, policy: &Policy) -> Option<BTreeMap<&'stati
 async fn view_json(s: &AppState, policy: &Policy) -> Value {
     let accounts = view_accounts(s, policy).await;
     let catalog = s.catalog.models();
-    let view = policy.resolve(&catalog);
-    let models: Vec<Value> = view
-        .names
-        .iter()
-        .map(|(name, targets)| {
-            let first = &targets[0];
-            let (native, translated) = s.catalog.endpoints(&first.provider, &first.model);
-            json!({
-                "name": name,
-                "targets": targets.iter().map(|t| t.qualified()).collect::<Vec<_>>(),
-                "endpoints": native,
-                "translated_endpoints": translated,
-                "alias": policy.aliases.contains_key(name),
-            })
+    let models: Vec<Value> = catalog
+        .keys()
+        .filter(|p| policy.allows_provider(p))
+        .flat_map(|p| policy.names(p, &catalog, &[]).into_iter().map(move |(name, model)| (p, name, model)))
+        .map(|(provider, name, model)| {
+            json!({"provider": provider, "name": name, "model": model, "endpoints": s.catalog.endpoints(provider, &model)})
         })
         .collect();
     json!({
@@ -215,7 +207,6 @@ async fn view_json(s: &AppState, policy: &Policy) -> Value {
         "models": models,
         "accounts": accounts,
         "catalog": policy.candidates(&catalog),
-        "shared": policy.shared_names(&catalog),
         "mcp_servers": s.mcp.allowed_servers(policy).into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
         "tools": mcp_view_tools(s, policy),
         "usage": s.limiter.policy_consumption(&policy.name, Meter::Total, now()),
@@ -252,8 +243,7 @@ async fn catalog(State(s): State<AppState>, h: HeaderMap) -> Res {
     ok(s.catalog.models())
 }
 
-/// Every catalog model with the endpoints it is reachable on, natively and
-/// through translation.
+/// Every catalog model with the endpoints it is served on.
 async fn catalog_routes(State(s): State<AppState>, h: HeaderMap) -> Res {
     admin(&s, &h).await?;
     let rows: Vec<Value> = s
@@ -262,8 +252,7 @@ async fn catalog_routes(State(s): State<AppState>, h: HeaderMap) -> Res {
         .iter()
         .flat_map(|(provider, models)| models.iter().map(move |m| (provider, m)))
         .map(|(provider, model)| {
-            let (native, translated) = s.catalog.endpoints(provider, model);
-            json!({"provider": provider, "model": model, "metadata": s.catalog.metadata(provider, model), "endpoints": native, "translated_endpoints": translated})
+            json!({"provider": provider, "model": model, "metadata": s.catalog.metadata(provider, model), "endpoints": s.catalog.endpoints(provider, model)})
         })
         .collect();
     ok(rows)

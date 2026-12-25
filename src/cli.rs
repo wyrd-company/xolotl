@@ -62,7 +62,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: KeysCmd,
     },
-    /// Manage client key policies (provider/model access, precedence, aliases).
+    /// Manage client key policies (provider/model access, names, limits).
     Policies {
         #[command(flatten)]
         remote: Remote,
@@ -188,7 +188,7 @@ pub enum PoliciesCmd {
     Delete {
         name: String,
     },
-    /// Show the model names the policy exposes and where they route.
+    /// Show the model names the policy exposes on each provider's path.
     View {
         name: String,
     },
@@ -697,17 +697,11 @@ async fn policies(c: Client, cmd: PoliciesCmd) -> Result<()> {
             if c.json {
                 return c.print(v);
             }
-            println!("{:<44} {:<56} {:<36} TRANSLATED", "MODEL", "ROUTES TO", "NATIVE");
+            println!("{:<16} {:<44} {:<44} ENDPOINTS", "PROVIDER", "NAME", "MODEL");
             for m in v["models"].as_array().into_iter().flatten() {
-                let list = |k: &str| {
-                    m[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()
-                };
-                let name = if m["alias"].as_bool().unwrap_or(false) {
-                    format!("{} (alias)", m["name"].as_str().unwrap_or(""))
-                } else {
-                    m["name"].as_str().unwrap_or("").to_string()
-                };
-                println!("{:<44} {:<56} {:<36} {}", name, list("targets"), list("endpoints"), list("translated_endpoints"));
+                let text = |k: &str| m[k].as_str().unwrap_or("");
+                let endpoints: Vec<&str> = m["endpoints"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                println!("{:<16} {:<44} {:<44} {}", text("provider"), text("name"), text("model"), endpoints.join(", "));
             }
             let accounts = account_lines(&v);
             if !accounts.is_empty() {

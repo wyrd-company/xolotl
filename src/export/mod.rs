@@ -33,10 +33,10 @@ use tokio::sync::oneshot;
 use self::spool::{Entry, Head, Kind, Refused, Spool, Stored, WriteFuture};
 use crate::catalog::Wire;
 use crate::db::RequestRecord;
+use crate::decode::{self, ir};
 use crate::forward_proxy::capture::{CaptureHold, CaptureSink, Forwarded, SESSION_SOURCE};
 use crate::proxy::TokenUsage;
 use crate::telemetry::metrics;
-use crate::translate::{self, ir};
 
 pub mod clickhouse;
 pub mod nats;
@@ -70,7 +70,7 @@ pub struct Exchange {
     pub upstream_model: String,
     /// The endpoint the client called.
     pub client_endpoint: String,
-    /// The endpoint the upstream served; differs from `client_endpoint` when translated.
+    /// The endpoint the upstream served.
     pub endpoint: String,
     pub status: u16,
     pub latency_ms: u64,
@@ -117,7 +117,7 @@ impl Exchange {
             }
         } else if self.error.is_empty() && !body.is_empty() {
             let status = http::StatusCode::from_u16(self.status).unwrap_or(http::StatusCode::BAD_GATEWAY);
-            let (kind, message) = translate::upstream_error(status, body);
+            let (kind, message) = decode::upstream_error(status, body);
             self.error = error_text(&kind, &message);
         }
         (self.response, self.response_encoding) = encode_body(body.to_vec());
@@ -440,7 +440,7 @@ fn output_json(r: &ir::Response) -> Value {
         .iter()
         .map(|b| match b {
             ir::Block::Text(t) => json!({"type": "text", "text": t}),
-            ir::Block::Reasoning(x) => json!({"type": "reasoning", "text": x.text}),
+            ir::Block::Reasoning(t) => json!({"type": "reasoning", "text": t}),
             ir::Block::ToolCall(c) => json!({"type": "tool_call", "id": c.id, "name": c.name, "arguments": c.arguments}),
         })
         .collect();
@@ -493,7 +493,7 @@ pub async fn rows(id: &str, stored: &Stored, bodies: bool) -> Vec<Exchange> {
         } else {
             (row.request, row.request_encoding) = encode_body(stored.request.clone());
             let path = row.endpoint.split('?').next().unwrap_or_default().to_string();
-            row.set_response(&attempt.response, sse, |body, sse| Wire::for_path(&path).map(|wire| translate::assemble(wire, body, sse)));
+            row.set_response(&attempt.response, sse, |body, sse| Wire::for_path(&path).map(|wire| decode::assemble(wire, body, sse)));
         }
         rows.push(row);
     }
@@ -574,7 +574,7 @@ async fn forwarded_bodies(
     if response.is_empty() {
         row.streamed = sse;
     } else if decoded {
-        row.set_response(&response, sse, |body, sse| Some(translate::cloudcode::assemble(body, sse)));
+        row.set_response(&response, sse, |body, sse| Some(decode::cloudcode::assemble(body, sse)));
     } else {
         // Coded bytes say nothing readable: keep them, and only them.
         row.streamed = sse;

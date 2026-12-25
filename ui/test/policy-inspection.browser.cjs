@@ -1,5 +1,5 @@
 // Run against a standard-container fixture with policies routes, broken and blocked.
-// routes: codex + claude fixture-model, alias fast; broken/blocked: invalid stored
+// routes: codex + claude fixture-model, the codex one renamed fast; broken/blocked: invalid stored
 // fields, and blocked/client is an active key. Authenticate with OIDC first and
 // pass SESSION_FILE. This script performs product mutations only through controls.
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
@@ -40,15 +40,14 @@ const fault = (route, message) => route.fulfill({ status: 503, contentType: 'app
     check('Edited invalid draft shows validation once without a retryable failure');
 
     await page.goto(`${base}/#/policies/routes`);
-    const routes = page.getByRole('table', { name: 'Resolved model routes' });
+    const routes = page.getByRole('table', { name: 'Resolved models' });
     await routes.waitFor();
-    const alias = routes.getByRole('row').filter({ hasText: 'fast' });
-    assert.deepEqual(await alias.locator('ol li').allTextContents(), ['codex/fixture-model', 'claude/fixture-model']);
-    for (const text of ['/v1/responses', '/v1/messages', '/v1/chat/completions']) assert((await alias.innerText()).includes(text));
+    const cells = await routes.locator('tbody tr').evaluateAll(rows => rows.map(row => [...row.cells].map(cell => cell.innerText)));
+    assert.deepEqual(cells, [['/claude', 'fixture-model', 'fixture-model', '/v1/messages'], ['/codex', 'fast', 'fixture-model', '/v1/responses']]);
     assert.equal(await page.getByText('No accounts', { exact: true }).count() >= 2, true);
     await page.screenshot({ path: `${output}/routes.png`, fullPage: true });
-    await page.locator('[data-slot=card]').filter({ has: page.getByRole('button', { name: 'Resolved routes', exact: true }) }).screenshot({ path: `${output}/policy-routes.png` });
-    check('Resolved alias, ordered fallback targets, native/translated endpoints and empty pools');
+    await page.locator('[data-slot=card]').filter({ has: page.getByRole('button', { name: 'Resolved models', exact: true }) }).screenshot({ path: `${output}/policy-routes.png` });
+    check("Each provider's names, a rename, endpoints and empty pools");
 
     let statusFailed = true;
     await page.route('**/admin/status', route => statusFailed ? fault(route, 'fixture status read denied') : route.continue());

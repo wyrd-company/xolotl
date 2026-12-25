@@ -1,15 +1,10 @@
-//! Client key policies: which providers and models a key may use, how model
-//! names served by several providers resolve, and aliases.
+//! Client key policies: which providers and models a key may use, and the
+//! names they go by.
 //!
-//! A plain model name served by more than one allowed provider belongs to a
-//! single provider: the per-model `winners` entry if present, otherwise the
-//! first provider in `precedence`, otherwise the built-in default order
-//! (subscription pools first, then gateway providers alphabetically). The
-//! other providers drop that plain name, but the explicit `provider/model`
-//! form always works for any model the policy allows, and aliases can expose
-//! a losing provider's model under any name. A renamed model is offered under
-//! its new name instead of its plain name, and leaves the plain name to the
-//! other providers.
+//! Every provider has its own path, so a name is only looked up among one
+//! provider's models. `renames` gives a model another name there, which its
+//! provider's model list shows instead of the model's own. The model's own
+//! name keeps working.
 //!
 //! For a subscription provider, `accounts` names the accounts of its pool
 //! that serve the policy's keys. A provider without an entry has none.
@@ -18,8 +13,8 @@
 //! else the model's `models` switch; a model with neither is allowed unless
 //! `deny_other_models` is set.
 //!
-//! [`from_stored`] reads a stored policy and brings one written before 0.4.0
-//! to this format with the same effect.
+//! [`from_stored`] reads a stored policy and brings one written by an earlier
+//! release to this format.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,9 +24,6 @@ use serde_json::{Map, Value};
 
 use crate::keys::{Scope, glob_match};
 use crate::limits::Limits;
-
-/// Default precedence before any gateway providers.
-pub const DEFAULT_PRECEDENCE: &[&str] = &["claude", "codex", "grok", "opencode-go"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
@@ -58,16 +50,8 @@ pub struct Policy {
     /// such a model is allowed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deny_other_models: bool,
-    /// Provider order for model names served by several providers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub precedence: Vec<String>,
-    /// Per-model provider overrides for collisions.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub winners: BTreeMap<String, String>,
-    /// Client-visible name -> `provider/model` target(s), tried in order.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub aliases: BTreeMap<String, AliasTargets>,
-    /// `provider/model` -> the name keys see instead of its plain name.
+    /// `provider/model` -> the name keys see on the provider's path instead of
+    /// the model's own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub renames: BTreeMap<String, String>,
     /// What keys under this policy may do. Defaults to `proxy`.
@@ -120,22 +104,6 @@ impl Rule {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum AliasTargets {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl AliasTargets {
-    pub fn list(&self) -> Vec<&str> {
-        match self {
-            AliasTargets::One(s) => vec![s.as_str()],
-            AliasTargets::Many(v) => v.iter().map(String::as_str).collect(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 pub struct Target {
     pub provider: String,
@@ -155,15 +123,6 @@ impl Target {
 /// Provider name -> models it currently serves.
 pub type Catalog = BTreeMap<String, BTreeSet<String>>;
 
-/// A model name several providers serve.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SharedName {
-    pub model: String,
-    /// In precedence order.
-    pub providers: Vec<String>,
-    pub winner: String,
-}
-
 /// A catalog model of an allowed provider, and what the policy does with it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Candidate {
@@ -173,26 +132,15 @@ pub struct Candidate {
     /// The pattern of the rule that decided; `None` when none matched (the
     /// model's switch or `deny_other_models` decided).
     pub rule: Option<String>,
-    /// The name keys see this model under: its rename, or its plain name if
-    /// it won it. `None` if it is denied, lost its plain name, or its name
-    /// was taken (`taken_by`).
+    /// The name the provider's model list shows it under: its rename, else its
+    /// own. `None` if it is denied, or if its name was taken (`taken_by`).
     pub name: Option<String>,
-    /// What serves the name this model would have had instead.
+    /// The provider's model that is renamed to the name this one would have had.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub taken_by: Option<TakenBy>,
+    pub taken_by: Option<String>,
 }
 
-/// What took a model's plain name.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum TakenBy {
-    /// An alias of the same name.
-    Alias,
-    /// Another model renamed to it.
-    Rename { target: String },
-}
-
-/// Why a model can't be used on a provider's own path.
+/// Why a model can't be used on a provider's path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     /// The name belongs to another provider.
@@ -201,16 +149,9 @@ pub enum Refused {
     Denied,
 }
 
-/// The model names a policy exposes for a catalog.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct View {
-    /// Plain names and aliases -> targets (aliases may have fallbacks).
-    pub names: BTreeMap<String, Vec<Target>>,
-    /// The models a session keeps ([`Policy::resolve_keeping`]), which its
-    /// explicit `provider/model` form reaches too.
-    #[serde(skip)]
-    kept: Vec<Target>,
-}
+/// The model names a policy exposes on one provider's path -> the provider's
+/// own name for the model.
+pub type Names = BTreeMap<String, String>;
 
 fn is_pool(provider: &str) -> bool {
     provider.parse::<crate::subscription::SubProvider>().is_ok()
@@ -224,7 +165,7 @@ pub fn account_provider(id: &str) -> Option<&'static str> {
         .find(|p| id.strip_prefix(p).is_some_and(|rest| rest.len() > 1 && rest.starts_with('-')))
 }
 
-/// A client-visible name: an alias or a rename.
+/// A name a rename can give.
 fn valid_model_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(char::is_whitespace)
 }
@@ -237,12 +178,13 @@ fn valid_name(name: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
 }
 
-/// Read a stored policy. The flag says whether it was in the format before
-/// 0.4.0, and so differs from what is stored. The record is not rewritten: a
-/// write here could restore it over a newer one, and only saving the policy
-/// through [`crate::keys::KeyManager::put_policy`] stores the current form.
+/// Read a stored policy. The flag says whether an earlier release wrote it,
+/// and so it differs from what is stored. The record is not rewritten: a write
+/// here could restore it over a newer one, and only saving the policy through
+/// [`crate::keys::KeyManager::put_policy`] stores the current form.
 pub fn from_stored(mut stored: Map<String, Value>) -> Result<(Policy, bool)> {
-    let upgraded = upgrade_stored(&mut stored)?;
+    // A record can predate both changes.
+    let upgraded = upgrade_rules(&mut stored)? | upgrade_names(&mut stored)?;
     let mut policy: Policy = serde_json::from_value(Value::Object(stored))?;
     policy.normalize();
     policy.validate_egress()?;
@@ -260,7 +202,7 @@ pub fn from_stored(mut stored: Map<String, Value>) -> Result<(Policy, bool)> {
 /// Those fields prove the record predates `accounts`. A record without them
 /// proves nothing: no `accounts` is also how a current policy says "no
 /// accounts", and granting them here would widen its access.
-fn upgrade_stored(stored: &mut Map<String, Value>) -> Result<bool> {
+fn upgrade_rules(stored: &mut Map<String, Value>) -> Result<bool> {
     if !stored.contains_key("allow_models") && !stored.contains_key("deny_models") {
         return Ok(false);
     }
@@ -296,6 +238,48 @@ fn upgrade_stored(stored: &mut Map<String, Value>) -> Result<bool> {
     Ok(true)
 }
 
+/// Rewrite a record from when providers shared one set of model names:
+///
+/// - `precedence` and `winners` chose the provider of a shared name, and have
+///   no meaning now.
+/// - An alias named one or more `provider/model` targets. It becomes a rename
+///   of its first target on each provider. A model has one name, so an alias
+///   of a model that already has a rename is dropped, and logged because
+///   requests for that name stop working.
+fn upgrade_names(stored: &mut Map<String, Value>) -> Result<bool> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Targets {
+        One(String),
+        Many(Vec<String>),
+    }
+    let ordered = stored.remove("precedence").is_some() | stored.remove("winners").is_some();
+    let Some(aliases) = stored.remove("aliases") else { return Ok(ordered) };
+    let aliases: BTreeMap<String, Targets> = serde_json::from_value(aliases).context("aliases")?;
+    let mut renames: BTreeMap<String, String> = match stored.remove("renames") {
+        Some(renames) => serde_json::from_value(renames).context("renames")?,
+        None => BTreeMap::new(),
+    };
+    for (alias, targets) in aliases {
+        let targets = match targets {
+            Targets::One(target) => vec![target],
+            Targets::Many(targets) => targets,
+        };
+        let mut providers = BTreeSet::new();
+        for target in targets {
+            let t = Target::parse(&target).with_context(|| format!("alias {alias:?}: target {target:?} must be provider/model"))?;
+            if providers.insert(t.provider) && !renames.contains_key(&target) {
+                renames.insert(target, alias.clone());
+            } else {
+                let policy = stored.get("name").and_then(Value::as_str).unwrap_or_default();
+                tracing::warn!(policy, alias, target, "alias target dropped: a model has one name, and a name one model of a provider");
+            }
+        }
+    }
+    stored.insert("renames".into(), serde_json::to_value(renames)?);
+    Ok(true)
+}
+
 impl Policy {
     /// The implicit policy of the bootstrap admin token.
     pub fn unrestricted() -> Self {
@@ -320,7 +304,6 @@ impl Policy {
             });
         };
         lower(&mut self.providers);
-        lower(&mut self.precedence);
         self.accounts = std::mem::take(&mut self.accounts)
             .into_iter()
             .map(|(p, mut ids)| {
@@ -360,14 +343,14 @@ impl Policy {
         }
     }
 
-    /// `known` lists every provider name the server knows, `mcp` every
-    /// configured MCP server.
-    /// Whether the policy names the provider: in `providers`, `precedence` or
-    /// a winner. Such a provider can't be removed while the policy exists.
+    /// Whether `providers` names the provider. It can't be removed while the
+    /// policy exists.
     pub fn names_provider(&self, provider: &str) -> bool {
-        self.providers.iter().chain(&self.precedence).chain(self.winners.values()).any(|p| p == provider)
+        self.providers.iter().any(|p| p == provider)
     }
 
+    /// `known` lists every provider name the server knows, `mcp` every
+    /// configured MCP server.
     pub fn validate(&self, known: &BTreeSet<String>, mcp: &BTreeSet<String>) -> Result<()> {
         anyhow::ensure!(valid_name(&self.name), "policy name must be lowercase letters, digits, '-' or '_' (max 63)");
         self.validate_egress()?;
@@ -389,7 +372,7 @@ impl Policy {
         }
         anyhow::ensure!(self.mcp_servers.is_empty() || self.has_scope(Scope::Mcp), "mcp_servers needs the mcp scope");
         self.limits.validate()?;
-        for p in self.providers.iter().chain(&self.precedence).chain(self.winners.values()) {
+        for p in &self.providers {
             anyhow::ensure!(p == "*" || known.contains(p), "unknown provider {p:?}");
         }
         for (provider, ids) in &self.accounts {
@@ -413,30 +396,13 @@ impl Policy {
             let provider = account_provider(id).ok_or_else(|| anyhow::anyhow!("limits.accounts: {id:?} is not an account id"))?;
             anyhow::ensure!(self.allows_account(provider, id), "limits.accounts: the policy does not use account {id:?}");
         }
-        for (model, p) in &self.winners {
-            anyhow::ensure!(self.allows_provider(p), "winner for {model:?} is {p:?}, which the policy does not allow");
-        }
-        for (name, targets) in &self.aliases {
-            anyhow::ensure!(valid_model_name(name), "alias {name:?} is not a valid name");
-            anyhow::ensure!(!targets.list().is_empty(), "alias {name:?} has no targets");
-            for t in targets.list() {
-                let target = Target::parse(t).ok_or_else(|| anyhow::anyhow!("alias {name:?}: target {t:?} must be provider/model"))?;
-                anyhow::ensure!(known.contains(&target.provider), "alias {name:?}: unknown provider {:?}", target.provider);
-                anyhow::ensure!(
-                    self.allows_provider(&target.provider),
-                    "alias {name:?} targets provider {:?}, which the policy does not allow",
-                    target.provider
-                );
-            }
-        }
         let mut renamed = BTreeSet::new();
         for (target, name) in &self.renames {
             let t = Target::parse(target).ok_or_else(|| anyhow::anyhow!("rename {target:?} must be provider/model"))?;
             anyhow::ensure!(known.contains(&t.provider), "rename {target:?}: unknown provider {:?}", t.provider);
             anyhow::ensure!(self.allows_provider(&t.provider), "rename {target:?}: the policy does not allow provider {:?}", t.provider);
             anyhow::ensure!(valid_model_name(name), "rename {target:?}: {name:?} is not a valid name");
-            anyhow::ensure!(!self.aliases.contains_key(name), "rename {target:?}: {name:?} is also an alias");
-            anyhow::ensure!(renamed.insert(name), "two models are renamed to {name:?}");
+            anyhow::ensure!(renamed.insert((t.provider.clone(), name)), "two {} models are renamed to {name:?}", t.provider);
         }
         Ok(())
     }
@@ -528,83 +494,30 @@ impl Policy {
         self.allow_tools.is_empty() || hit(&self.allow_tools)
     }
 
-    fn rank(&self, provider: &str) -> (usize, usize, String) {
-        if let Some(i) = self.precedence.iter().position(|p| p == provider) {
-            return (0, i, String::new());
-        }
-        if let Some(i) = DEFAULT_PRECEDENCE.iter().position(|p| *p == provider) {
-            return (1, i, String::new());
-        }
-        (2, 0, provider.to_string())
+    /// The names on `provider`'s path: each model's rename, else its own name.
+    /// A rename wins over a model of the same name. A session's `kept` models
+    /// are named as if the policy still allowed them.
+    pub fn names(&self, provider: &str, catalog: &Catalog, kept: &[Target]) -> Names {
+        let usable = |model: &str| self.allows_model_keeping(provider, model, kept);
+        let own = catalog.get(provider).into_iter().flatten().filter(|m| usable(m) && self.rename(provider, m).is_none());
+        let mut names: Names = own.map(|m| (m.clone(), m.clone())).collect();
+        // The provider needn't list a renamed model.
+        let renamed = self.renames.iter().filter_map(|(target, name)| Some((name, Target::parse(target)?)));
+        names.extend(renamed.filter(|(_, t)| t.provider == provider && usable(&t.model)).map(|(name, t)| (name.clone(), t.model)));
+        names
     }
 
-    /// Every allowed model that keeps its plain name -> the allowed providers
-    /// serving it, in precedence order. Renamed models are left out.
-    fn by_model<'a>(&self, catalog: &'a Catalog, kept: &[Target]) -> BTreeMap<&'a str, Vec<&'a str>> {
-        let mut by_model: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (provider, models) in catalog {
-            for m in models {
-                if self.allows_model_keeping(provider, m, kept) && self.rename(provider, m).is_none() {
-                    by_model.entry(m.as_str()).or_default().push(provider.as_str());
-                }
-            }
-        }
-        for providers in by_model.values_mut() {
-            providers.sort_by_key(|p| self.rank(p));
-        }
-        by_model
-    }
-
-    /// The provider that serves a plain model name: its `winners` entry, else the first by precedence.
-    fn winner<'a>(&self, model: &str, providers: &[&'a str]) -> &'a str {
-        self.winners.get(model).and_then(|w| providers.iter().find(|p| **p == w.as_str())).copied().unwrap_or(providers[0])
-    }
-
-    /// Model names that several allowed providers serve, and which one wins each.
-    pub fn shared_names(&self, catalog: &Catalog) -> Vec<SharedName> {
-        self.by_model(catalog, &[])
-            .into_iter()
-            .filter(|(_, providers)| providers.len() > 1)
-            .map(|(model, providers)| SharedName {
-                model: model.to_string(),
-                winner: self.winner(model, &providers).to_string(),
-                providers: providers.into_iter().map(str::to_string).collect(),
-            })
-            .collect()
-    }
-
-    /// Resolve the client-visible model names for a catalog.
-    pub fn resolve(&self, catalog: &Catalog) -> View {
-        self.resolve_keeping(catalog, Vec::new())
-    }
-
-    /// Resolve the names a session sees: those of [`Policy::resolve`], as if
-    /// the policy still allowed the models the session keeps. A kept model
-    /// gets back a name the exclusion took from it, and the name keeps going
-    /// to it rather than to another provider of the same model.
-    pub fn resolve_keeping(&self, catalog: &Catalog, kept: Vec<Target>) -> View {
-        self.resolve_targets(catalog, kept, |_| true)
-    }
-
-    /// Resolve the names on `provider`'s own path: its models under the names
-    /// the policy gives them, and the aliases with a target on it. No other
-    /// provider competes for a name there.
-    pub fn resolve_on(&self, provider: &str, catalog: &Catalog, kept: Vec<Target>) -> View {
-        let own = catalog.get_key_value(provider).map(|(p, models)| (p.clone(), models.clone())).into_iter().collect();
-        self.resolve_targets(&own, kept, |p| p == provider)
-    }
-
-    /// Resolve a model requested on `provider`'s own path: a name of
-    /// [`Policy::resolve_on`], else the provider's own name for a model the
-    /// policy allows or the session keeps, with or without `<provider>/` in
-    /// front. The provider needn't list that model, but a name that belongs
-    /// elsewhere is refused here rather than left to the provider: one another
-    /// provider lists or has in front, or one the policy made up for a model
-    /// that isn't here.
-    pub fn lookup_on(&self, provider: &str, catalog: &Catalog, kept: Vec<Target>, requested: &str) -> Result<Vec<Target>, Refused> {
-        let mut view = self.resolve_on(provider, catalog, kept);
-        if let Some(targets) = view.names.remove(requested) {
-            return Ok(targets);
+    /// Resolve a model requested on `provider`'s path: a name of
+    /// [`Policy::names`], else the provider's own name for a model the policy
+    /// allows or the session keeps, with or without `<provider>/` in front.
+    /// The provider needn't list that model, but a name that belongs elsewhere
+    /// is refused here rather than left to the provider: one another provider
+    /// lists or has in front, or one the policy made up for a model that isn't
+    /// here.
+    pub fn lookup(&self, provider: &str, catalog: &Catalog, kept: &[Target], requested: &str) -> Result<Target, Refused> {
+        let target = |model: &str| Target { provider: provider.to_string(), model: model.to_string() };
+        if let Some(model) = self.names(provider, catalog, kept).get(requested) {
+            return Ok(target(model));
         }
         let own = requested.strip_prefix(provider).and_then(|m| m.strip_prefix('/'));
         let model = own.unwrap_or(requested);
@@ -613,85 +526,38 @@ impl Policy {
                 .iter()
                 .filter(|(p, _)| *p != provider)
                 .any(|(p, models)| models.contains(model) || model.strip_prefix(p.as_str()).is_some_and(|m| m.starts_with('/')));
-            if elsewhere || self.aliases.contains_key(model) || self.renames.values().any(|name| name == model) {
+            if elsewhere || self.renames.values().any(|name| name == model) {
                 return Err(Refused::NotHere);
             }
         }
-        if !self.allows_model_keeping(provider, model, &view.kept) {
+        if !self.allows_model_keeping(provider, model, kept) {
             return Err(Refused::Denied);
         }
-        Ok(vec![Target { provider: provider.to_string(), model: model.to_string() }])
-    }
-
-    fn resolve_targets(&self, catalog: &Catalog, kept: Vec<Target>, served: impl Fn(&str) -> bool) -> View {
-        let mut view = View::default();
-        for (model, providers) in self.by_model(catalog, &kept) {
-            let winner = self.winner(model, &providers);
-            view.names.insert(model.to_string(), vec![Target { provider: winner.into(), model: model.into() }]);
-        }
-        // Renamed models shadow plain names.
-        for (provider, models) in catalog {
-            for m in models {
-                if let Some(name) = self.rename(provider, m).filter(|_| self.allows_model_keeping(provider, m, &kept)) {
-                    view.names.insert(name.to_string(), vec![Target { provider: provider.clone(), model: m.clone() }]);
-                }
-            }
-        }
-        // Aliases are explicit grants and shadow catalog names.
-        for (name, targets) in &self.aliases {
-            let ts: Vec<Target> = targets
-                .list()
-                .into_iter()
-                .filter_map(Target::parse)
-                .filter(|t| self.allows_provider(&t.provider) && served(&t.provider))
-                .collect();
-            if !ts.is_empty() {
-                view.names.insert(name.clone(), ts);
-            }
-        }
-        view.kept = kept;
-        view
+        Ok(target(model))
     }
 
     /// Every catalog model of an allowed provider, allowed or not, with the
-    /// name keys see it under in the resolved view.
+    /// name its provider's model list shows it under.
     pub fn candidates(&self, catalog: &Catalog) -> Vec<Candidate> {
-        let view = self.resolve(catalog);
-        catalog
-            .iter()
-            .filter(|(provider, _)| self.allows_provider(provider))
-            .flat_map(|(provider, models)| models.iter().map(move |m| (provider, m)))
-            .map(|(provider, model)| {
+        let mut out = Vec::new();
+        for (provider, models) in catalog.iter().filter(|(p, _)| self.allows_provider(p)) {
+            let names = self.names(provider, catalog, &[]);
+            for model in models {
                 let (allowed, rule) = self.model_rule(provider, model);
-                let me = Target { provider: provider.clone(), model: model.clone() };
-                let renamed = self.rename(provider, model);
-                // The name this model asks for, and what the view serves under it.
-                let wanted = renamed.unwrap_or(model);
-                let served = view.names.get(wanted).map(|ts| &ts[0]);
-                let taken_by = if !allowed || served == Some(&me) {
-                    None
-                } else if self.aliases.contains_key(wanted) {
-                    Some(TakenBy::Alias)
-                } else {
-                    // Another model renamed to this name; a plain winner on another provider is not "taken".
-                    served.filter(|t| self.rename(&t.provider, &t.model) == Some(wanted)).map(|t| TakenBy::Rename { target: t.qualified() })
-                };
-                let name = (allowed && served == Some(&me)).then(|| wanted.to_string());
-                Candidate { provider: provider.clone(), model: model.clone(), allowed, rule: rule.map(str::to_string), name, taken_by }
-            })
-            .collect()
-    }
-}
-
-impl View {
-    /// Resolve a requested model: an exposed name, or the explicit
-    /// `provider/model` form for any model the policy allows or the view keeps.
-    pub fn lookup(&self, policy: &Policy, known: &BTreeSet<String>, requested: &str) -> Option<Vec<Target>> {
-        if let Some(t) = self.names.get(requested) {
-            return Some(t.clone());
+                // The name this model asks for, and the model that has it.
+                let wanted = self.rename(provider, model).unwrap_or(model);
+                let holder = names.get(wanted).filter(|_| allowed);
+                out.push(Candidate {
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    allowed,
+                    rule: rule.map(str::to_string),
+                    name: holder.filter(|m| *m == model).map(|_| wanted.to_string()),
+                    taken_by: holder.filter(|m| *m != model).cloned(),
+                });
+            }
         }
-        let t = Target::parse(requested)?;
-        (known.contains(&t.provider) && policy.allows_model_keeping(&t.provider, &t.model, &self.kept)).then(|| vec![t])
+        out
     }
 }
 
@@ -719,149 +585,92 @@ mod tests {
         Policy { name: "dev".into(), providers: vec!["*".into()], ..Default::default() }
     }
 
-    #[test]
-    fn default_precedence_prefers_subscriptions() {
-        let v = policy().resolve(&catalog());
-        assert_eq!(v.names["claude-haiku-5-5"][0].provider, "claude");
-        assert_eq!(v.names["kimi-k3"][0].provider, "opencode-go", "subscription pool beats gateway");
-        assert_eq!(v.names["minimax-m3"][0].provider, "opencode-go");
-        assert_eq!(v.names["anthropic/claude-opus-5"][0].provider, "vercel");
+    fn names(p: &Policy, provider: &str) -> Vec<(String, String)> {
+        p.names(provider, &catalog(), &[]).into_iter().collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(name, model)| (name.to_string(), model.to_string())).collect()
     }
 
     #[test]
-    fn precedence_and_winners() {
+    fn a_provider_has_the_names_of_its_own_allowed_models() {
         let mut p = policy();
-        p.precedence = vec!["vercel".into(), "opencode-go".into()];
-        p.winners.insert("claude-haiku-5-5".into(), "opencode-go".into());
-        let v = p.resolve(&catalog());
-        assert_eq!(v.names["kimi-k3"][0].provider, "vercel");
-        assert_eq!(v.names["claude-haiku-5-5"][0].provider, "opencode-go");
-        assert_eq!(v.names["claude-opus-5"][0].provider, "claude", "unlisted providers keep default order");
-        let shared = p.shared_names(&catalog());
-        let haiku = shared.iter().find(|s| s.model == "claude-haiku-5-5").unwrap();
-        assert_eq!(haiku.providers, ["opencode-go", "claude"]);
-        assert_eq!(haiku.winner, "opencode-go");
-        assert!(shared.iter().all(|s| s.model != "claude-opus-5"), "one provider is not shared");
-    }
-
-    #[test]
-    fn explicit_prefix_reaches_losers_and_aliases_rename() {
-        let mut p = policy();
-        p.aliases.insert("haiku-go".into(), AliasTargets::One("opencode-go/claude-haiku-5-5".into()));
-        p.aliases.insert("fast".into(), AliasTargets::Many(vec!["codex/gpt-6-codex".into(), "vercel/kimi-k3".into()]));
-        let v = p.resolve(&catalog());
-        let k = known();
-        assert_eq!(v.lookup(&p, &k, "opencode-go/claude-haiku-5-5").unwrap()[0].provider, "opencode-go");
-        assert_eq!(v.lookup(&p, &k, "haiku-go").unwrap()[0].model, "claude-haiku-5-5");
-        assert_eq!(v.lookup(&p, &k, "fast").unwrap().len(), 2);
-        // Explicit form works for models missing from the catalog, if allowed.
-        assert!(v.lookup(&p, &k, "vercel/openai/gpt-6").is_some());
-        assert!(v.lookup(&p, &k, "nope/x").is_none());
-        assert!(v.lookup(&p, &k, "unknown-model").is_none());
-    }
-
-    #[test]
-    fn allow_deny_and_providers() {
-        let mut p = policy();
-        p.providers = vec!["claude".into(), "opencode-go".into()];
-        p.rules = vec![Rule::Deny("opencode-go/*".into()), Rule::Allow("claude-*".into()), Rule::Allow("kimi-*".into())];
-        p.deny_other_models = true;
-        let v = p.resolve(&catalog());
-        assert_eq!(v.names.keys().cloned().collect::<Vec<_>>(), vec!["claude-haiku-5-5", "claude-opus-5"]);
-        assert!(v.lookup(&p, &known(), "opencode-go/kimi-k3").is_none(), "the first rule wins");
-        assert!(v.lookup(&p, &known(), "codex/gpt-6-codex").is_none(), "provider not allowed");
-    }
-
-    #[test]
-    fn renames_replace_the_plain_name() {
-        let mut p = policy();
-        p.renames.insert("claude/claude-haiku-5-5".into(), "haiku".into());
-        p.renames.insert("vercel/kimi-k3".into(), "kimi-vercel".into());
-        let v = p.resolve(&catalog());
-        let k = known();
-        assert_eq!(v.names["haiku"], vec![Target { provider: "claude".into(), model: "claude-haiku-5-5".into() }]);
-        assert_eq!(v.names["claude-haiku-5-5"][0].provider, "opencode-go", "the plain name goes to the next provider");
-        assert_eq!(v.names["kimi-vercel"][0].provider, "vercel");
-        assert_eq!(v.names["kimi-k3"][0].provider, "opencode-go");
-        assert!(v.lookup(&p, &k, "claude/claude-haiku-5-5").is_some(), "explicit form still works");
-        assert!(p.shared_names(&catalog()).iter().all(|s| s.model != "claude-haiku-5-5"), "a renamed model no longer shares the name");
-
-        // A rename overrides a plain name of the same spelling.
-        p.renames.insert("opencode-go/minimax-m3".into(), "claude-opus-5".into());
-        assert_eq!(p.resolve(&catalog()).names["claude-opus-5"][0].provider, "opencode-go");
-
-        // A denied model is not exposed under its new name.
-        p.rules = vec![Rule::Deny("claude/*".into())];
-        assert!(!p.resolve(&catalog()).names.contains_key("haiku"));
-    }
-
-    #[test]
-    fn candidates_cover_denied_models() {
-        let mut p = policy();
-        p.providers = vec!["claude".into(), "opencode-go".into()];
         p.rules = vec![Rule::Deny("opencode-go/kimi-*".into())];
-        p.renames.insert("opencode-go/minimax-m3".into(), "minimax".into());
-        let c = p.candidates(&catalog());
-        let get = |provider: &str, model: &str| c.iter().find(|x| x.provider == provider && x.model == model).unwrap().clone();
-        assert_eq!(c.len(), 5, "every model of the allowed providers, none of the others");
-        assert_eq!(get("claude", "claude-haiku-5-5").name.as_deref(), Some("claude-haiku-5-5"));
-        assert_eq!(get("opencode-go", "claude-haiku-5-5").name, None, "lost the plain name");
-        assert!(get("opencode-go", "claude-haiku-5-5").allowed);
-        let kimi = get("opencode-go", "kimi-k3");
-        assert_eq!((kimi.allowed, kimi.rule.as_deref(), kimi.name), (false, Some("opencode-go/kimi-*"), None));
-        assert_eq!(get("opencode-go", "minimax-m3").name.as_deref(), Some("minimax"));
-
-        p.rules = vec![Rule::Allow("claude-*".into())];
-        p.deny_other_models = true;
-        let c = p.candidates(&catalog());
-        let minimax = c.iter().find(|x| x.model == "minimax-m3").unwrap();
-        assert_eq!((minimax.allowed, minimax.rule.as_deref(), minimax.name.as_deref()), (false, None, None), "other models denied");
-        let haiku = c.iter().find(|x| x.provider == "claude" && x.model == "claude-haiku-5-5").unwrap();
-        assert_eq!(haiku.rule.as_deref(), Some("claude-*"));
+        assert_eq!(names(&p, "claude"), pairs(&[("claude-haiku-5-5", "claude-haiku-5-5"), ("claude-opus-5", "claude-opus-5")]));
+        assert_eq!(names(&p, "opencode-go"), pairs(&[("claude-haiku-5-5", "claude-haiku-5-5"), ("minimax-m3", "minimax-m3")]));
+        p.providers = vec!["claude".into()];
+        assert!(names(&p, "opencode-go").is_empty(), "the policy doesn't allow the provider");
     }
 
     #[test]
-    fn candidate_names_follow_shadowing() {
+    fn a_rename_is_the_models_name_on_its_provider_alone() {
         let mut p = policy();
-        p.providers = vec!["codex".into(), "opencode-go".into()];
-        // minimax-m3 is renamed onto kimi-k3's plain name; an alias takes gpt-6-codex.
-        p.renames.insert("opencode-go/minimax-m3".into(), "kimi-k3".into());
-        p.aliases.insert("gpt-6-codex".into(), AliasTargets::One("opencode-go/kimi-k3".into()));
-        let c = p.candidates(&catalog());
-        let get = |model: &str| c.iter().find(|x| x.model == model).unwrap().clone();
-        let v = p.resolve(&catalog());
-        assert_eq!(v.names["kimi-k3"][0].model, "minimax-m3", "the rename serves the name");
-        assert_eq!(get("minimax-m3").name.as_deref(), Some("kimi-k3"));
-        let kimi = get("kimi-k3");
-        assert_eq!((kimi.name, kimi.taken_by), (None, Some(TakenBy::Rename { target: "opencode-go/minimax-m3".into() })));
-        let codex = get("gpt-6-codex");
-        assert_eq!((codex.name, codex.taken_by), (None, Some(TakenBy::Alias)));
-        assert_eq!(get("claude-haiku-5-5").taken_by, None);
-
-        // Every reported name is served by its own row.
-        for x in &c {
-            if let Some(n) = &x.name {
-                assert_eq!(v.names[n], vec![Target { provider: x.provider.clone(), model: x.model.clone() }], "{n}");
-            }
+        for (model, name) in
+            [("vercel/kimi-k3", "kimi"), ("opencode-go/kimi-k3", "kimi"), ("vercel/anthropic/claude-opus-5", "claude-opus-5")]
+        {
+            p.renames.insert(model.into(), name.into());
         }
+        p.validate(&known(), &BTreeSet::new()).unwrap();
+        assert_eq!(names(&p, "vercel"), pairs(&[("claude-opus-5", "anthropic/claude-opus-5"), ("kimi", "kimi-k3")]));
+        assert_eq!(names(&p, "opencode-go")[1], ("kimi".into(), "kimi-k3".into()));
+        assert_eq!(names(&p, "claude")[1], ("claude-opus-5".into(), "claude-opus-5".into()));
+        let model = |provider: &str, name: &str| p.lookup(provider, &catalog(), &[], name).map(|t| t.model);
+        assert_eq!(model("vercel", "claude-opus-5"), Ok("anthropic/claude-opus-5".into()));
+        assert_eq!(model("vercel", "anthropic/claude-opus-5"), Ok("anthropic/claude-opus-5".into()), "its own name keeps working");
+        assert_eq!(model("claude", "claude-opus-5"), Ok("claude-opus-5".into()));
+        assert_eq!(model("claude", "kimi"), Err(Refused::NotHere), "another provider's name");
 
-        // A shared name taken by an alias is taken for the winner and the losers alike.
+        // A rename takes the name of another model, and allows nothing.
+        p.renames.insert("opencode-go/minimax-m3".into(), "claude-haiku-5-5".into());
+        let go = p.names("opencode-go", &catalog(), &[]);
+        assert_eq!((go.len(), go["claude-haiku-5-5"].as_str()), (2, "minimax-m3"));
+        p.rules = vec![Rule::Deny("minimax-*".into())];
+        assert_eq!(p.names("opencode-go", &catalog(), &[])["claude-haiku-5-5"], "claude-haiku-5-5", "a denied model takes no name");
+    }
+
+    #[test]
+    fn a_model_is_looked_up_on_one_provider() {
         let mut p = policy();
-        p.aliases.insert("kimi-k3".into(), AliasTargets::One("codex/gpt-6-codex".into()));
-        let c = p.candidates(&catalog());
-        for provider in ["opencode-go", "vercel"] {
-            let k = c.iter().find(|x| x.provider == provider && x.model == "kimi-k3").unwrap();
-            assert_eq!((k.name.as_deref(), &k.taken_by), (None, &Some(TakenBy::Alias)), "{provider}");
+        p.rules = vec![Rule::Deny("claude-opus-*".into())];
+        let find = |provider: &str, name: &str| p.lookup(provider, &catalog(), &[], name).map(|t| t.qualified());
+        for name in ["claude-haiku-5-5", "claude/claude-haiku-5-5"] {
+            assert_eq!(find("claude", name), Ok("claude/claude-haiku-5-5".into()));
         }
-        let lost = c.iter().find(|x| x.provider == "opencode-go" && x.model == "claude-haiku-5-5").unwrap();
-        assert_eq!((lost.name.as_deref(), &lost.taken_by), (None, &None), "lost to a plain winner, not taken");
+        assert_eq!(find("claude", "claude-new"), Ok("claude/claude-new".into()), "the provider needn't list it");
+        assert_eq!(find("vercel", "vercel/openai/gpt-6"), Ok("vercel/openai/gpt-6".into()));
+        for name in ["claude-opus-5", "claude/claude-opus-5"] {
+            assert_eq!(find("claude", name), Err(Refused::Denied));
+        }
+        for name in ["gpt-6-codex", "codex/gpt-6-codex", "codex/unlisted", "kimi-k3"] {
+            assert_eq!(find("claude", name), Err(Refused::NotHere), "{name}");
+        }
+    }
 
-        // An alias of the plain name that tries this model first keeps the name here.
+    #[test]
+    fn candidates_say_what_happens_to_every_model() {
         let mut p = policy();
-        p.aliases.insert("gpt-6-codex".into(), AliasTargets::Many(vec!["codex/gpt-6-codex".into(), "vercel/kimi-k3".into()]));
-        let c = p.candidates(&catalog());
-        let codex = c.iter().find(|x| x.model == "gpt-6-codex").unwrap();
-        assert_eq!((codex.name.as_deref(), &codex.taken_by), (Some("gpt-6-codex"), &None));
+        p.providers = vec!["claude".into(), "opencode-go".into()];
+        p.rules = vec![Rule::Allow("claude-*".into()), Rule::Allow("minimax-*".into()), Rule::Deny("opencode-go/kimi-*".into())];
+        p.renames.insert("opencode-go/minimax-m3".into(), "claude-haiku-5-5".into());
+        p.renames.insert("claude/claude-opus-5".into(), "opus".into());
+        let candidates = p.candidates(&catalog());
+        let rows: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.provider.as_str(), c.model.as_str(), c.allowed, c.name.as_deref(), c.taken_by.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("claude", "claude-haiku-5-5", true, Some("claude-haiku-5-5"), None),
+                ("claude", "claude-opus-5", true, Some("opus"), None),
+                ("opencode-go", "claude-haiku-5-5", true, None, Some("minimax-m3")),
+                ("opencode-go", "kimi-k3", false, None, None),
+                ("opencode-go", "minimax-m3", true, Some("claude-haiku-5-5"), None),
+            ],
+            "every model of the allowed providers, none of the others"
+        );
+        assert_eq!(candidates[3].rule.as_deref(), Some("opencode-go/kimi-*"));
     }
 
     #[test]
@@ -873,11 +682,7 @@ mod tests {
         p.name = "Bad Name".into();
         assert!(p.validate(&k, &BTreeSet::new()).is_err());
         let mut p = policy();
-        p.providers = vec!["claude".into()];
-        p.aliases.insert("x".into(), AliasTargets::One("codex/gpt".into()));
-        assert!(p.validate(&k, &BTreeSet::new()).is_err(), "alias to disallowed provider");
-        let mut p = policy();
-        p.precedence = vec!["nope".into()];
+        p.providers = vec!["nope".into()];
         assert!(p.validate(&k, &BTreeSet::new()).is_err());
         let parsed: Policy = serde_json::from_str(r#"{"name":"a","providers":["*"]}"#).unwrap();
         assert_eq!(parsed.scopes, vec![Scope::Proxy]);
@@ -900,10 +705,9 @@ mod tests {
         }
         let mut p = rename("claude/claude-opus-5", "opus");
         p.renames.insert("codex/gpt-6-codex".into(), "opus".into());
-        assert!(p.validate(&k, &BTreeSet::new()).unwrap_err().to_string().contains("two models"));
-        let mut p = rename("claude/claude-opus-5", "opus");
-        p.aliases.insert("opus".into(), AliasTargets::One("codex/gpt-6-codex".into()));
-        assert!(p.validate(&k, &BTreeSet::new()).unwrap_err().to_string().contains("also an alias"));
+        p.validate(&k, &BTreeSet::new()).expect("a name on each provider");
+        p.renames.insert("claude/claude-haiku-5-5".into(), "opus".into());
+        assert!(p.validate(&k, &BTreeSet::new()).unwrap_err().to_string().contains("two claude models"));
         let mut p = rename(" claude/claude-opus-5 ", "  ");
         p.normalize();
         assert!(p.renames.is_empty(), "a blank name removes the rename");
@@ -994,6 +798,33 @@ mod tests {
             BTreeMap::from([("claude".to_string(), vec!["claude-a1".to_string()])]),
             "accounts it names stay"
         );
+    }
+
+    #[test]
+    fn names_from_before_providers_had_their_own_become_renames() {
+        let (p, upgraded) = from_stored(stored(json!({
+            "name": "a", "providers": ["*"], "precedence": ["vercel"], "winners": {"kimi-k3": "vercel"},
+            "renames": {"claude/claude-opus-5": "opus"},
+            "aliases": {
+                "fast": ["codex/gpt-6-codex", "vercel/kimi-k3", "vercel/anthropic/claude-opus-5"],
+                "go": "opencode-go/kimi-k3", "go-too": "opencode-go/kimi-k3", "big": "claude/claude-opus-5",
+            },
+        })))
+        .unwrap();
+        assert!(upgraded);
+        p.validate(&known(), &BTreeSet::new()).unwrap();
+        let want =
+            [("claude/claude-opus-5", "opus"), ("codex/gpt-6-codex", "fast"), ("opencode-go/kimi-k3", "go"), ("vercel/kimi-k3", "fast")];
+        assert_eq!(p.renames, want.into_iter().map(|(m, n)| (m.to_string(), n.to_string())).collect(), "one name per model");
+
+        for (record, why) in [
+            (json!({"name": "a", "aliases": {"x": "gpt"}}), "must be provider/model"),
+            (json!({"name": "a", "aliases": {"x": 1}}), "aliases"),
+            (json!({"name": "a", "aliases": {}, "renames": []}), "renames"),
+        ] {
+            let err = format!("{:#}", from_stored(stored(record.clone())).unwrap_err());
+            assert!(err.contains(why), "{record}: {err}");
+        }
     }
 
     #[test]
@@ -1144,50 +975,31 @@ rules = [{ deny = "*-preview" }, { allow = " x " }, { allow = " " }]"#,
     }
 
     #[test]
-    fn a_kept_model_outlasts_its_exclusion() {
-        let k = known();
-        for (how, p) in excluding_opus() {
-            let plain = p.resolve(&catalog());
-            assert!(plain.lookup(&p, &k, "claude-opus-5").is_none(), "{how} excludes it");
-            assert!(plain.lookup(&p, &k, "claude/claude-opus-5").is_none(), "{how} excludes it");
-            let kept = p.resolve_keeping(&catalog(), vec![opus()]);
-            assert_eq!(kept.lookup(&p, &k, "claude-opus-5"), Some(vec![opus()]), "{how}: kept");
-            assert_eq!(kept.lookup(&p, &k, "claude/claude-opus-5"), Some(vec![opus()]), "{how}: the explicit form");
-            let names: Vec<&String> = kept.names.keys().filter(|n| *n != "claude-opus-5").collect();
-            assert_eq!(names, plain.names.keys().collect::<Vec<_>>(), "{how}: the other names are as they were");
+    fn a_kept_model_outlasts_its_exclusion_under_its_name() {
+        for (how, mut p) in excluding_opus() {
+            p.renames.insert("claude/claude-opus-5".into(), "opus".into());
+            let kept = [opus()];
+            let find = |kept: &[Target], name: &str| p.lookup("claude", &catalog(), kept, name);
+            for name in ["claude-opus-5", "claude/claude-opus-5"] {
+                assert_eq!(find(&[], name), Err(Refused::Denied), "{how} excludes it");
+                assert_eq!(find(&kept, name), Ok(opus()), "{how}: kept");
+            }
+            assert!(find(&[], "opus").is_err(), "{how}");
+            assert_eq!(find(&kept, "opus"), Ok(opus()), "{how}: its rename");
+            let mut names = p.names("claude", &catalog(), &kept);
+            assert_eq!(names.remove("opus").as_deref(), Some("claude-opus-5"));
+            assert_eq!(names, p.names("claude", &catalog(), &[]), "{how}: the other names are as they were");
         }
     }
 
     #[test]
-    fn a_kept_model_keeps_its_name_from_another_provider() {
-        let haiku = Target { provider: "claude".into(), model: "claude-haiku-5-5".into() };
-        let mut p = policy();
-        p.rules = vec![Rule::Deny("claude/claude-haiku-*".into())];
-        assert_eq!(p.resolve(&catalog()).names["claude-haiku-5-5"][0].provider, "opencode-go", "the name moves");
-        assert_eq!(p.resolve_keeping(&catalog(), vec![haiku.clone()]).names["claude-haiku-5-5"], vec![haiku]);
-
-        // A kept model keeps its rename too.
-        let mut p = policy();
-        p.renames.insert("claude/claude-opus-5".into(), "opus".into());
-        p.models.insert("claude/claude-opus-5".into(), false);
-        assert!(!p.resolve(&catalog()).names.contains_key("opus"));
-        assert_eq!(p.resolve_keeping(&catalog(), vec![opus()]).names["opus"], vec![opus()]);
-    }
-
-    #[test]
     fn keeping_a_model_allows_nothing_else() {
-        let k = known();
         let mut p = policy();
         p.rules = vec![Rule::Deny("claude/*".into())];
-        let v = p.resolve_keeping(&catalog(), vec![opus()]);
-        assert!(v.lookup(&p, &k, "claude/claude-haiku-5-5").is_none(), "another excluded model");
+        assert_eq!(p.lookup("claude", &catalog(), &[opus()], "claude-haiku-5-5"), Err(Refused::Denied), "another excluded model");
         assert!(!p.allows_model_keeping("claude", "claude-haiku-5-5", &[opus()]));
-
-        // A provider the policy no longer allows is not kept.
         p.providers = vec!["codex".into(), "opencode-go".into()];
-        let v = p.resolve_keeping(&catalog(), vec![opus()]);
-        assert!(v.lookup(&p, &k, "claude-opus-5").is_none());
-        assert!(v.lookup(&p, &k, "claude/claude-opus-5").is_none());
+        assert!(!p.allows_model_keeping("claude", "claude-opus-5", &[opus()]), "a provider the policy no longer allows is not kept");
     }
 
     #[test]
@@ -1234,7 +1046,7 @@ rules = [{ deny = "*-preview" }, { allow = " x " }, { allow = " " }]"#,
             ("mcp_servers", json!(["unknown"]), "unknown MCP server"),
             ("key_policies", json!(["dev"]), "needs the keys scope"),
             ("accounts", json!({"codex": ["*"]}), "does not allow provider"),
-            ("aliases", json!({"fast": "codex/gpt"}), "does not allow"),
+            ("renames", json!({"codex/gpt": "fast"}), "does not allow"),
             ("limits", json!({"requests_per_minute": 0}), "at least 1"),
         ] {
             let mut value_of_policy = serde_json::to_value(&p).unwrap();
@@ -1298,6 +1110,6 @@ mod example_tests {
         p.normalize();
         let known: BTreeSet<String> = ["claude", "codex", "grok", "opencode-go", "vercel"].iter().map(|s| s.to_string()).collect();
         p.validate(&known, &BTreeSet::new()).unwrap();
-        assert_eq!(p.aliases["fast"].list().len(), 2);
+        assert_eq!(p.renames["vercel/moonshotai/kimi-k3"], "kimi-k3");
     }
 }

@@ -267,8 +267,8 @@ async fn https_proxy_tunnels_without_an_exchange() {
         .mount(&h.upstream)
         .await;
     let request = json!({"model": "qwen3", "messages": []});
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&dedicated), Some(request.clone())).await.0, 403);
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&shared), Some(request)).await.0, 200);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&dedicated), Some(request.clone())).await.0, 403);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&shared), Some(request)).await.0, 200);
     exporter.shutdown().await;
     let row = records.try_recv().unwrap();
     assert_eq!(row.client_id, "shared/client");

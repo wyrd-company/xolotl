@@ -15,8 +15,8 @@ use super::oauth::{TokenResponse, jwt_claims};
 use super::{Credential, Failure, RefreshError, SubProvider};
 use crate::config::Endpoints;
 use crate::db::now;
+use crate::decode::sse::SseParser;
 use crate::proxy::set_header;
-use crate::translate::sse::SseParser;
 
 pub const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";

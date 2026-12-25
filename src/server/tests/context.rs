@@ -63,7 +63,7 @@ async fn reset_to(h: &Harness, a: ResponseTemplate, b: ResponseTemplate) {
 async fn send(h: &Harness, key: &str, model: &str, session: &str) -> (u16, Value) {
     let auth = format!("Bearer {key}");
     let body = json!({"model": model, "messages": [{"role": "user", "content": "x"}]});
-    h.call_with("POST", "/v1/messages", &[("authorization", auth.as_str()), (SESSION, session)], Some(body)).await
+    h.call_with("POST", "/claude/v1/messages", &[("authorization", auth.as_str()), (SESSION, session)], Some(body)).await
 }
 
 /// The bearer token of every Claude request the upstream got, oldest first.
@@ -171,23 +171,6 @@ async fn a_locked_session_stays_on_its_account_past_the_soft_limit() {
         assert_eq!(send(&h, &key, OPUS, "other").await.0, 200);
     }
     assert_eq!(tokens(&h).await, ["b", "b"], "the account above the soft limit is used last");
-}
-
-#[tokio::test]
-async fn a_session_keeps_its_lock_when_its_client_moves_to_the_providers_path() {
-    let (h, _, _) = pool(|_| {}).await;
-    reset_to(&h, answer(5000), answer(5000)).await;
-    let key = h.key(policy("p")).await;
-    let auth = format!("Bearer {key}");
-    let headers = [("authorization", auth.as_str()), (SESSION, "s")];
-    let body = json!({"model": "claude-opus-5", "messages": [{"role": "user", "content": "x"}]});
-    assert_eq!(h.call_with("POST", "/v1/messages", &headers, Some(body.clone())).await.0, 200);
-    session_row(&h, "p/client", 1).await;
-    for _ in 0..3 {
-        assert_eq!(h.call_with("POST", "/claude/v1/messages", &headers, Some(body.clone())).await.0, 200);
-    }
-    let used = tokens(&h).await;
-    assert_eq!(used, vec![used[0].clone(); 4], "round robin would alternate");
 }
 
 #[tokio::test]
@@ -391,26 +374,6 @@ async fn a_policy_that_drops_the_account_breaks_the_lock() {
 }
 
 #[tokio::test]
-async fn an_alias_recovers_when_the_policy_drops_the_locked_pool() {
-    let (h, a, _) = pool(|_| {}).await;
-    let mut p = fast_policy("p", &["llama/qwen3", OPUS]);
-    p.accounts.remove("claude");
-    let key = h.key(p).await;
-    let lock = Lock { generation: 1, name: "fast".into(), provider: "claude".into(), model: "claude-opus-5".into(), account: Some(a) };
-    locked(&h, "p/client", "s", &lock).await;
-    h.upstream.reset().await;
-    chat_mock(&h, "qwen3", ResponseTemplate::new(200).set_body_json(json!({
-        "id": "c", "model": "qwen3", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "x"}}],
-        "usage": {"prompt_tokens": 5000, "completion_tokens": 1}
-    })))
-    .await;
-    let (status, body) = send(&h, &key, "fast", "s").await;
-    assert_eq!(status, 200, "{body}");
-    let row = session_row(&h, "p/client", 2).await;
-    assert_eq!((row.last_break_reason.as_deref(), row.lock_provider.as_deref()), (Some("policy"), Some("llama")));
-}
-
-#[tokio::test]
 async fn one_attempt_still_fails_over_when_the_lock_breaks() {
     let (h, a, b) = pool(|cfg| cfg.subscription.max_attempts = 1).await;
     let key = h.key(policy("p")).await;
@@ -492,7 +455,7 @@ fn chat_answer(prompt: i64) -> ResponseTemplate {
 async fn chat(h: &Harness, key: &str, model: &str) -> u16 {
     let auth = format!("Bearer {key}");
     let body = json!({"model": model, "messages": [{"role": "user", "content": "x"}]});
-    h.call_with("POST", "/v1/chat/completions", &[("authorization", auth.as_str()), ("session_id", "s")], Some(body)).await.0
+    h.call_with("POST", "/llama/v1/chat/completions", &[("authorization", auth.as_str()), ("session_id", "s")], Some(body)).await.0
 }
 
 async fn chat_models(h: &Harness) -> Vec<String> {
@@ -500,48 +463,11 @@ async fn chat_models(h: &Harness) -> Vec<String> {
     requests.iter().map(|r| r.body_json::<Value>().unwrap()["model"].as_str().unwrap().to_string()).collect()
 }
 
-fn fast_policy(name: &str, targets: &[&str]) -> Policy {
-    let mut p = policy(name);
-    p.aliases.insert("fast".into(), AliasTargets::Many(targets.iter().map(|t| t.to_string()).collect()));
-    p
-}
-
 #[tokio::test]
-async fn an_alias_stays_on_its_locked_target_until_the_lock_breaks() {
+async fn a_name_that_means_another_model_now_breaks_the_lock() {
     let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1000).await;
-    let key = h.key(fast_policy("p", &["llama/busy", "llama/qwen3"])).await;
-    chat_mock(&h, "busy", ResponseTemplate::new(500)).await;
-    chat_mock(&h, "qwen3", chat_answer(5000)).await;
-    assert_eq!(chat(&h, &key, "fast").await, 200);
-    let row = session_row(&h, "p/client", 1).await;
-    assert_eq!((row.lock_model.as_deref(), row.lock_account.as_deref()), (Some("qwen3"), None));
-
-    // The first target recovers: the session stays where its cache is.
-    h.upstream.reset().await;
-    chat_mock(&h, "busy", chat_answer(5000)).await;
-    chat_mock(&h, "qwen3", chat_answer(5000)).await;
-    assert_eq!(chat(&h, &key, "fast").await, 200);
-    assert_eq!(chat_models(&h).await, ["qwen3"]);
-    assert_eq!(session_row(&h, "p/client", 2).await.lock_failures, 0);
-
-    // Its target fails: the client sees it, up to max_attempts in a row.
-    h.upstream.reset().await;
-    chat_mock(&h, "busy", chat_answer(5000)).await;
-    chat_mock(&h, "qwen3", ResponseTemplate::new(503)).await;
-    assert_eq!(chat(&h, &key, "fast").await, 503);
-    assert_eq!(chat(&h, &key, "fast").await, 503);
-    assert_eq!(chat_models(&h).await, ["qwen3", "qwen3"]);
-    assert_eq!(session_row(&h, "p/client", 2).await.lock_failures, 2);
-    assert_eq!(chat(&h, &key, "fast").await, 200);
-    assert_eq!(chat_models(&h).await, ["qwen3", "qwen3", "qwen3", "busy"]);
-    let row = session_row(&h, "p/client", 3).await;
-    assert_eq!((row.last_break_reason.as_deref(), row.lock_model.as_deref()), (Some("upstream_errors"), Some("busy")));
-}
-
-#[tokio::test]
-async fn a_target_the_name_no_longer_offers_breaks_the_lock() {
-    let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1000).await;
-    let key = h.key(fast_policy("p", &["llama/qwen3"])).await;
+    let renames = BTreeMap::from([("llama/qwen3".to_string(), "fast".to_string())]);
+    let key = h.key(Policy { renames, ..policy("p") }).await;
     let gone = Lock { generation: 1, name: "fast".into(), provider: "llama".into(), model: "busy".into(), account: None };
     let id = crate::context::resolve(
         &{
@@ -567,21 +493,6 @@ async fn a_target_the_name_no_longer_offers_breaks_the_lock() {
     assert_eq!(chat_models(&h).await, ["qwen3"]);
     let row = session_row(&h, "p/client", 2).await;
     assert_eq!((row.last_break_reason.as_deref(), row.lock_model.as_deref()), (Some("target_unavailable"), Some("qwen3")));
-}
-
-#[tokio::test]
-async fn a_provider_limit_on_the_locked_target_breaks_the_lock_when_the_alias_can_move() {
-    let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1000).await;
-    let mut p = fast_policy("p", &["llama/qwen3", "codex/gpt-6-codex"]);
-    p.limits.providers.insert("llama".into(), crate::limits::Allowance { requests_per_minute: Some(1), ..Default::default() });
-    let key = h.key(p).await;
-    chat_mock(&h, "qwen3", chat_answer(5000)).await;
-    assert_eq!(chat(&h, &key, "fast").await, 200);
-    assert_eq!(session_row(&h, "p/client", 1).await.lock_provider.as_deref(), Some("llama"));
-    // llama is at its limit, and codex has no accounts here.
-    assert_eq!(chat(&h, &key, "fast").await, 503);
-    let row = session_row(&h, "p/client", 1).await;
-    assert_eq!((row.last_break_reason.as_deref(), row.lock_provider), (Some("limit"), None));
 }
 
 #[tokio::test]
@@ -670,7 +581,7 @@ async fn accounting_leaves_the_forwarded_bytes_and_upstream_calls_alone() {
     // the admin token has none.
     let routed = json!({"model": "llama/qwen3", "messages": [{"role": "user", "content": "x"}]});
     for token in [key.as_str(), "boot"] {
-        assert_eq!(h.call("POST", "/v1/chat/completions", Some(token), Some(routed.clone())).await.0, 200);
+        assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(token), Some(routed.clone())).await.0, 200);
     }
     let received = h.upstream.received_requests().await.unwrap();
     assert_eq!(received.len(), 3, "one upstream call per request, and no others");
@@ -693,12 +604,12 @@ async fn only_a_client_keys_conversations_have_sessions() {
     let auth = format!("Bearer {key}");
     let body = json!({"model": OPUS, "messages": [{"role": "user", "content": "x"}]});
     assert_eq!(
-        h.call_with("POST", "/v1/messages/count_tokens", &[("authorization", auth.as_str()), (SESSION, "s")], Some(body)).await.0,
+        h.call_with("POST", "/claude/v1/messages/count_tokens", &[("authorization", auth.as_str()), (SESSION, "s")], Some(body)).await.0,
         200
     );
     // Other endpoints have no conversation.
     Mock::given(path("/llama/v1/embeddings")).respond_with(chat_answer(5)).mount(&h.upstream).await;
-    assert_eq!(h.call("POST", "/v1/embeddings", Some(&key), Some(json!({"model": "llama/qwen3", "input": "x"}))).await.0, 200);
+    assert_eq!(h.call("POST", "/llama/v1/embeddings", Some(&key), Some(json!({"model": "llama/qwen3", "input": "x"}))).await.0, 200);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(h.state.db.sessions(None, 10).await.unwrap().is_empty());
 }
@@ -789,7 +700,7 @@ async fn a_stream_counts_each_tool_once() {
         .mount(&h.upstream)
         .await;
     let (status, _) =
-        h.call("POST", "/v1/responses", Some(&key), Some(json!({"model": "gpt-6-codex", "input": "x", "stream": true}))).await;
+        h.call("POST", "/codex/v1/responses", Some(&key), Some(json!({"model": "gpt-6-codex", "input": "x", "stream": true}))).await;
     assert_eq!(status, 200);
     assert_eq!(tools_of(&h).await, [("write".to_string(), "llm".to_string(), 1)]);
 }

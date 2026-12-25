@@ -21,10 +21,6 @@ rules = [
 # mcp_servers = ["github-work"]
 # deny_tools = ["*/delete_*"]
 
-# Who owns a model name served by several providers. Unlisted providers
-# follow: claude, codex, grok, opencode-go, then gateway providers alphabetically.
-precedence = ["claude", "codex", "grok", "opencode-go", "vercel"]
-
 # Rate limits on the LLM endpoints; a missing field is unlimited. Counted per
 # key, or with per = "policy" shared by all keys of the policy.
 # [limits]
@@ -43,17 +39,7 @@ opencode-go = ["*"]
 [models]
 # "codex/gpt-6-codex-mini" = false
 
-# Per-model overrides of precedence.
-[winners]
-# "kimi-k3" = "vercel"
-
-# The name keys see instead of a model's plain name. The plain name goes to
-# the next provider that serves it.
+# The name keys see instead of a model's own, on its provider's path. The
+# model's own name keeps working. Two models of one provider can't share a name.
 [renames]
-# "vercel/moonshotai/kimi-k3" = "kimi-vercel"
-
-# Extra names; a list is tried in order (fallback on 429/5xx). Use these to
-# bring back a model that lost its plain name to another provider.
-[aliases]
-"haiku-go" = "opencode-go/claude-haiku-5-5"
-"fast" = ["codex/gpt-6-codex-mini", "vercel/openai/gpt-6-mini"]
+"vercel/moonshotai/kimi-k3" = "kimi-k3"

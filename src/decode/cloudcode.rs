@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::ir::{Block, Reasoning, Response, StopReason, ToolCall};
+use super::ir::{Block, Response, StopReason, ToolCall};
 use super::sse::SseParser;
 
 type Error = (String, String);
@@ -86,8 +86,8 @@ impl Reply {
         let blocks = &mut self.response.blocks;
         match (blocks.last_mut(), thought) {
             (Some(Block::Text(open)), false) => open.push_str(text),
-            (Some(Block::Reasoning(open)), true) => open.text.push_str(text),
-            (_, true) => blocks.push(Block::Reasoning(Reasoning { text: text.to_owned(), opaque: None })),
+            (Some(Block::Reasoning(open)), true) => open.push_str(text),
+            (_, true) => blocks.push(Block::Reasoning(text.to_owned())),
             (_, false) => blocks.push(Block::Text(text.to_owned())),
         }
     }
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(
             response.blocks,
             [
-                Block::Reasoning(Reasoning { text: "private reasoning".into(), opaque: None }),
+                Block::Reasoning("private reasoning".into()),
                 Block::Text("answer".into()),
                 Block::ToolCall(ToolCall { id: "call".into(), name: "lookup".into(), arguments: r#"{"key":1}"#.into() }),
             ]
