@@ -17,7 +17,7 @@ Every LLM request of a client key belongs to a **session**: one conversation. Xo
 
 The key is a truncated SHA-256 of the source and the value, so the database holds neither a client's identifier nor its prompt. A session is keyed by client key plus session key: two keys never share one.
 
-Sessions exist on the three wire formats, on the shared endpoints and under a [provider path](routing.md#provider-paths) alike. `count_tokens` is not a turn, other endpoints have no conversation, and the bootstrap admin token has no client key, so none of these has a session.
+Sessions exist on the three wire formats. `count_tokens` is not a turn, other endpoints have no conversation, and the bootstrap admin token has no client key, so none of these has a session.
 
 The `content` source treats two conversations with the same system prompt and first turn as one, and a client that rewrites its first turn starts a new one. A client that sends an identifier has neither limit.
 
@@ -33,20 +33,20 @@ Metrics carry provider and model, never the session key, so that their cardinali
 
 ## Context lock
 
-A successful request whose session has reached `sessions.lock_tokens` (default 60 000, 0 disables) forms a lock on what served it: the requested name, the provider and model, and the account when there is one. The lock names a target, not a path: a session keeps it when its client moves between a shared endpoint and the provider's own path.
+A successful request whose session has reached `sessions.lock_tokens` (default 60 000, 0 disables) forms a lock on what served it: the requested name, the provider and model, and the account when there is one. A provider account has no pooled account to stay on, so there the lock only shows where the session's cache is.
 
-While the lock holds, a request for the locked name goes to the locked target and account, ahead of alias order, session affinity, `soft_limit_percent` and the strategy. It breaks, with the reason recorded on the session, as a metric and in the log, when:
+While the lock holds, a request for the locked name goes to the locked account, ahead of session affinity, `soft_limit_percent` and the strategy. It breaks, with the reason recorded on the session, as a metric and in the log, when:
 
 | Reason | When |
 |---|---|
 | `cooldown` | The account is cooling down, or this response cooled it (an exhausted quota; a 429 with `Retry-After`) |
 | `account_lost` | The account was removed or disabled, needs a new login, or its credential is unavailable |
 | `policy` | The key's policy no longer allows the account |
-| `limit` | The account is at a limit of the key's policy, or the provider is and the alias has another target |
+| `limit` | The account is at a limit of the key's policy |
 | `upstream_errors` | `subscription.max_attempts` consecutive failed requests on the lock |
-| `target_unavailable` | The requested name no longer offers the locked target. A policy that excludes the locked model doesn't break the lock, as the session keeps the model ([Models a session keeps](#models-a-session-keeps)) |
+| `target_unavailable` | The requested name means another model now: a rename changed, or the client moved the session to another provider's path. A policy that excludes the locked model doesn't break the lock, as the session keeps the model ([Models a session keeps](#models-a-session-keeps)) |
 
-After a break the request routes normally, and a later success past the threshold locks the session where it landed. A lock's generation changes each time one forms. Releasing a lock or counting a failure names the generation it read, so a stale request can't touch a newer lock, even on the same target. A policy that can use no account of the locked pool breaks the lock before routing, as that pool's 403 would stop an alias from moving on. Idle time and compaction release nothing: the lock goes with its session row at `retention_days`, and holding it costs only the account choice.
+After a break the pool selects an account normally, and a later success past the threshold locks the session where it landed. A lock's generation changes each time one forms. Releasing a lock or counting a failure names the generation it read, so a stale request can't touch a newer lock, even on the same target. A policy that can use no account of the locked pool breaks the lock before the request is sent. Idle time and compaction release nothing: the lock goes with its session row at `retention_days`, and holding it costs only the account choice.
 
 ### A failure on the lock
 
@@ -79,7 +79,7 @@ So a model is checked against the key's policy when a session first uses it. Onc
 
 ### Lookup and use
 
-`route_json`, which also serves counting tokens, reads the session's models before the policy (`context::models`), and looks the name up in a view resolved as if the policy still allowed them (`Policy::resolve_keeping`). A kept model gets back the plain name or rename the exclusion took from it, ahead of another provider that serves the same name, and its `provider/model` form works again. Its lock, if it has one, holds.
+`route_json`, which also serves counting tokens, reads the session's models before the policy (`context::models`), and looks the name up as if the policy still allowed them (`Policy::lookup`). A kept model gets back every name the exclusion took from it. Its lock, if it has one, holds.
 
 Every request of a session the client names reads them. A `content` session is xolotl's guess from the system prompt and first user turn. There, only a request that carries an earlier assistant message or a Responses output item reads them, so a script that repeats a one-shot request keeps nothing.
 
@@ -90,13 +90,12 @@ A request records its model once its answer completes (`SessionModels::uses`). T
 
 A body is a stream when its `Content-Type` says so, or when it doesn't start as JSON. A provider can answer 200 and then send only an error: that records nothing. The end of the answer is held until the use is written: a stream from its final event on, or a JSON body's last chunk. So the client can't see the answer complete before its next request would see it. A client that leaves before the end records nothing. Counting tokens records nothing.
 
-- A request records its target only if the policy allows the model by name, or the session keeps it already. A target only an alias reaches is never recorded, so the session can't reach it later under a name the policy refuses. Aliases ignore model rules, so an exclusion never stops them anyway.
 - A model the policy never allowed never gets into `session_models`, so it stays refused in every session.
 - A provider that `providers` no longer allows is not kept, and neither is an account. Those apply to every session at once, and an account's lock breaks with `policy`.
-- A model the catalog no longer lists loses its plain name whatever the session keeps. Xolotl can't keep a model working that its provider stops serving.
+- A model the catalog no longer lists leaves the provider's model list whatever the session keeps. Xolotl can't keep a model working that its provider stops serving.
 - When the models can't be read, the policy decides alone. When a use can't be written, the session doesn't keep that model.
 
-A session's rows go together at `retention_days` after its last completed turn, like the sessions. A session still active on one model keeps the others it used. A turn whose target only an alias reaches counts as activity too: it refreshes the session's rows without adding its target.
+A session's rows go together at `retention_days` after its last completed turn, like the sessions. A session still active on one model keeps the others it used.
 
 Upgrading to this version starts `session_models` empty. A session that was running before the upgrade keeps a model only from its first completed request on it after the upgrade. Excluding the model in between refuses the session. The `sessions` table has the session's last model but not the key issuance that used it, so prior use can't be recovered without inheriting another issuance's history.
 
@@ -127,4 +126,4 @@ Options not chosen:
 
 ## Tool usage
 
-`TapStream` reads tool calls from the upstream response on the way through: Messages `tool_use` and `server_tool_use` blocks, Responses `function_call` and `custom_tool_call` items, and Chat `tool_calls`. Only successful responses count. `tool_usage` holds a count and a last use per client key and tool name; `GET /admin/tools` joins it with `mcp_call_log`, which already records `/mcp` calls. Names are as the upstream sent them, so a name shortened for a translated request stays shortened.
+`TapStream` reads tool calls from the upstream response on the way through: Messages `tool_use` and `server_tool_use` blocks, Responses `function_call` and `custom_tool_call` items, and Chat `tool_calls`. Only successful responses count. `tool_usage` holds a count and a last use per client key and tool name; `GET /admin/tools` joins it with `mcp_call_log`, which already records `/mcp` calls. Names are as the upstream sent them.

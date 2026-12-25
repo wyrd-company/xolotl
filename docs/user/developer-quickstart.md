@@ -42,21 +42,20 @@ ready
 
 ## 2. List the models exposed to our key
 
-Next, we call `GET /v1/models` with our client key as a bearer token:
+Each provider has its own path. Our demo's model server is the provider account `local`, so we call `GET /local/v1/models` with our client key as a bearer token:
 
 ```sh
-curl -fsS --noproxy '*' "$XOLOTL_URL/v1/models" \
+curl -fsS --noproxy '*' "$XOLOTL_URL/local/v1/models" \
   -H "Authorization: Bearer $XOLOTL_API_KEY"
 ```
 
-Expected output (in the local demo, `devcontainer` exposes `gemma-4-12b`, `gpt-5.4`, and `qwen3-coder`):
+Expected output (in the local demo, `devcontainer` exposes `gemma-4-12b` and `qwen3-coder` on `local`):
 
 ```json
 {
   "object": "list",
   "data": [
     { "id": "gemma-4-12b", "object": "model", "owned_by": "local" },
-    { "id": "gpt-5.4", "object": "model", "owned_by": "codex" },
     { "id": "qwen3-coder", "object": "model", "owned_by": "local" }
   ]
 }
@@ -64,10 +63,10 @@ Expected output (in the local demo, `devcontainer` exposes `gemma-4-12b`, `gpt-5
 
 ## 3. Send an OpenAI-compatible chat completion
 
-Now we send a request to `POST /v1/chat/completions` using `qwen3-coder`:
+Now we send a request to `POST /local/v1/chat/completions` using `qwen3-coder`:
 
 ```sh
-curl -fsS --noproxy '*' "$XOLOTL_URL/v1/chat/completions" \
+curl -fsS --noproxy '*' "$XOLOTL_URL/local/v1/chat/completions" \
   -H "Authorization: Bearer $XOLOTL_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -76,7 +75,7 @@ curl -fsS --noproxy '*' "$XOLOTL_URL/v1/chat/completions" \
   }'
 ```
 
-Expected output: an OpenAI Chat Completions JSON response with `choices[0].message.content`. Xolotl routes the model through the policy and translates wire formats automatically when the upstream speaks Messages or Responses (see [Wire formats, translation, and code mode](wire-formats-and-translation.md)).
+Expected output: an OpenAI Chat Completions JSON response with `choices[0].message.content`. Xolotl checks the model against the policy and sends the request as it came. Each provider speaks its own formats (see [Wire formats and code mode](wire-formats-and-translation.md)).
 
 ## 4. Discover upstream MCP tools with `search`
 
@@ -128,7 +127,7 @@ Expected output: a JSON-RPC result with `"isError": false` and the matched note 
 
 ## What we built and where to go next
 
-We verified server readiness, listed policy-filtered models, completed a chat request through `/v1/chat/completions`, discovered allowed MCP tools with `search`, and invoked an upstream tool inside the QuickJS sandbox with `execute`.
+We verified server readiness, listed policy-filtered models, completed a chat request through `/local/v1/chat/completions`, discovered allowed MCP tools with `search`, and invoked an upstream tool inside the QuickJS sandbox with `execute`.
 
 - Explore SDK snippets, provider paths, and `execute` patterns in [Integrate SDKs and MCP code mode](integrate-sdks.md).
 - Automate client key creation and revocation in [Automate client key provisioning](automate-keys.md).

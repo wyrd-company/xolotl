@@ -93,7 +93,7 @@ BAO_CONTAINER=$(docker ps --filter "name=xolotl-demo-" --format "{{.Names}}" | g
 BAO_PORT=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$BAO_CONTAINER" | sed -n 's/^BAO_DEV_LISTEN_ADDRESS=127\.0\.0\.1://p')
 export XOLOTL_API_KEY=$(docker exec -e "BAO_ADDR=http://127.0.0.1:$BAO_PORT" -e BAO_TOKEN=xolotl-demo-root "$BAO_CONTAINER" bao kv get -field=api_key secret/xolotl/keys/devcontainer/laptop)
 
-curl -fsS --noproxy '*' "$XOLOTL_URL/v1/chat/completions" \
+curl -fsS --noproxy '*' "$XOLOTL_URL/local/v1/chat/completions" \
   -H "Authorization: Bearer $XOLOTL_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "qwen3-coder", "messages": [{"role": "user", "content": "Hello from laptop"}]}'

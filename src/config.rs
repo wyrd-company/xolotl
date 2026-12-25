@@ -429,7 +429,7 @@ pub struct CatalogConfig {
     pub grok_client_version: String,
     /// Extra models per provider, merged with discovered ones.
     pub static_models: BTreeMap<String, Vec<String>>,
-    /// Wire-format overrides keyed by `provider` or `provider/model`.
+    /// Wire formats for the model lists, keyed by `provider` or `provider/model`.
     pub wires: BTreeMap<String, Vec<crate::catalog::Wire>>,
 }
 

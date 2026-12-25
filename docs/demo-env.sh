@@ -102,8 +102,8 @@ name = "agents"
 description = "Coding agents"
 providers = ["local"]
 
-[aliases]
-fast = "local/gemma-4-12b"
+[renames]
+"local/gemma-4-12b" = "fast"
 
 [limits]
 requests_per_minute = 60

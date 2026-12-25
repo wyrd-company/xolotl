@@ -180,7 +180,7 @@ calls it. Use `deny_tools` to keep destructive tools away from a key.
 
 ## Code mode
 
-For developer integration examples and sandbox boundaries, see [Integrate SDKs and MCP code mode](integrate-sdks.md) and [Wire formats, translation, and code mode](wire-formats-and-translation.md).
+For developer integration examples and sandbox boundaries, see [Integrate SDKs and MCP code mode](integrate-sdks.md) and [Wire formats and code mode](wire-formats-and-translation.md).
 
 ### `search`
 

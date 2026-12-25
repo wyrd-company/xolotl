@@ -14,9 +14,9 @@ The recording shows an operator signing in to the Xolotl web UI, inspecting the 
 
 - **Subscription proxy.** Log in Codex (ChatGPT), Claude, and Grok Build subscription accounts, and add OpenCode Go API keys. Xolotl keeps OAuth tokens fresh, spreads requests across accounts, and fails over when an account reaches its quota.
 - **AI gateway.** Send requests to the Anthropic and OpenAI APIs, Vercel AI Gateway, Mistral, and OpenAI-compatible servers such as llama.cpp with keys stored in OpenBao or workload identity federation.
-- **One path per provider.** Point each client at its provider's path, such as `/claude` or `/codex`, and it sees only the models of that provider its policy allows (see [One path per provider](routing-and-sessions.md#one-path-per-provider)). On the shared URL, a policy decides which provider serves a model name, and Xolotl translates between Anthropic Messages, OpenAI Responses, and Chat Completions so clients can reach models across providers (see [Wire formats, translation, and code mode](wire-formats-and-translation.md)).
+- **One path per provider.** Point each client at its provider's path, such as `/claude` or `/codex`, and it sees only the models of that provider its policy allows (see [One path per provider](routing-and-sessions.md#one-path-per-provider)).
 - **MCP gateway.** One MCP server at `/mcp` gives agents code-mode access (`search` and `execute`) to the upstream MCP servers their policy allows while keeping upstream credentials and OAuth logins in OpenBao.
-- **Client keys and policies.** Each client gets its own key whose policy sets allowed providers, models, aliases, MCP tools, and request/token rate limits. Keys are issued into OpenBao and never printed.
+- **Client keys and policies.** Each client gets its own key whose policy sets allowed providers, models, model names, MCP tools, and request/token rate limits. Keys are issued into OpenBao and never printed.
 - **Usage and telemetry.** A SQLite request log, per-account usage windows, lossless exchange exports to ClickHouse or NATS JetStream, and OpenTelemetry traces, logs, and metrics.
 - **Web UI and CLI.** Administer every setting from a browser (OpenID Connect sign-in) or from the `xolotl` CLI.
 

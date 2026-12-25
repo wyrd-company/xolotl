@@ -301,11 +301,11 @@ Each destination builds the row from the spool file when it reads it, with the b
 | `tool_calls` | `Observed.tool_calls` |
 | `request`, `response`, `*_encoding` | A destination with `bodies = true`: the spooled bodies, decoded from their `Content-Encoding`, or as sent in base64 when they don't decode. A destination with `bodies = false`: empty. |
 | `output`, `output_text`, `stop_reason` | Assembled from the decoded response; empty with `bodies = false` |
-| `error` | The forwarding or capture failure in `Forwarded.error` in every row. When that field is empty, a row with a response uses `translate::upstream_error` for non-2xx status or the error reported by assembly for 2xx, and then says when a body couldn't be decoded. |
+| `error` | The forwarding or capture failure in `Forwarded.error` in every row. When that field is empty, a row with a response uses `decode::upstream_error` for non-2xx status or the error reported by assembly for 2xx, and then says when a body couldn't be decoded. |
 
 `forward-proxy` is a label in the `account_kind` column, not an `AccountKind`. These requests don't pass through `Accounting`, so they write no request log row, count against no rate limit and record no session. The Usage screen doesn't show them. Their record is the exported row and the [forward-proxy metrics](#telemetry).
 
-`translate::cloudcode::assemble` decodes a Code Assist body, the SSE stream or one JSON object, into an `ir::Response` for these rows.
+`decode::cloudcode::assemble` decodes a Code Assist body, the SSE stream or one JSON object, into an `ir::Response` for these rows.
 - **The envelope:** each SSE `data:` is `{"response": <GenerateContentResponse>, "traceId": ...}`.
 - **Blocks:** in the candidate's `content.parts`, `text` becomes text, and `text` with `thought: true` becomes reasoning, without the opaque `thoughtSignature`. `functionCall` becomes a tool call with its `name`, `args` and `id`.
 - **The stop reason** comes from `finishReason`:

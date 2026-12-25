@@ -12,14 +12,14 @@ product: xolotl
 
 Smaller points, not tracked separately:
 
-- **Codex streams only.** Codex always gets `stream: true`, so a non-streaming `/v1/responses` request through the Codex pool gets an SSE response. Codex CLI always streams.
+- **Codex streams only.** Codex always gets `stream: true`, so a non-streaming `/codex/v1/responses` request through the Codex pool gets an SSE response. Codex CLI always streams.
 - **Codex usage starts with the first turn.** Codex reads account usage at startup only from ChatGPT, with a ChatGPT login. Through xolotl, `/status` has limits only after a reply, and they are the limits of the account that served it. See [Usage limits in Codex](clients.md#usage-limits-in-codex).
-- **No WebSocket transport for Codex.** `GET /v1/responses` returns 426 and Codex falls back to HTTP.
+- **No WebSocket transport for Codex.** `GET /codex/v1/responses` returns 426 and Codex falls back to HTTP.
 - **Web UI: one role.** Every member of the admin group is a full admin. Sessions and sign-ins in progress live in memory, so a restart signs everyone out.
-- **No load balancing within a provider account.** Each has a single `base_url`. For several llama.cpp servers, configure one provider per server and use an alias with fallbacks.
-- **Translation gaps.** `/v1/responses/compact` is native only. Translated `count_tokens` uses a UTF-8 byte estimate, not a model tokenizer; images and tokenizer differences can make it inaccurate. Hosted and server tools (web search, …) are dropped, not mapped. Responses `previous_response_id` is rejected. Structured output can't be sent to a Messages provider. Documents (PDFs) and other non-image attachments are dropped. Tool calls from a Chat provider reach the client whole, not argument by argument.
+- **No load balancing within a provider account.** Each has a single `base_url`. For several llama.cpp servers, put a load balancer in front of them.
+- **No translation and no failover between providers.** A client reaches a provider only in a format the provider speaks. Xolotl fails over between accounts of one subscription provider, never to another provider.
 - **MCP gateway.** Upstream servers must speak Streamable HTTP (no stdio). Credentials are header values or one OAuth login per server instance (not per client key). Tools that ask for user input (elicitation, sampling) or return tasks are not supported. An OAuth issuer on a private-network address must use HTTPS and share the MCP server's origin, unless both servers use loopback addresses. The issuer in the authorization server's metadata must match its advertised issuer URL. Tool lists are refreshed periodically rather than on `list_changed`. `/mcp` authenticates with client keys, not the OAuth resource-server profile of the MCP spec. Code mode has no approvals; use `deny_tools`.
 - **Rate limits count requests and tokens, not spend.** There is no price list, so provider accounts can't be capped in money. Rate limit counters are per instance. See [Rate limits](policies-and-keys.md#rate-limits).
-- **Hard-coded OpenCode Go wire formats.** Which models speak Messages or Responses is a fixed list taken from OpenCode Go's documentation. New models default to Chat until the list or `[catalog.wires]` is updated.
+- **Hard-coded OpenCode Go wire formats.** Which models speak Messages or Responses is a fixed list taken from OpenCode Go's documentation. New models are listed under Chat until the list or `[catalog.wires]` is updated. Requests are not affected.
 
 - **Model prices.** API-equivalent costs are list-price estimates, not subscription spend. They exclude requests with missing prices or usage. Tiered pricing, regional rates, discounts and other billing rules are not applied.

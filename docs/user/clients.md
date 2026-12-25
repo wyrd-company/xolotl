@@ -8,9 +8,9 @@ This guide shows how to point coding tools and hubs at Xolotl using a client key
 
 Point each tool at the path of the provider it was built for: `/claude`, `/codex` or `/grok`. On that path the tool sees and reaches only that provider's models. See [One path per provider](routing-and-sessions.md#one-path-per-provider).
 
-The same tools also work with the shared URL, without a provider in it. There the tool is offered every model your policy allows, from every provider, including ones billed to another account. The shared URL is going away in a later release ([#246](https://github.com/wyrd-company/xolotl/issues/246)), so use the provider paths for new setups.
+A base URL with no provider in it, such as `http://xolotl:8317`, gets a `404`. Releases up to 0.8.4 accepted it.
 
-For application SDK integrations, provider paths, and code-mode MCP scripts, see [Integrate SDKs and MCP code mode](integrate-sdks.md). For wire-format translation rules, see [Wire formats, translation, and code mode](wire-formats-and-translation.md). For the full endpoint contract, see the [HTTP API reference](api-reference.md).
+For application SDK integrations, provider paths, and code-mode MCP scripts, see [Integrate SDKs and MCP code mode](integrate-sdks.md). For the formats each provider speaks, see [Wire formats and code mode](wire-formats-and-translation.md). For the full endpoint contract, see the [HTTP API reference](api-reference.md).
 
 ## Claude Code
 
@@ -21,7 +21,7 @@ export ANTHROPIC_BASE_URL=http://xolotl:8317/claude
 export ANTHROPIC_AUTH_TOKEN=$XOLOTL_API_KEY
 ```
 
-Claude Code reads its model list from `GET /claude/v1/models` in Anthropic's format, including descriptions, context limits, and API-equivalent list prices. Models with a known input limit of at least one million tokens receive a `[1m]` hint; both hinted and canonical names route and account as the same model. Alias hints require every fallback target to meet the limit. Models with 200K–999K context windows stay untagged so Claude Code compacts early, and unknown models receive no hint. Claude Code discovery filters for names containing `claude` or `anthropic`; select other model names with `--model` or `/model <name>`.
+Claude Code reads its model list from `GET /claude/v1/models` in Anthropic's format, including descriptions, context limits, and API-equivalent list prices. Models with a known input limit of at least one million tokens receive a `[1m]` hint; both hinted and canonical names route and account as the same model. Models with 200K–999K context windows stay untagged so Claude Code compacts early, and unknown models receive no hint. Claude Code discovery filters for names containing `claude` or `anthropic`; select other model names with `--model` or `/model <name>`.
 
 For an exact custom-model context window, set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in the client session. See [Claude Code model configuration](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id). Upstream context-limit errors are normalized to `prompt is too long` so Claude Code can compact and retry.
 
@@ -40,7 +40,7 @@ wire_api = "responses"
 model_catalog_url = "http://xolotl:8317/codex/backend-api/codex/models"
 ```
 
-The Codex-native catalog authenticates with the same client key, filters to the key's policy, and includes aliases as independent entries. Native Codex metadata passes through.
+The Codex-native catalog authenticates with the same client key, filters to the key's policy, and lists models under the names the policy gives them. Native Codex metadata passes through.
 
 Instead of `env_key`, Codex can fetch the key from a helper command:
 

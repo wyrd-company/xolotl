@@ -266,7 +266,7 @@ Model discovery, pricing metadata registry, wire-format overrides, and static mo
 | `metadata_url` | `string` | `"https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"` | — | Model pricing and context-window registry URL (empty string disables network refresh). |
 | `refresh_secs` | `integer` | `600` | — | Interval in seconds between background catalog and metadata refreshes. |
 | `static_models` | `object` | `{}` | — | Additional static model names per provider merged with discovered models. |
-| `wires` | `object` | `{}` | — | Native wire formats keyed by provider or provider/model (cannot override claude subscription accounts). |
+| `wires` | `object` | `{}` | — | Wire formats keyed by provider or provider/model, as the model lists report them (cannot override claude subscription accounts). |
 
 ### Model metadata
 
