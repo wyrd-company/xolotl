@@ -116,7 +116,7 @@ test("untouched New policy suppresses cached draft validation and retry failures
   expect(html).not.toContain(message);
   expect(html).not.toContain("Could not resolve policy");
   expect(html).not.toContain(">Retry<");
-  expect(html).toContain("Configure the policy to preview its routes.");
+  expect(html).toContain("Configure the policy to preview its models.");
 });
 
 test("a draft validation error is shown once without a retryable resolution alert", () => {

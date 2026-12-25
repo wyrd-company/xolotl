@@ -1,8 +1,7 @@
 //! Model catalog: which models each provider serves, discovered from the
 //! providers and merged with static entries from the config, plus which wire
-//! formats (Anthropic Messages, OpenAI Responses, OpenAI Chat) a model speaks
-//! natively, and how every LLM endpoint reaches it: natively, or through
-//! translation (`src/translate`) from a format it speaks.
+//! formats (Anthropic Messages, OpenAI Responses, OpenAI Chat) a model speaks,
+//! which the model lists report as endpoints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -49,19 +48,6 @@ impl Wire {
 
     pub const ALL: [Wire; 3] = [Wire::Messages, Wire::Responses, Wire::Chat];
 }
-
-/// How a model is reached on an endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
-    /// The provider speaks the endpoint's format.
-    Native,
-    /// The request and response are translated to and from this format.
-    Translated(Wire),
-}
-
-/// The format a translated request is sent in, best first: Responses and
-/// Messages carry reasoning between turns, Chat does not.
-const TRANSLATION_PREFERENCE: [Wire; 3] = [Wire::Responses, Wire::Messages, Wire::Chat];
 
 /// OpenCode Go serves each model over one format (from its documentation);
 /// anything not listed uses chat completions.
@@ -313,12 +299,13 @@ impl ModelCatalog {
         tracing::info!(models = total, "model catalog refreshed");
     }
 
-    /// Native Codex fields are retained; only the policy-visible identity changes.
-    pub fn codex_entry(&self, name: &str, targets: &[crate::policy::Target]) -> serde_json::Value {
+    /// A model of the Codex pool in Codex's own shape, under the name the
+    /// policy gives it. Native Codex fields are retained.
+    pub fn codex_entry(&self, name: &str, model: &str) -> serde_json::Value {
         use serde_json::json;
-        let first = &targets[0];
-        let metadata = self.metadata(&first.provider, &first.model);
-        let override_ = self.cfg.metadata.get(&first.qualified());
+        let provider = SubProvider::Codex.as_str();
+        let metadata = self.metadata(provider, model);
+        let override_ = self.cfg.metadata.get(&format!("{provider}/{model}"));
         let mut entry = json!({
             "shell_type": "disabled", "visibility": "list", "supported_in_api": true, "priority": 0,
             "supported_reasoning_levels": [], "support_verbosity": false, "default_verbosity": null,
@@ -328,32 +315,26 @@ impl ModelCatalog {
             "supports_reasoning_summary_parameter": false, "parallel_tool_calls": false,
             "base_instructions": "You are a coding assistant.", "effective_context_window_percent": 95
         });
-        if first.provider == "codex"
-            && let Some(native) = self.codex_entries.read().get(&first.model).and_then(serde_json::Value::as_object)
-        {
+        if let Some(native) = self.codex_entries.read().get(model).and_then(serde_json::Value::as_object) {
             entry.as_object_mut().unwrap().extend(native.clone());
         }
         entry["slug"] = json!(name);
-        if entry.get("display_name").is_none() || name != first.model {
+        if entry.get("display_name").is_none() || name != model {
             entry["display_name"] = json!(name);
         }
         if entry.get("description").is_none() || entry["description"].is_null() {
-            entry["description"] = json!(metadata.description(&first.provider));
+            entry["description"] = json!(metadata.description(provider));
         }
-        // An alias's context must be safe for every fallback target. Unknown is unknown.
-        let limits: Option<Vec<u64>> = targets.iter().map(|t| self.context_window(&t.provider, &t.model)).collect();
-        let preserve_native_window = targets.len() == 1
-            && first.provider == "codex"
-            && entry["context_window"].as_u64().is_some()
-            && override_.and_then(|o| o.values.max_input_tokens).is_none();
-        if preserve_native_window {
-            // Native maximum/auto-compaction fields can describe a distinct supported window.
-        } else if let Some(window) = limits.and_then(|xs| xs.into_iter().min()) {
-            entry["context_window"] = json!(window);
-            entry["max_context_window"] = json!(window);
-        } else {
-            for key in ["context_window", "max_context_window", "auto_compact_token_limit"] {
-                entry.as_object_mut().unwrap().remove(key);
+        let configured = override_.and_then(|o| o.values.max_input_tokens).is_some();
+        // Codex's own maximum and auto-compaction fields can describe a distinct supported window.
+        if configured || entry["context_window"].as_u64().is_none() {
+            if let Some(window) = self.context_window(provider, model) {
+                entry["context_window"] = json!(window);
+                entry["max_context_window"] = json!(window);
+            } else {
+                for key in ["context_window", "max_context_window", "auto_compact_token_limit"] {
+                    entry.as_object_mut().unwrap().remove(key);
+                }
             }
         }
         if let Some(max) = metadata.values.max_output_tokens {
@@ -372,32 +353,10 @@ impl ModelCatalog {
                 entry["default_reasoning_level"] = levels.first().map(|l| json!(l)).unwrap_or(serde_json::Value::Null);
             }
         }
-        if targets.len() > 1 {
-            let entries: Vec<_> = targets.iter().map(|t| self.codex_entry(name, std::slice::from_ref(t))).collect();
-            if entries.iter().any(|m| m["shell_type"] != "unified_exec") {
-                entry["shell_type"] = json!("disabled");
-            }
-            if entries.iter().any(|m| !m["input_modalities"].as_array().is_some_and(|xs| xs.contains(&json!("image")))) {
-                entry["input_modalities"] = json!(["text"]);
-            }
-            let common: Vec<_> = entries[0]["supported_reasoning_levels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|level| {
-                    entries.iter().all(|m| {
-                        m["supported_reasoning_levels"].as_array().is_some_and(|xs| xs.iter().any(|x| x["effort"] == level["effort"]))
-                    })
-                })
-                .cloned()
-                .collect();
-            entry["default_reasoning_level"] = common.first().map(|v| v["effort"].clone()).unwrap_or(serde_json::Value::Null);
-            entry["supported_reasoning_levels"] = json!(common);
-        }
         entry
     }
 
-    /// Wire formats that reach `provider/model`.
+    /// The wire formats `provider/model` speaks.
     pub fn wires(&self, provider: &str, model: &str) -> Vec<Wire> {
         // Claude subscription accounts speak only Messages; overrides don't apply.
         if provider == SubProvider::Claude.as_str() {
@@ -426,37 +385,10 @@ impl ModelCatalog {
         }
     }
 
-    /// How `provider/model` is reached on `path`, an endpoint of format
-    /// `wire`. A native format always wins. Only the main endpoint of each
-    /// format is translated, so `count_tokens` and `compact` are native only.
-    /// Claude subscription accounts are never translated: they serve only the
-    /// Claude Code API path. Anthropic models on other providers are.
-    pub fn route(&self, provider: &str, model: &str, wire: Wire, path: &str) -> Option<Route> {
-        if provider == SubProvider::Claude.as_str() {
-            return (wire == Wire::Messages).then_some(Route::Native);
-        }
-        let native = self.wires(provider, model);
-        if native.contains(&wire) {
-            return Some(Route::Native);
-        }
-        if path != wire.path() {
-            return None;
-        }
-        TRANSLATION_PREFERENCE.into_iter().find(|w| native.contains(w)).map(Route::Translated)
-    }
-
-    /// The main endpoints that reach `provider/model`: (native, translated).
-    pub fn endpoints(&self, provider: &str, model: &str) -> (Vec<&'static str>, Vec<&'static str>) {
-        let mut native = Vec::new();
-        let mut translated = Vec::new();
-        for w in Wire::ALL {
-            match self.route(provider, model, w, w.path()) {
-                Some(Route::Native) => native.push(w.path()),
-                Some(Route::Translated(_)) => translated.push(w.path()),
-                None => {}
-            }
-        }
-        (native, translated)
+    /// The LLM endpoints that serve `provider/model`.
+    pub fn endpoints(&self, provider: &str, model: &str) -> Vec<&'static str> {
+        let wires = self.wires(provider, model);
+        Wire::ALL.into_iter().filter(|w| wires.contains(w)).map(Wire::path).collect()
     }
 }
 
@@ -589,38 +521,19 @@ mod tests {
         cfg.wires.insert("claude/m".into(), vec![Wire::Chat]);
         let c = ModelCatalog::new(cfg, BTreeMap::new());
         for model in ["m", "other"] {
-            assert_eq!(c.wires("claude", model), vec![Wire::Messages]);
-            assert_eq!(c.route("claude", model, Wire::Messages, "/v1/messages"), Some(Route::Native));
-            assert_eq!(c.route("claude", model, Wire::Chat, "/v1/chat/completions"), None);
-            assert_eq!(c.route("claude", model, Wire::Responses, "/v1/responses"), None);
-            assert_eq!(c.endpoints("claude", model), (vec!["/v1/messages"], vec![]));
+            assert_eq!(c.endpoints("claude", model), ["/v1/messages"]);
         }
     }
 
     #[test]
-    fn native_routes_win_and_translation_prefers_responses() {
+    fn endpoints_are_those_of_the_formats_a_model_speaks() {
         let mut cfg = CatalogConfig::default();
         cfg.wires.insert("both".into(), vec![Wire::Chat, Wire::Messages]);
-        let kinds = BTreeMap::from([
-            ("vercel".to_string(), ProviderKind::Vercel),
-            ("llamacpp".to_string(), ProviderKind::OpenaiCompatible),
-            ("both".to_string(), ProviderKind::OpenaiCompatible),
-        ]);
+        let kinds = BTreeMap::from([("vercel".to_string(), ProviderKind::Vercel), ("both".to_string(), ProviderKind::OpenaiCompatible)]);
         let c = ModelCatalog::new(cfg, kinds);
-        assert_eq!(c.route("claude", "m", Wire::Messages, "/v1/messages"), Some(Route::Native));
-        // Claude subscription accounts stay on the Claude Code path; other Messages providers translate.
-        assert_eq!(c.route("claude", "m", Wire::Chat, "/v1/chat/completions"), None);
-        assert_eq!(c.route("claude", "m", Wire::Responses, "/v1/responses"), None);
-        assert_eq!(c.endpoints("claude", "m"), (vec!["/v1/messages"], vec![]));
-        assert_eq!(c.route("opencode-go", "minimax-m3", Wire::Chat, "/v1/chat/completions"), Some(Route::Translated(Wire::Messages)));
-        assert_eq!(c.route("codex", "m", Wire::Messages, "/v1/messages"), Some(Route::Translated(Wire::Responses)));
-        assert_eq!(c.route("llamacpp", "m", Wire::Responses, "/v1/responses"), Some(Route::Translated(Wire::Chat)));
-        assert_eq!(c.route("both", "m", Wire::Responses, "/v1/responses"), Some(Route::Translated(Wire::Messages)));
-        assert_eq!(c.route("vercel", "a/b", Wire::Messages, "/v1/messages"), Some(Route::Native));
-        // Endpoints other than the three main ones are never translated.
-        assert_eq!(c.route("codex", "m", Wire::Messages, "/v1/messages/count_tokens"), None);
-        assert_eq!(c.route("claude", "m", Wire::Responses, "/v1/responses/compact"), None);
-        assert_eq!(c.route("claude", "m", Wire::Messages, "/v1/messages/count_tokens"), Some(Route::Native));
-        assert_eq!(c.endpoints("codex", "m"), (vec!["/v1/responses"], vec!["/v1/messages", "/v1/chat/completions"]));
+        assert_eq!(c.endpoints("codex", "m"), ["/v1/responses"]);
+        assert_eq!(c.endpoints("opencode-go", "minimax-m3"), ["/v1/messages"]);
+        assert_eq!(c.endpoints("vercel", "a/b"), ["/v1/messages", "/v1/responses", "/v1/chat/completions"]);
+        assert_eq!(c.endpoints("both", "m"), ["/v1/messages", "/v1/chat/completions"]);
     }
 }

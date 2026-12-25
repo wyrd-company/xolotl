@@ -31,40 +31,37 @@ Xolotl tries up to `subscription.max_attempts` (default `3`) accounts per reques
 
 Prompt caching saves both cost and latency on long coding sessions, and each provider's prompt cache lives on one specific account and model. Failing over mid-session discards the cache and forces the entire conversation history to be re-processed uncached.
 
-Once a session's prompt reaches `sessions.lock_tokens`, Xolotl pins that model name in that session to its account and model ahead of alias order, `soft_limit_percent`, and pool strategy. A locked session does not fail over on a single transient `5xx` or transport error; it breaks the lock and fails over only when one of these occurs:
+Once a session's prompt reaches `sessions.lock_tokens`, Xolotl pins that model name in that session to its account ahead of `soft_limit_percent` and pool strategy. A locked session does not fail over on a single transient `5xx` or transport error; it breaks the lock and fails over only when one of these occurs:
 
 | Break reason | Cause |
 |---|---|
 | `cooldown` | The locked account entered cooldown |
 | `account_lost` | The account was removed, disabled, marked `re-login`, or lost its credential |
 | `policy` | The client key's policy no longer allows the account |
-| `limit` | The account or provider hit a policy rate limit |
+| `limit` | The account hit a policy rate limit |
 | `upstream_errors` | `subscription.max_attempts` consecutive requests failed on the account |
-| `target_unavailable` | The model name no longer resolves to the locked target |
+| `target_unavailable` | The model name means another model now, because a rename changed or the client moved to another provider's path |
 
 Requests in the same session for a different model name (such as a smaller model for background summarization) route normally without disturbing the lock. Set `sessions.lock_tokens = 0` to disable locking and keep immediate failover on every request.
 
-## Model name resolution
-
-A policy maps every catalog model to the names a client sees in four stages:
-
-1. **Allow or deny:** For each model of an allowed provider, the first matching entry in `rules` decides; otherwise `models` decides; otherwise `deny_other_models` decides (allowed by default).
-2. **Shared plain names:** When multiple providers serve the same model name, one provider wins the plain name via `winners`, then `precedence`, then the default order (`claude`, `codex`, `grok`, `opencode-go`, then gateway providers alphabetically). Losing providers remain addressable as `<provider>/<model>`.
-3. **Renames:** Entries in `renames` expose a model under a new name and remove it from plain-name contention.
-4. **Aliases:** Entries in `aliases` add custom names pointing to one target or an ordered fallback chain tried on `429` or `5xx`.
-
 ## One path per provider
 
-Each provider has its own path: `/claude`, `/codex`, `/grok`, `/opencode-go`, and `/<name>` for each provider account. The endpoints are the same as on the shared URL, such as `/claude/v1/messages` or `/codex/v1/responses`, with three differences:
+Each provider has its own path: `/claude`, `/codex`, `/grok`, `/opencode-go`, and `/<name>` for each provider account. The LLM endpoints come after it, such as `/claude/v1/messages` or `/codex/v1/responses`. There is no URL that several providers share.
 
-- **Only that provider serves the request.** Another provider's model is never offered there, and never used, even when both providers speak the same format. A gateway that resells Claude models can't end up serving Claude Code.
-- **Names belong to that provider.** Stage 2 above doesn't apply, because nothing else competes for a name. An alias works if it has a target on this provider, and uses only those targets. An alias or rename for another provider's model alone doesn't take a name away from a model this provider lists.
-- **Nothing is translated.** The provider gets the request in the format the client sent.
+- **Only that provider serves the request.** Another provider's model is never offered there, and never used, even when both providers speak the same format. A gateway that resells Claude models can't end up serving Claude Code, or billing for it. Nothing fails over to another provider either: xolotl moves a request only between accounts of the same subscription provider.
+- **Names belong to that provider.** Two providers can serve a model of the same name, and each path has its own.
+- **Nothing is translated.** The provider gets the request in the format the client sent, so call an endpoint the provider speaks.
 
-Policies, rate limits, sessions, context locks and failover between a provider's accounts work the same as on the shared URL. Another provider's model gets a `404`, and one the policy refuses gets a `403`.
+Another provider's model gets a `404`, and one the policy refuses gets a `403`.
+
+## Model names
+
+For each model of an allowed provider, the first matching entry in `rules` decides whether a key can use it; otherwise `models` decides; otherwise `deny_other_models` decides (allowed by default).
+
+A model goes by the provider's own name, or by the one `renames` gives it. A rename changes the name in the provider's model list, and the model's own name keeps working in requests. See [Model names](policies-and-keys.md#model-names).
 
 ## Why excluding a model keeps active sessions running
 
-Excluding a model via `rules`, `models`, or `deny_other_models` is designed for graceful maintenance and deprecation. Xolotl checks policy model allowance when a session first uses a model; once a completed answer succeeds, that session keeps using the model across turns, compactions, and subagents until the session ages past `database.retention_days`. New sessions receive `404` (or `403` on a provider's own path). Removing a provider from `providers`, removing an account from `accounts`, or revoking and reissuing the key applies immediately to every session.
+Excluding a model via `rules`, `models`, or `deny_other_models` is designed for graceful maintenance and deprecation. Xolotl checks policy model allowance when a session first uses a model; once a completed answer succeeds, that session keeps using the model across turns, compactions, and subagents until the session ages past `database.retention_days`. New sessions receive `403`. Removing a provider from `providers`, removing an account from `accounts`, or revoking and reissuing the key applies immediately to every session.
 
 For step-by-step configuration, see [Accounts](accounts.md) and [Policies and client keys](policies-and-keys.md).

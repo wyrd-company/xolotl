@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 
 import { CatalogRefresh } from "@/components/catalog-refresh";
-import { Combobox } from "@/components/combobox";
 import { Empty, Mono } from "@/components/layout";
 import { Section, SectionContent } from "@/components/section";
 import { Badge } from "@/components/ui/badge";
@@ -14,7 +13,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { PolicyView } from "@/lib/api";
 import {
-  aliasesReaching,
   decide,
   isOverride,
   matching,
@@ -54,26 +52,16 @@ export function HealthBadge({ health }: { health: Health }) {
   return null;
 }
 
-/** The provider order for shared names, as shown, and how to change it. */
-export interface Precedence {
-  order: string[];
-  move: (index: number, by: number) => void;
-  /** Present when the policy sets its own order. */
-  reset?: () => void;
-}
-
 const SHOW_DENIED = "policy-models:show-denied";
 const MODE = "policy-models:mode";
 type Mode = "rules" | "models";
 
 type RuleRow = Draft["rules"][number];
-type AliasDraft = Draft["aliases"][number];
 
 /**
  * What keys under the policy may use, in two modes: the rules as written
  * (in the order they apply) and the effective model list. The first rule
- * that matches a model decides; else its switch; else the default. Aliases
- * reach their targets whatever the rules say.
+ * that matches a model decides; else its switch; else the default.
  */
 export function ModelList({
   allowedProviders,
@@ -83,7 +71,6 @@ export function ModelList({
   fetching,
   error,
   health,
-  precedence,
 }: {
   allowedProviders: string[];
   draft: Draft;
@@ -92,7 +79,6 @@ export function ModelList({
   fetching: boolean;
   error: Error | null;
   health: (provider: string) => Health;
-  precedence: Precedence;
 }) {
   const [mode, setModeState] = useState<Mode>(() => (localStorage.getItem(MODE) === "rules" ? "rules" : "models"));
   const setMode = (m: Mode) => {
@@ -129,27 +115,17 @@ export function ModelList({
     .filter((c) => provider === ALL || c.provider === provider)
     .filter((c) => showDenied || c.allowed)
     .filter((c) => hit(qualified(c), draft.renames[qualified(c)] ?? ""));
-  const aliases = draft.aliases.filter((a) => hit(a.name, ...a.targets));
   const providers = [...new Set(rows.map((c) => c.provider))];
   const allowedCount = rows.filter((c) => c.allowed).length;
-  const targets = rows.map(qualified);
 
   const setRules = (next: RuleRow[]) => set("rules", next);
   const setRule = (id: string, r: RuleRow | null) => setRules(r ? draft.rules.map((x) => (x.id === id ? r : x)) : draft.rules.filter((x) => x.id !== id));
   const addRule = (allow: boolean, pattern = "") => setRules([{ id: rowId(), pattern, allow }, ...draft.rules]);
-  const setAlias = (id: string, a: AliasDraft | null) =>
-    set("aliases", a ? draft.aliases.map((x) => (x.id === id ? a : x)) : draft.aliases.filter((x) => x.id !== id));
   function rename(target: string, name: string) {
     const r = { ...draft.renames };
     if (name) r[target] = name;
     else delete r[target];
     set("renames", r);
-  }
-  function setWinner(model: string, winner: string | null) {
-    const w = { ...draft.winners };
-    if (winner) w[model] = winner;
-    else delete w[model];
-    set("winners", w);
   }
   // Only switches no rule masks.
   const switchable = shown.filter((c) => !decided.get(qualified(c))?.rule);
@@ -166,12 +142,12 @@ export function ModelList({
       description={
         <>
           What keys under this policy see{view ? ` (${allowedCount} of ${rows.length} allowed)` : ""}. The first rule that matches a model decides,
-          else its switch, else the default. <Mono>provider/model</Mono> always reaches an allowed model.
+          else its switch, else the default. A name given here replaces the model's own in the list of its
+          provider's path, and both work in requests.
         </>
       }
     >
       <SectionContent className="flex flex-col gap-3">
-        <PrecedenceRow precedence={precedence} />
         <CatalogRefresh providers={provider === ALL ? allowedProviders : allowedProviders.filter((p) => p === provider)} />
         <div className="flex flex-wrap items-center gap-2">
           <Tabs value={mode} onValueChange={(v) => setMode(v as Mode)}>
@@ -223,9 +199,6 @@ export function ModelList({
             <Button type="button" variant="outline" size="sm" onClick={() => addRule(false)}>
               <Plus /> Deny rule
             </Button>
-            <Button type="button" variant="outline" size="sm" onClick={() => set("aliases", [{ id: rowId(), name: "", targets: [""] }, ...draft.aliases])}>
-              <Plus /> Alias
-            </Button>
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-2">
@@ -245,7 +218,7 @@ export function ModelList({
           <TableRow>
             <TableHead className="w-16">{mode === "rules" ? "Allow" : "On"}</TableHead>
             <TableHead>Name</TableHead>
-            <TableHead>{mode === "rules" ? "Matches" : "Routes to"}</TableHead>
+            <TableHead>{mode === "rules" ? "Matches" : "Provider"}</TableHead>
             <TableHead className="w-28">
               <span className="sr-only">Actions</span>
             </TableHead>
@@ -302,22 +275,9 @@ export function ModelList({
                 </TableCell>
                 <TableCell />
               </TableRow>
-              {aliases.length > 0 && (
-                <TableRow>
-                  <TableCell colSpan={4} className="pt-5 text-sm font-semibold">
-                    Aliases
-                  </TableCell>
-                </TableRow>
-              )}
-              {aliases.map((a) => (
-                <AliasRow key={a.id} alias={a} options={targets} byName={byName} health={health} onChange={(next) => setAlias(a.id, next)} />
-              ))}
             </>
           ) : (
             <>
-              {aliases.map((a) => (
-                <AliasRow key={a.id} alias={a} byName={byName} health={health} />
-              ))}
               {shown.map((c) => {
                 const k = qualified(c);
                 const h = health(c.provider);
@@ -325,8 +285,6 @@ export function ModelList({
                 const rule = d?.rule ? draft.rules[d.rule.index] : undefined;
                 const override = !!rule && isOverride(rule.pattern, c);
                 const masked = !!rule && !override;
-                const reaching = aliasesReaching(draft.aliases, k);
-                const shared = view?.shared.find((s) => s.model === c.model && s.providers.includes(c.provider));
                 return (
                   <TableRow key={k} className={cn(!c.allowed && "text-muted-foreground", masked && "bg-muted/40")}>
                     <TableCell>
@@ -370,24 +328,8 @@ export function ModelList({
                               )}
                             </span>
                           )}
-                          <RowNote candidate={c} shared={shared} winners={draft.winners} renamed={!!draft.renames[k]} setWinner={setWinner} />
+                          <RowNote candidate={c} name={draft.renames[k] || c.model} />
                         </span>
-                        {!c.allowed && reaching.length > 0 && (
-                          <span className="text-warning text-xs">
-                            Still reachable as {reaching.map((r, j) => [j > 0 && ", ", <Mono key={r.index}>{r.name || "…"}</Mono>])}: aliases are
-                            explicit grants.
-                          </span>
-                        )}
-                        {reaching.length > 0 && (
-                          <span className="flex flex-wrap gap-1">
-                            {reaching.map((r) => (
-                              <Badge key={r.index} variant="outline" className="font-mono">
-                                {r.name || "…"}
-                                {r.fallback && <span className="text-muted-foreground font-sans">as fallback</span>}
-                              </Badge>
-                            ))}
-                          </span>
-                        )}
                       </div>
                     </TableCell>
                     <TableCell>
@@ -500,190 +442,12 @@ function RuleTableRow({
   );
 }
 
-/** An alias: its name and targets. Read-only without `onChange`. */
-function AliasRow({
-  alias: a,
-  options = [],
-  byName,
-  health,
-  onChange,
-}: {
-  alias: AliasDraft;
-  options?: string[];
-  byName: Map<string, Candidate>;
-  health: (provider: string) => Health;
-  onChange?: (a: AliasDraft | null) => void;
-}) {
-  const target = byName.get(a.targets[0]?.trim() ?? "");
-  const routes = target && (
-    <span className={cn("flex items-center gap-2", !usable(health(target.provider)) && "text-muted-foreground")}>
-      <span className="font-mono text-xs">{target.provider}</span>
-      <HealthBadge health={health(target.provider)} />
-    </span>
-  );
-  if (!onChange) {
-    if (!a.name.trim()) return null;
-    return (
-      <TableRow className="bg-muted/30">
-        <TableCell />
-        <TableCell>
-          <div className="flex flex-col gap-1">
-            <span className="font-mono text-xs">{a.name}</span>
-            <span className="text-muted-foreground text-xs">
-              alias → {a.targets.filter(Boolean).map((t, i) => [i > 0 && ", then ", <Mono key={i}>{t}</Mono>])}
-            </span>
-          </div>
-        </TableCell>
-        <TableCell>{routes}</TableCell>
-        <TableCell />
-      </TableRow>
-    );
-  }
+/** What took the row's name. */
+function RowNote({ candidate: c, name }: { candidate: Candidate; name: string }) {
+  if (!c.allowed || !c.taken_by) return null;
   return (
-    <TableRow>
-      <TableCell />
-      <TableCell>
-        <div className="flex flex-col gap-1.5">
-          <div className="flex flex-wrap items-start gap-2">
-            <Input
-              aria-label="Alias name"
-              autoFocus={!a.name}
-              className="h-8 w-48 font-mono text-xs"
-              placeholder="fast"
-              value={a.name}
-              onChange={(e) => onChange({ ...a, name: e.target.value })}
-            />
-            <span className="text-muted-foreground pt-1.5 text-xs">→</span>
-            <div className="flex min-w-64 flex-1 flex-col gap-1">
-              {a.targets.map((t, i) => (
-                <div key={i} className="flex items-center gap-1">
-                  <Combobox
-                    aria-label={i === 0 ? "Alias target" : `Fallback ${i}`}
-                    className="flex-1"
-                    placeholder={i === 0 ? "find a model" : "fallback model"}
-                    value={t}
-                    options={options}
-                    onChange={(v) => onChange({ ...a, targets: a.targets.map((x, j) => (j === i ? v : x)) })}
-                  />
-                  {i > 0 && (
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      className="size-7"
-                      aria-label={`Remove fallback ${t}`}
-                      onClick={() => onChange({ ...a, targets: a.targets.filter((_, j) => j !== i) })}
-                    >
-                      <Trash2 />
-                    </Button>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-          <span className="text-muted-foreground flex flex-wrap items-center gap-x-2 text-xs">
-            Alias: another name, tried in order on 429 or 5xx. It reaches its targets whatever the rules say.
-            <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => onChange({ ...a, targets: [...a.targets, ""] })}>
-              Add a fallback
-            </Button>
-          </span>
-        </div>
-      </TableCell>
-      <TableCell>{routes}</TableCell>
-      <TableCell>
-        <Button type="button" size="icon" variant="ghost" aria-label={`Remove alias ${a.name}`} onClick={() => onChange(null)}>
-          <Trash2 />
-        </Button>
-      </TableCell>
-    </TableRow>
-  );
-}
-
-/** Who serves a model name that several providers offer, unless a row picks one. */
-function PrecedenceRow({ precedence: { order, move, reset } }: { precedence: Precedence }) {
-  if (order.length < 2) return null;
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex flex-wrap items-center gap-x-2 text-sm">
-        <span className="font-medium">Precedence</span>
-        <span className="text-muted-foreground text-xs">
-          who serves a name several providers offer, unless its row picks one{reset ? "" : " (default order)"}
-        </span>
-        {reset && (
-          <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={reset}>
-            Reset to the default order
-          </Button>
-        )}
-      </div>
-      <ol className="flex flex-wrap items-center gap-1.5" aria-label="Precedence">
-        {order.map((p, i) => (
-          <li key={p} className="flex items-center gap-0.5 rounded-md border py-0.5 pr-0.5 pl-2">
-            <span className="text-muted-foreground font-mono text-xs">{i + 1}</span>
-            <span className="px-1 font-mono text-xs">{p}</span>
-            <Button type="button" size="icon" variant="ghost" className="size-6" aria-label={`Move ${p} up`} disabled={i === 0} onClick={() => move(i, -1)}>
-              <ArrowLeft />
-            </Button>
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              className="size-6"
-              aria-label={`Move ${p} down`}
-              disabled={i === order.length - 1}
-              onClick={() => move(i, 1)}
-            >
-              <ArrowRight />
-            </Button>
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
-}
-
-/** Who serves the row's plain name, or what took it. */
-function RowNote({
-  candidate: c,
-  shared,
-  winners,
-  renamed,
-  setWinner,
-}: {
-  candidate: Candidate;
-  shared: PolicyView["shared"][number] | undefined;
-  winners: Record<string, string>;
-  renamed: boolean;
-  setWinner: (model: string, winner: string | null) => void;
-}) {
-  if (!c.allowed) return null;
-  if (c.taken_by) {
-    return (
-      <span>
-        <Mono>{c.model}</Mono> is taken by {c.taken_by.kind === "alias" ? "an alias of that name" : <Mono>{c.taken_by.target}</Mono>}
-        {c.taken_by.kind === "rename" ? " (renamed)" : ""}
-      </span>
-    );
-  }
-  if (renamed || !shared) return null;
-  if (shared.winner !== c.provider) {
-    return (
-      <span className="flex items-center gap-1">
-        <Mono>{c.model}</Mono> goes to {shared.winner}
-        <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setWinner(c.model, c.provider)}>
-          Serve it from here
-        </Button>
-      </span>
-    );
-  }
-  const others = shared.providers.filter((p) => p !== c.provider).join(", ");
-  return (
-    <span className="flex items-center gap-1">
-      also on {others}
-      {winners[c.model] === c.provider && (
-        <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => setWinner(c.model, null)}>
-          Use precedence
-        </Button>
-      )}
+    <span>
+      <Mono>{name}</Mono> is taken by <Mono>{c.taken_by}</Mono> (renamed)
     </span>
   );
 }

@@ -85,7 +85,7 @@ Pricing misses count once per completed request:
 A zero-token category needs no rate, and a zero price is valid. Missing input or
 output usage alone does not count as a pricing miss or imply a required rate.
 The `provider` and `model` attributes use the same request identity as
-`xolotl.requests`, including a requested alias where applicable. Registry keys, URLs and error messages are not attributes.
+`xolotl.requests`, under the name the client asked for. Registry keys, URLs and error messages are not attributes.
 
 ## Request log
 

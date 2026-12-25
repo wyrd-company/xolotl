@@ -58,7 +58,7 @@ products:
       - Give coding agents one URL and one client key for subscriptions, AI gateways and MCP servers.
       - Keep every real credential in OpenBao, never in the agents' containers.
       - Spread requests over several accounts per provider and move to the next when one reaches its quota.
-      - Translate between the Anthropic Messages, OpenAI Responses and Chat Completions formats, so a client can use a model from another provider.
+      - Give each provider its own path, so a client only ever reaches and pays the provider it was pointed at.
       - Serve one MCP server at /mcp with code-mode access to the upstream MCP servers a key's policy allows.
       - Set providers, models, MCP tools and limits per client key, and administer from a web UI or the CLI.
     media:

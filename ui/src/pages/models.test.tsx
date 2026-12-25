@@ -15,7 +15,7 @@ function render(metadata: CatalogRoute["metadata"], pricing: CatalogPricing = su
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   client.setQueryData(["catalog-status"], {});
   client.setQueryData(["catalog-pricing"], pricing);
-  client.setQueryData(["catalog-routes"], empty ? [] : [{provider: "sample", model: "model-a", endpoints: ["/v1/chat/completions"], translated_endpoints: [], metadata}]);
+  client.setQueryData(["catalog-routes"], empty ? [] : [{provider: "sample", model: "model-a", endpoints: ["/v1/chat/completions"], metadata}]);
   if (refreshing) void client.getMutationCache().build(client, { mutationKey: ["catalog-refresh"], mutationFn: async () => undefined }).execute(undefined);
   return renderToStaticMarkup(<QueryClientProvider client={client}><MemoryRouter><ModelsPage /></MemoryRouter></QueryClientProvider>);
 }

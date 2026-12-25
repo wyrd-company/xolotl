@@ -1,4 +1,4 @@
-//! Each provider's own path (`/<provider>/v1/...`): it reaches that provider
+//! Each provider's path (`/<provider>/v1/...`): it reaches that provider
 //! and no other, in the provider's own format, under the caller's policy.
 
 use super::*;
@@ -68,7 +68,6 @@ async fn a_providers_path_never_reaches_another_provider() {
     let h = harness_with(|cfg| {
         // A gateway that sells another provider's models, in the client's own format.
         cfg.catalog.static_models.get_mut("llama").unwrap().push("anthropic/claude-opus-5".into());
-        cfg.catalog.wires.insert("llama".into(), vec![Wire::Messages]);
     })
     .await;
     oauth_account(&h, SubProvider::Claude).await;
@@ -76,27 +75,22 @@ async fn a_providers_path_never_reaches_another_provider() {
     for upstream in ["/llama/v1/messages", "/v1/messages"] {
         Mock::given(path(upstream)).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&h.upstream).await;
     }
-    let aliases = BTreeMap::from([
-        ("fast".to_string(), AliasTargets::Many(vec!["llama/qwen3".into(), "claude/claude-haiku-5-5".into()])),
-        ("local".to_string(), AliasTargets::One("llama/qwen3".into())),
-    ]);
-    let renames = BTreeMap::from([("llama/busy".to_string(), "house".to_string())]);
-    let key = h.key(Policy { aliases, renames, ..policy("p") }).await;
+    let renames = [("llama/busy", "house"), ("llama/qwen3", "small"), ("claude/claude-haiku-5-5", "small")];
+    let renames = renames.into_iter().map(|(model, name)| (model.to_string(), name.to_string())).collect();
+    let key = h.key(Policy { renames, ..policy("p") }).await;
     let ask = |uri: &'static str, model: &'static str| {
         h.call("POST", uri, Some(&key), Some(json!({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]})))
     };
-    // By its plain name, its full name, one its provider doesn't list, an alias and a rename.
-    for model in ["anthropic/claude-opus-5", "llama/anthropic/claude-opus-5", "llama/unlisted", "qwen3", "local", "house"] {
+    // By its plain name, its full name, one its provider doesn't list, and a rename.
+    for model in ["anthropic/claude-opus-5", "llama/anthropic/claude-opus-5", "llama/unlisted", "qwen3", "house"] {
         let (status, body) = ask("/claude/v1/messages", model).await;
         assert_eq!((status, &body["error"]["type"]), (404, &json!("not_found_error")), "{model}: {body}");
     }
     assert_eq!(asked(&h).await, Vec::<String>::new(), "xolotl refuses");
-    assert_eq!(ask("/v1/messages", "anthropic/claude-opus-5").await.0, 200);
-    assert_eq!(asked(&h).await, ["/llama/v1/messages"], "the shared path does reach it");
 
-    // An alias keeps its targets on the path's provider, and a model the
-    // provider hasn't listed is its own to answer for.
-    for (model, sent) in [("fast", "claude-haiku-5-5"), ("claude-new", "claude-new"), ("claude/claude-new", "claude-new")] {
+    // A name two providers give a model means the path's provider's, and a
+    // model the provider hasn't listed is its own to answer for.
+    for (model, sent) in [("small", "claude-haiku-5-5"), ("claude-new", "claude-new"), ("claude/claude-new", "claude-new")] {
         assert_eq!(ask("/claude/v1/messages", model).await.0, 200, "{model}");
         let requests = h.upstream.received_requests().await.unwrap();
         let last = requests.last().unwrap();
@@ -105,13 +99,12 @@ async fn a_providers_path_never_reaches_another_provider() {
 }
 
 #[tokio::test]
-async fn another_providers_alias_or_rename_does_not_take_a_providers_own_name() {
+async fn another_providers_rename_does_not_take_a_providers_own_name() {
     let h = harness().await;
     oauth_account(&h, SubProvider::Claude).await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&h.upstream).await;
-    let aliases = BTreeMap::from([("claude-haiku-5-5".to_string(), AliasTargets::One("opencode-go/claude-haiku-5-5".into()))]);
     let renames = BTreeMap::from([("opencode-go/kimi-k3".to_string(), "claude-opus-5".to_string())]);
-    let key = h.key(Policy { aliases, renames, ..policy("p") }).await;
+    let key = h.key(Policy { renames, ..policy("p") }).await;
     let (_, list) = h.call("GET", "/claude/v1/models", Some(&key), None).await;
     assert_eq!(ids(&list), ["claude-haiku-5-5", "claude-opus-5"], "Claude's own models");
     for model in ["claude-haiku-5-5", "claude-opus-5"] {
@@ -149,10 +142,15 @@ async fn a_providers_path_keeps_the_query() {
 }
 
 #[tokio::test]
-async fn a_providers_path_does_not_translate() {
+async fn nothing_is_translated() {
     let h = harness().await;
     oauth_account(&h, SubProvider::Codex).await;
+    oauth_account(&h, SubProvider::Claude).await;
     let key = h.key(policy("p")).await;
+    for uri in ["/claude/v1/chat/completions", "/claude/v1/responses"] {
+        let body = json!({"model": "claude-opus-5", "input": "hi", "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(h.call("POST", uri, Some(&key), Some(body)).await.0, 404, "{uri}");
+    }
     let body = json!({"model": "gpt-6-codex", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]});
     let (status, out) = h.call("POST", "/codex/v1/messages", Some(&key), Some(body.clone())).await;
     assert_eq!((status, &out["type"]), (404, &json!("error")), "{out}");
@@ -176,7 +174,6 @@ async fn a_providers_model_list_holds_its_own_models_the_policy_allows() {
         .key(Policy {
             rules: vec![crate::policy::Rule::Deny("claude/claude-opus-5".into())],
             renames: BTreeMap::from([("llama/qwen3".to_string(), "house".to_string())]),
-            aliases: BTreeMap::from([("small".to_string(), AliasTargets::One("claude/claude-haiku-5-5".into()))]),
             ..policy("p")
         })
         .await;
@@ -189,7 +186,7 @@ async fn a_providers_model_list_holds_its_own_models_the_policy_allows() {
     };
     // In Claude Code's shape.
     let claude = list("/claude/v1/models?limit=1000", &[("anthropic-version", "2023-06-01")]).await;
-    assert_eq!(ids(&claude), ["claude-haiku-5-5", "small"]);
+    assert_eq!(ids(&claude), ["claude-haiku-5-5"]);
     assert_eq!(claude["data"][0]["type"], "model");
     // Both providers of a name list it.
     assert_eq!(ids(&list("/opencode-go/v1/models", &[]).await), ["claude-haiku-5-5", "kimi-k3"]);
@@ -197,7 +194,6 @@ async fn a_providers_model_list_holds_its_own_models_the_policy_allows() {
     let codex = list("/codex/v1/models", &[]).await;
     assert_eq!(ids(&codex), ["gpt-6-codex"]);
     assert_eq!(codex["data"][0]["endpoints"], json!(["/v1/responses"]));
-    assert_eq!(codex["data"][0]["translated_endpoints"], json!([]));
     let native = list("/codex/backend-api/codex/models", &[]).await;
     assert_eq!(native["models"].as_array().unwrap().iter().map(|m| &m["slug"]).collect::<Vec<_>>(), ["gpt-6-codex"]);
     assert_eq!(asked(&h).await, Vec::<String>::new(), "no upstream list is relayed");
@@ -234,4 +230,28 @@ async fn the_policy_holds_on_a_providers_path() {
         }
         assert_eq!(asked(&h).await.len(), 4, "a refused request is not sent");
     }
+}
+
+#[tokio::test]
+async fn no_endpoint_is_shared_by_all_providers() {
+    let h = harness().await;
+    oauth_account(&h, SubProvider::Claude).await;
+    let key = h.key(policy("p")).await;
+    let body = json!({"model": "claude/claude-opus-5", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]});
+    for (method, uri) in [
+        ("GET", "/v1/models"),
+        ("POST", "/v1/messages"),
+        ("POST", "/v1/messages/count_tokens"),
+        ("POST", "/v1/responses"),
+        ("GET", "/v1/responses"),
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/embeddings"),
+        ("GET", "/backend-api/codex/models"),
+        ("POST", "/backend-api/codex/responses"),
+    ] {
+        let (status, out) = h.call(method, uri, Some(&key), (method == "POST").then(|| body.clone())).await;
+        assert_eq!(status, 404, "{method} {uri}: {out}");
+        assert!(out["error"]["message"].as_str().unwrap().contains("/claude"), "says what to change: {out}");
+    }
+    assert_eq!(asked(&h).await, Vec::<String>::new());
 }

@@ -39,32 +39,30 @@ Unauthenticated liveness and readiness probes.
 
 ## LLM Proxy
 
-Model listing, inference, token counting, and compaction endpoints authenticated with a `proxy`-scoped client key.
+Inference, token counting, and compaction on a provider's path, `/<provider>/v1/...`, authenticated with a `proxy`-scoped client key.
 
 | Method | Path | Scope | Request | Summary | Responses |
 |---|---|---|---|---|---|
-| `GET` | `/v1/models` | `proxy` | — | List policy-exposed models — Returns the models and aliases exposed by the caller's policy in OpenAI or Anthropic format (depending on client headers). | `200`: Model catalog filtered to the client key's policy. (`application/json`: [`ModelsListResponse`](#modelslistresponse)); `401`: Missing, invalid, expired, disabled, or revoked key. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `proxy` scope. (`application/json`: [`AdminError`](#adminerror)) |
-| `GET` | `/backend-api/codex/models` | `proxy` | — | List Codex-native model catalog — Returns Codex-native model metadata and aliases filtered to the caller's policy. | `200`: Codex-format model catalog JSON. (`application/json`: [`JsonObject`](#jsonobject)); `401`: Unauthorized client key. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `proxy` scope. (`application/json`: [`AdminError`](#adminerror)) |
-| `POST` | `/v1/messages` | `proxy` | `application/json`: [`AnthropicMessageRequest`](#anthropicmessagerequest) | Anthropic Messages inference — Serves Anthropic Messages requests natively on Claude, Anthropic, Vercel, or OpenCode Go providers or translates them to Responses or Chat Completions. | `200`: JSON message response or SSE stream (`text/event-stream`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid request or model cannot be served on this endpoint. (`application/json`: [`AdminError`](#adminerror)); `401`: Unauthorized client key. (`application/json`: [`AdminError`](#adminerror)); `403`: Missing scope or disallowed target. (`application/json`: [`AdminError`](#adminerror)); `404`: Model name not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: All accounts cooling down or policy rate limit exceeded (`Retry-After` set). (`application/json`: [`AdminError`](#adminerror)); `503`: Export spool full or unavailable. (`application/json`: [`AdminError`](#adminerror)) |
-| `POST` | `/v1/messages/count_tokens` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Count tokens for Anthropic Messages — Forwards to native Messages providers or returns a local UTF-8 byte estimate (`estimated: true`, `x-xolotl-token-count` header) for translated targets. | `200`: Token count JSON. (`application/json`: [`TokenCountResponse`](#tokencountresponse)); `400`: Invalid payload. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)) |
-| `GET` | `/v1/responses` | `proxy` | — | WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required so Codex CLI falls back to HTTP streaming. | `426`: WebSocket transport is not supported; use HTTP POST. (`application/json`: [`AdminError`](#adminerror)) |
-| `POST` | `/v1/responses` | `proxy` | `application/json`: [`ResponsesRequest`](#responsesrequest) | OpenAI Responses inference — Serves OpenAI Responses requests natively on Codex, Grok, OpenAI, and Vercel providers or translates them to Chat Completions. | `200`: JSON response or SSE stream (`text/event-stream`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid request or unsupported endpoint for model. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools). (`application/json`: [`AdminError`](#adminerror)) |
-| `POST` | `/v1/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Compact OpenAI Responses context — Native-only compaction endpoint forwarded to Responses providers. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)); `400`: Target does not support native Responses compaction. (`application/json`: [`AdminError`](#adminerror)) |
-| `GET` | `/backend-api/codex/responses` | `proxy` | — | Codex WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required. | `426`: WebSocket transport is not supported. (`application/json`: [`AdminError`](#adminerror)) |
-| `POST` | `/backend-api/codex/responses` | `proxy` | `application/json`: [`ResponsesRequest`](#responsesrequest) | Codex backend Responses alias — Equivalent to `POST /v1/responses` for clients configured with a ChatGPT backend path. | `200`: JSON response or SSE stream. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `429`: Pool cooling down or rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
-| `POST` | `/backend-api/codex/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Codex backend Responses compaction alias — Equivalent to `POST /v1/responses/compact`. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
-| `POST` | `/v1/{rest}` | `proxy` | `application/json`: [`OpenAiCompatRequest`](#openaicompatrequest) | Unified OpenAI-compatible POST endpoints — Routes `POST /v1/chat/completions` and other `/v1/*` endpoints (such as embeddings) according to the requested `model` in the policy. | `200`: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid payload or endpoint not supported by the target. (`application/json`: [`AdminError`](#adminerror)); `404`: Model not exposed by policy. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/{provider}/v1/messages` | `proxy` | `application/json`: [`AnthropicMessageRequest`](#anthropicmessagerequest) | Anthropic Messages inference — Sends an Anthropic Messages request to the provider, such as `claude`, an Anthropic API account, Vercel or an OpenCode Go model that speaks it. | `200`: JSON message response or SSE stream (`text/event-stream`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid request. (`application/json`: [`AdminError`](#adminerror)); `401`: Unauthorized client key. (`application/json`: [`AdminError`](#adminerror)); `403`: Missing scope, or the policy does not permit the provider or the model. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider, or a model that belongs to another provider. (`application/json`: [`AdminError`](#adminerror)); `429`: All accounts cooling down or policy rate limit exceeded (`Retry-After` set). (`application/json`: [`AdminError`](#adminerror)); `503`: Export spool full or unavailable. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/{provider}/v1/messages/count_tokens` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Count tokens for Anthropic Messages — Counts the tokens of an Anthropic Messages request at the provider. It counts as a request against the policy's rate limits, but is not a turn of a session and is not exported. | `200`: Token count JSON. (`application/json`: [`TokenCountResponse`](#tokencountresponse)); `400`: Invalid payload. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider, or a model that belongs to another provider. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/{provider}/v1/responses` | `proxy` | `application/json`: [`ResponsesRequest`](#responsesrequest) | OpenAI Responses inference — Sends an OpenAI Responses request to the provider, such as `codex`, `grok`, an OpenAI API account or Vercel. | `200`: JSON response or SSE stream (`text/event-stream`). (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid request. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider, or a model that belongs to another provider. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools). (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/{provider}/v1/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Compact OpenAI Responses context — Sends a Responses compaction request to the provider. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)); `404`: The provider does not serve compaction, or the model belongs to another provider. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/codex/v1/responses` | `proxy` | — | WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required so Codex CLI falls back to HTTP streaming. | `426`: WebSocket transport is not supported; use HTTP POST. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/codex/backend-api/codex/responses` | `proxy` | — | Codex WebSocket upgrade probe (unsupported) — Returns HTTP 426 Upgrade Required. | `426`: WebSocket transport is not supported. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/codex/backend-api/codex/responses` | `proxy` | `application/json`: [`ResponsesRequest`](#responsesrequest) | Codex backend Responses alias — Equivalent to `POST /codex/v1/responses` for clients configured with a ChatGPT backend path. | `200`: JSON response or SSE stream. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `429`: Pool cooling down or rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/codex/backend-api/codex/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Codex backend Responses compaction alias — Equivalent to `POST /codex/v1/responses/compact`. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `POST` | `/{provider}/v1/chat/completions` | `proxy` | `application/json`: [`ChatCompletionRequest`](#chatcompletionrequest) | OpenAI Chat Completions inference — Sends an OpenAI Chat Completions request to the provider, such as Vercel, Mistral, an OpenAI-compatible server or an OpenCode Go model that speaks it. | `200`: Upstream JSON or SSE response. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid payload. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider, or a model that belongs to another provider. (`application/json`: [`AdminError`](#adminerror)); `429`: Pool cooling down or policy rate limit exceeded. (`application/json`: [`AdminError`](#adminerror)) |
 
 ## Provider Paths
 
-Each provider's own path, `/<provider>/...`, authenticated with a `proxy`-scoped client key. Requests reach that provider and no other, and are never translated.
+Each provider's own path, `/<provider>/...`, authenticated with a `proxy`-scoped client key. Requests reach that provider and no other, in the format the client sent.
 
 | Method | Path | Scope | Request | Summary | Responses |
 |---|---|---|---|---|---|
 | `GET` | `/{provider}/v1/models` | `proxy` | — | List one provider's policy-exposed models — Returns the model names the caller's policy exposes on this provider, in OpenAI or Anthropic format (depending on client headers). | `200`: The provider's models, filtered to the client key's policy. (`application/json`: [`ModelsListResponse`](#modelslistresponse)); `401`: Missing, invalid, expired, disabled, or revoked key. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `proxy` scope, or the policy does not permit the provider. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider name. (`application/json`: [`AdminError`](#adminerror)) |
-| `GET` | `/codex/backend-api/codex/models` | `proxy` | — | List Codex models in Codex's own format — Returns Codex-native model metadata for the `codex` provider's models, and aliases of them, filtered to the caller's policy. | `200`: Codex-format model catalog JSON. (`application/json`: [`JsonObject`](#jsonobject)); `401`: Unauthorized client key. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `proxy` scope, or the policy does not permit `codex`. (`application/json`: [`AdminError`](#adminerror)) |
+| `GET` | `/codex/backend-api/codex/models` | `proxy` | — | List Codex models in Codex's own format — Returns Codex-native model metadata for the `codex` provider's models, under the names the caller's policy gives them. | `200`: Codex-format model catalog JSON. (`application/json`: [`JsonObject`](#jsonobject)); `401`: Unauthorized client key. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks the `proxy` scope, or the policy does not permit `codex`. (`application/json`: [`AdminError`](#adminerror)) |
 | `GET` | `/{provider}/{rest}` | `proxy` | — | Passthrough to one provider (any HTTP method) — Forwards any HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`) and subpath to a provider account's base URL, or to the OpenCode Go account pool, injecting the provider's credential. `claude`, `codex` and `grok` serve only the LLM endpoints and the model lists. | `200`: Upstream response body and status. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `403`: Policy does not permit the provider or the JSON body's `model`. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider name, a `model` of another provider, or a path that `claude`, `codex` or `grok` does not serve. (`application/json`: [`AdminError`](#adminerror)) |
-| `POST` | `/{provider}/{rest}` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Inference and other POST requests on one provider — Serves `v1/messages`, `v1/messages/count_tokens`, `v1/responses`, `v1/responses/compact` and `v1/chat/completions` as on the shared endpoints, for this provider alone and without translation. The `model` is a name the policy exposes on the provider, or the provider's own model name. Other paths are passed through to a provider account or OpenCode Go (for example OCR or batch endpoints). | `200`: Upstream response body and status. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `403`: Policy does not permit the provider or the JSON body's `model`. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider name, a `model` of another provider, or a path that `claude`, `codex` or `grok` does not serve. (`application/json`: [`AdminError`](#adminerror)); `429`: All accounts cooling down or policy rate limit exceeded (`Retry-After` set). (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/{provider}/{rest}` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Inference and other POST requests on one provider — Serves `v1/messages`, `v1/messages/count_tokens`, `v1/responses`, `v1/responses/compact` and `v1/chat/completions` as described at each. The `model` is a name the policy exposes on the provider, or the provider's own model name. Other paths are passed through to a provider account or OpenCode Go (for example OCR or batch endpoints). | `200`: Upstream response body and status. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `403`: Policy does not permit the provider or the JSON body's `model`. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider name, a `model` of another provider, or a path that `claude`, `codex` or `grok` does not serve. (`application/json`: [`AdminError`](#adminerror)); `429`: All accounts cooling down or policy rate limit exceeded (`Retry-After` set). (`application/json`: [`AdminError`](#adminerror)) |
 
 ## MCP Gateway
 
@@ -98,8 +96,8 @@ Administration endpoints for policies, client keys, accounts, providers, catalog
 | `GET` | `/admin/policies/{name}` | `admin` | — | Get one policy — Returns the stored policy JSON or 404 with any load error. | `200`: Policy JSON. (`application/json`: [`Policy`](#policy)); `404`: Policy does not exist or failed to load. (`application/json`: [`AdminError`](#adminerror)) |
 | `PUT` | `/admin/policies/{name}` | `admin` | `application/json`: [`Policy`](#policy) | Create or replace a policy — Validates and saves a policy in OpenBao; includes `warnings` when a subscription provider has no selected accounts. | `200`: Saved policy JSON (with optional `warnings` array). (`application/json`: [`Policy`](#policy)); `400`: Invalid policy definition. (`application/json`: [`AdminError`](#adminerror)) |
 | `DELETE` | `/admin/policies/{name}` | `admin` | — | Delete a policy — Deletes a policy when no live client keys reference it. | `200`: Deletion confirmation `{ "deleted": "<name>" }`. (`application/json`: [`JsonObject`](#jsonobject)); `400`: Policy still has keys or cannot be deleted. (`application/json`: [`AdminError`](#adminerror)) |
-| `GET` | `/admin/policies/{name}/view` | `admin` | — | Inspect resolved routes for a saved policy — Returns the effective model routes, fallback chains, endpoints, subscription accounts, and MCP tools a key under the policy sees. | `200`: Resolved policy view JSON. (`application/json`: [`PolicyView`](#policyview)) |
-| `POST` | `/admin/policy-preview` | `admin` | `application/json`: [`Policy`](#policy) | Preview resolved routes for an unsaved policy — Evaluates a candidate policy payload against the current catalog without persisting it. | `200`: Resolved route preview JSON. (`application/json`: [`PolicyView`](#policyview)) |
+| `GET` | `/admin/policies/{name}/view` | `admin` | — | Inspect what a saved policy exposes — Returns the model names on each provider's path with their endpoints, the subscription accounts, and MCP tools a key under the policy sees. | `200`: Resolved policy view JSON. (`application/json`: [`PolicyView`](#policyview)) |
+| `POST` | `/admin/policy-preview` | `admin` | `application/json`: [`Policy`](#policy) | Preview what an unsaved policy exposes — Evaluates a candidate policy payload against the current catalog without persisting it. | `200`: Policy view JSON. (`application/json`: [`PolicyView`](#policyview)) |
 | `GET` | `/admin/catalog` | `admin` | — | Get discovered model map — Returns the provider-to-model-names map from the catalog. | `200`: JSON map of provider names to model lists. (`application/json`: [`JsonObject`](#jsonobject)) |
 | `GET` | `/admin/catalog/routes` | `admin` | — | Get catalog routes with metadata — Returns each discovered provider/model route together with its endpoints and resolved context/pricing metadata. | `200`: JSON array of catalog route rows. (`application/json`: [`JsonArray`](#jsonarray)) |
 | `GET` | `/admin/catalog/status` | `admin` | — | Get provider model discovery status — Returns the last discovery timestamp, model counts, and per-provider discovery errors. | `200`: Discovery status JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
@@ -183,33 +181,13 @@ JSON array of result objects.
 
 ### `ChatCompletionRequest`
 
-OpenAI Chat Completions request body for `POST /v1/chat/completions`.
+OpenAI Chat Completions request body.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `model` | `string` | yes | Model name or alias exposed by the caller's policy. |
+| `model` | `string` | yes | Model name exposed by the caller's policy. |
 | `messages` | `array` | yes | — |
 | `stream` | `boolean` | no | — |
-
-### `EmbeddingsRequest`
-
-OpenAI Embeddings request body for `POST /v1/embeddings`.
-
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `model` | `string` | yes | Embedding model name or alias exposed by the caller's policy. |
-| `input` | `any` | yes | Input string or array of strings/tokens to embed. |
-
-### `OpenAiCompatRequest`
-
-Unified OpenAI-compatible request body routed by `model` (uses `messages` for `/v1/chat/completions`, `input` for `/v1/embeddings`, or other endpoint-specific fields).
-
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `model` | `string` | yes | Model name or alias exposed by the caller's policy. |
-| `messages` | `array` | no | Conversation messages (required by `/v1/chat/completions`). |
-| `input` | `any` | no | Input string or array (required by `/v1/embeddings`). |
-| `stream` | `boolean` | no | Stream server-sent events when supported by the endpoint. |
 
 ### `AnthropicMessageRequest`
 
@@ -225,7 +203,6 @@ Unified OpenAI-compatible request body routed by `model` (uses `messages` for `/
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `input_tokens` | `integer` | yes | — |
-| `estimated` | `boolean` | no | Present and `true` when computed locally for a translated target. |
 
 ### `ResponsesRequest`
 
@@ -304,9 +281,6 @@ Unified OpenAI-compatible request body routed by `model` (uses `messages` for `/
 | `rules` | `array` | no | — |
 | `models` | `object` | no | — |
 | `deny_other_models` | `boolean` | no | — |
-| `precedence` | `array` | no | — |
-| `winners` | `object` | no | — |
-| `aliases` | `object` | no | — |
 | `renames` | `object` | no | — |
 | `scopes` | `array` | no | — |
 | `mcp_servers` | `array` | no | — |
@@ -320,7 +294,7 @@ Unified OpenAI-compatible request body routed by `model` (uses `messages` for `/
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `models` | `array` | no | — |
+| `models` | `array` | no | The model names on the path of each provider the policy allows. |
 | `accounts` | `object \| null` | no | — |
 | `mcp_tools` | `array` | no | — |
 

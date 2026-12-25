@@ -142,6 +142,15 @@ fn openapi_spec_covers_every_server_http_route() {
         }
     }
 
+    // The handler of `/{provider}/{rest}` serves the LLM endpoints, which the
+    // spec describes one by one.
+    let llm = ["/v1/messages", "/v1/messages/count_tokens", "/v1/responses", "/v1/responses/compact", "/v1/chat/completions"];
+    assert!(llm.iter().all(|p| xolotl::catalog::Wire::for_path(p).is_some()));
+    code_paths.extend(llm.map(|p| format!("/{{provider}}{p}")));
+    code_paths.extend(
+        ["/codex/v1/responses", "/codex/backend-api/codex/responses", "/codex/backend-api/codex/responses/compact"].map(String::from),
+    );
+
     let missing_in_spec: Vec<_> = code_paths.difference(&spec_paths).cloned().collect();
     let extra_in_spec: Vec<_> = spec_paths.difference(&code_paths).cloned().collect();
     assert!(

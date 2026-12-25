@@ -17,11 +17,11 @@ Policies, the catalog and routing see providers, not accounts. A pool is one pro
 
 `anthropic` and `openai` are provider kinds, not pools:
 
-- **Spending is a policy decision.** An API account bills per token; a subscription does not. As a provider of its own, an API account is allowed, denied, ranked and aliased by policies apart from the subscription that serves the same models. In a pool, the pool's selection would spend API money whenever the subscriptions were busy.
+- **Spending is a policy decision.** An API account bills per token; a subscription does not. As a provider of its own, an API account is allowed, denied and limited by policies apart from the subscription that serves the same models. In a pool, the pool's selection would spend API money whenever the subscriptions were busy.
 - **Each key has its own scope.** An unscoped Anthropic key needs `anthropic-workspace-id`; an OpenAI key may need `OpenAI-Project`. A provider account carries its own headers and base URL; a pool account has neither.
 - **The names stay free.** A pool takes a fixed provider name, reserved in `RESERVED_PROVIDER_NAMES`. `anthropic` and `openai` are likely names of existing config-file providers, which a reservation would refuse.
 
-Failover between a subscription and an API account, or between several API accounts, is an alias with several targets. A 429 or 5xx moves the request to the next target.
+A request never moves between a subscription and an API account, or between API accounts: each is a provider with [its own path](routing.md#provider-paths).
 
 The gateway prepares Anthropic requests as a Claude Code client expects: the key goes in `x-api-key`, `anthropic-version` is added when absent, the subscription's OAuth beta flag is dropped, and a body `betas` list moves to the `anthropic-beta` header. Bodies are otherwise unchanged, so cache breakpoints reach the API as the client set them.
 
@@ -62,7 +62,7 @@ Rules:
 - Adding an account whose `providers/<name>` secret already holds a key, such as a provider moved out of the config file, keeps that key.
 - Writes and removals use check-and-set, so two instances can't overwrite each other's change. A key set for an account another instance removed is refused.
 - `PUT /admin/providers/<name>` changes an account and keeps its key when none is given; an account that needs a key must keep one. `POST /admin/providers/<name>/key` sets the key of either source and keeps the secret's other fields.
-- `DELETE /admin/providers/<name>` empties the secret with check-and-set and destroys the versions that held the key. The empty secret is not an account, and adding the name again reuses it. Removal is refused for config-file providers and while a policy names the provider in `providers`, `precedence` or `winners`.
+- `DELETE /admin/providers/<name>` empties the secret with check-and-set and destroys the versions that held the key. The empty secret is not an account, and adding the name again reuses it. Removal is refused for config-file providers and while a policy names the provider in `providers`.
 - Changes apply at once. Other instances pick them up in the 60-second sync. A changed or removed account drops its cached key, and a vault read already in flight can't cache a key that a change replaced. A request to an account in OpenBao takes its base URL, headers and key from one read of the secret, and a cached key is used only with the config it was read with, so a key never goes to another revision's endpoint.
 - The catalog follows: a removed provider's models leave it, also when a refresh was running, and a new provider's models are discovered when it is saved.
 

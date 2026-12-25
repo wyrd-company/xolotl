@@ -7,7 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { CatalogRefresh } from "@/components/catalog-refresh";
 
-import { Endpoints, EndpointsLegend } from "@/components/endpoints";
+import { Endpoints } from "@/components/endpoints";
 import { Empty, PageHeader, QueryError } from "@/components/layout";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -61,7 +61,6 @@ function Catalog({ routes }: { routes: CatalogRoute[] }) {
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         <CatalogRefresh pricing />
-        <EndpointsLegend />
       </CardContent>
       <Table className="min-w-[1100px]">
         <TableHeader>
@@ -81,7 +80,7 @@ function Catalog({ routes }: { routes: CatalogRoute[] }) {
               <TableCell className="font-mono whitespace-nowrap text-xs">{r.model}</TableCell>
               <TableCell className="font-mono text-xs">{r.provider}</TableCell>
               <TableCell>
-                <Endpoints native={r.endpoints} translated={r.translated_endpoints} />
+                <Endpoints paths={r.endpoints} />
               </TableCell>
               <TableCell className="font-mono text-xs">
                 {r.metadata?.max_input_tokens == null ? "Unknown" : compact(r.metadata.max_input_tokens)} / {r.metadata?.max_output_tokens == null ? "Unknown" : compact(r.metadata.max_output_tokens)}

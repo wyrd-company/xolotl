@@ -3,7 +3,6 @@ import { test } from "vitest";
 
 import {
   accountProvider,
-  aliasesReaching,
   allowsAccount,
   globMatch,
   providerHealth,
@@ -110,17 +109,4 @@ test("policy accounts: entries, * and account ids", () => {
   assert.equal(accountProvider("opencode-go-c3", pools), "opencode-go");
   assert.equal(accountProvider("codex-", pools), undefined);
   assert.equal(accountProvider("llama-a1", pools), undefined);
-});
-
-test("aliasesReaching finds first targets and fallbacks", () => {
-  const aliases = [
-    { name: "short", targets: ["codex/a"] },
-    { name: "fast", targets: ["codex/b", "codex/a"] },
-    { name: "other", targets: ["codex/b"] },
-    { name: "near", targets: ["codex/aa"] },
-  ];
-  assert.deepEqual(aliasesReaching(aliases, "codex/a"), [
-    { index: 0, name: "short", fallback: false },
-    { index: 1, name: "fast", fallback: true },
-  ]);
 });

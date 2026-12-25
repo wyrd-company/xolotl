@@ -150,7 +150,7 @@ demo_request() {
     -H "Authorization: Bearer $client_key" -H 'Content-Type: application/json' "$@"
 }
 demo_request --data '{"model":"qwen3-coder","messages":[{"role":"user","content":"Summarize the demo."}]}' \
-  "$XOLOTL_DEMO_URL/v1/chat/completions" >/dev/null
+  "$XOLOTL_DEMO_URL/local/v1/chat/completions" >/dev/null
 demo_request -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-11-25' \
   --data '{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"execute","arguments":{"code":"return await project_notes.find_notes({title: \"Launch\"});"}}}' \
   "$XOLOTL_DEMO_URL/mcp" | python3 -c '

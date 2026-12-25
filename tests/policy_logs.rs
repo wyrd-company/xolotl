@@ -57,14 +57,19 @@ async fn the_log_names_migrated_policies_once_and_each_refused_key() {
     let km = KeyManager::new(s.clone());
     let old = record(json!({"name": "old", "providers": ["claude"], "deny_models": ["x"], "scopes": ["proxy"]}));
     let old_key = key_under_stored(&km, &s, "old", old).await;
+    let names = json!({"name": "names", "providers": ["claude"], "scopes": ["proxy"], "aliases": {"a": "claude/m", "b": "claude/m"}});
+    key_under_stored(&km, &s, "names", record(names)).await;
     let broken = record(json!({"name": "broken", "providers": ["claude"], "providerz": []}));
     let broken_key = key_under_stored(&km, &s, "broken", broken).await;
 
     km.reload().await.unwrap();
-    assert_eq!(logs.count("migrated in memory"), 1, "{}", logs.text());
-    assert_eq!(logs.count("policy=old"), 1, "{}", logs.text());
+    let text = logs.text();
+    let line = |policy: &str| text.lines().find(|l| l.contains(&format!("policy={policy} "))).unwrap_or_else(|| panic!("{policy}: {text}"));
+    assert_eq!(logs.count("migrated in memory"), 2, "{text}");
+    assert!(line("old").contains("deny_models") && !line("old").contains("aliases"), "{text}");
+    assert!(line("names").contains(r#"alias "b" no longer reaches claude/m"#) && !line("names").contains("deny_models"), "{text}");
     km.reload().await.unwrap();
-    assert_eq!(logs.count("migrated in memory"), 1, "not at every reload: {}", logs.text());
+    assert_eq!(logs.count("migrated in memory"), 2, "not at every reload: {}", logs.text());
 
     assert!(km.authenticate(&old_key).await.is_some());
     assert_eq!(logs.count("refusing a valid key"), 0, "{}", logs.text());

@@ -7,7 +7,7 @@
 //!   `opencode-go`) together with the other accounts of their kind
 //!   ([`crate::subscription`]).
 //! - **Provider accounts** are named by the operator. The account name is the
-//!   provider name that clients address (`<name>/<model>`, `/<name>/...`), and
+//!   provider name that clients address (`/<name>/...`), and
 //!   each provider has one account ([`crate::gateway`]).
 //!
 //! To add a kind: add a variant to [`AccountKind`] and its row in

@@ -182,10 +182,7 @@ export interface Policy {
   models?: Record<string, boolean>;
   /** Deny models that no rule matches and that have no switch. */
   deny_other_models?: boolean;
-  precedence?: string[];
-  winners?: Record<string, string>;
-  aliases?: Record<string, string | string[]>;
-  /** `provider/model` -> the name keys see instead of the plain name. */
+  /** `provider/model` -> the name keys see on the provider's path instead of the model's own. */
   renames?: Record<string, string>;
   scopes: Scope[];
   mcp_servers?: string[];
@@ -221,8 +218,8 @@ export interface PolicyView {
   policy: string;
   /** Allowed subscription pools and their account IDs; null means the read failed. */
   accounts: Record<string, string[]> | null;
-  models: { name: string; targets: string[]; endpoints: string[]; translated_endpoints: string[]; alias: boolean }[];
-  shared: { model: string; providers: string[]; winner: string }[];
+  /** The names on each provider's path. `model` is the provider's own name for it. */
+  models: { provider: string; name: string; model: string; endpoints: string[] }[];
   /** Every model of the allowed providers, allowed or not. */
   catalog: Candidate[];
   mcp_servers: string[];
@@ -324,7 +321,6 @@ export interface CatalogRoute {
   provider: string;
   model: string;
   endpoints: string[];
-  translated_endpoints: string[];
 }
 
 export type GroupBy = "client" | "account" | "provider" | "model";

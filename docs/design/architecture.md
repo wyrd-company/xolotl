@@ -40,12 +40,12 @@ Every upstream credential is an account of one kind ([Accounts and account kinds
 
 ## Request path
 
-One router on one listener (`server.listen`) serves every route: the LLM endpoints, the provider paths, `/mcp`, `/v0/management`, `/admin` and the web UI. Access is split by key scope, not by port.
+One router on one listener (`server.listen`) serves every route: the provider paths, `/mcp`, `/v0/management`, `/admin` and the web UI. Access is split by key scope, not by port.
 
 1. `authorize` takes the key from `Authorization` (Bearer or bare), `x-api-key` or `x-management-key`, and resolves it to a principal: client id plus policy. The bootstrap admin token resolves to an unrestricted policy. Without a key, an `/admin` route also accepts a web UI session.
 2. The route checks the scope it needs (`proxy`, `mcp`, `management`, `keys` or `admin`).
-3. LLM endpoints resolve `model` through the policy, count the request against the policy's [rate limits](limits.md) (429 when one is reached) and dispatch to a pool or a provider account, translating the request when the provider doesn't speak the endpoint's format ([Routing](routing.md)). On a [provider path](routing.md#provider-paths), LLM requests take the same way for that provider alone and are never translated; anything else is passed through after checking the provider (and `model`, when the body is JSON).
-4. Responses are relayed as they arrive. `TapStream` (`src/proxy.rs`) reads token usage from the upstream JSON or SSE body on the way through, and `Accounting` writes the request log row and metrics, counts the tokens against the rate limits, and updates the request's session and its key's tool counts, when the response finishes. A translated response is translated after this tap, so usage always comes from what the upstream sent.
+3. A [provider path](routing.md#provider-paths) checks the provider and resolves `model` through the policy, counts the request against the policy's [rate limits](limits.md) (429 when one is reached) and sends it to the pool or the provider account. Anything but an LLM request is passed through after the same checks (of `model` when the body is JSON).
+4. Responses are relayed as they arrive. `TapStream` (`src/proxy.rs`) reads token usage from the upstream JSON or SSE body on the way through, and `Accounting` writes the request log row and metrics, counts the tokens against the rate limits, and updates the request's session and its key's tool counts, when the response finishes.
 
 ## Background tasks
 
@@ -72,7 +72,7 @@ On graceful shutdown the server makes one last attempt to save unsaved credentia
 |---|---|
 | `src/main.rs`, `src/cli.rs` | CLI parsing; `serve` and the admin API client |
 | `src/config.rs` | TOML config, defaults, validation |
-| `src/server/mod.rs` | Router, auth, LLM routing, provider paths, background tasks |
+| `src/server/mod.rs` | Router, auth, provider paths, background tasks |
 | `src/server/admin.rs` | `/admin` API used by the CLI and the web UI |
 | `src/server/session.rs`, `src/server/ui.rs` | Web UI sign-in and sessions; its static files |
 | `ui/` | Web UI source (Vite, React, Tailwind, shadcn/ui) |
@@ -80,14 +80,14 @@ On graceful shutdown the server makes one last attempt to save unsaved credentia
 | `src/policy.rs` | Policies and model-name resolution |
 | `src/limits.rs` | Rate limits on policies and the consumption counters |
 | `src/context/` | Session identity, context accounting, the context lock and tool counts ([Sessions and context](sessions.md)) |
-| `src/catalog.rs` | Model catalog, wire formats and routes (native or translated) |
+| `src/catalog.rs` | Model catalog and the wire formats models speak |
 | `src/keys.rs` | Client keys and policy storage |
 | `src/subscription/` | Account pools: `mod.rs` (selection, failover, refresh), `codex.rs`, `claude.rs`, `opencode_go.rs`, `oauth.rs` (PKCE, token errors) |
 | `src/accounts.rs` | Account kinds: placement and add methods ([Accounts and account kinds](accounts.md)) |
 | `src/gateway.rs` | Provider accounts: config-file and OpenBao sources, requests and passthroughs |
 | `src/mcp/` | MCP gateway: `mod.rs` (servers, policy checks, call log), `upstream.rs` (client connections), `oauth.rs` (OAuth logins and token storage), `codemode.rs` (QuickJS sandbox, TypeScript declarations), `server.rs` (the `/mcp` server) |
 | `src/proxy.rs` | Header filtering, streaming relay, token usage, error shapes |
-| `src/translate/` | Translation between Messages, Responses and Chat: requests, responses and streams |
+| `src/decode/` | Reads whole Messages, Responses, Chat and Code Assist responses for the exchange export |
 | `src/db.rs`, `migrations/` | SQLite |
 | `src/vault.rs`, `src/secrets.rs` | OpenBao client and the `SecretStore` trait |
 | `src/telemetry.rs` | OpenTelemetry setup and metrics |

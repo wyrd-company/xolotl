@@ -34,7 +34,7 @@ export function ProviderAccounts({ providers, kinds, loaded }: { providers: Prov
       <CardHeader className="pb-4">
         <CardTitle>Provider accounts</CardTitle>
         <CardDescription>
-          Upstreams that clients address by name: <Mono>name/model</Mono> and <Mono>/name/…</Mono>.
+          Upstreams that clients reach on their own path, <Mono>/name/…</Mono>.
         </CardDescription>
       </CardHeader>
       <Table className="min-w-[760px]">

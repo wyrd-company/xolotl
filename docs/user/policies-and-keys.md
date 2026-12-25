@@ -27,10 +27,9 @@ The editor warns when a subscription provider has no accounts: the provider
 looks allowed, but its requests get a 403.
 
 The model list has two modes. **Rules** edits the rules in order, the default
-for other models, and the aliases. **Effective models** shows every model of
-the allowed providers as the policy decides it, with a switch per model, inline
-renames, the winner of each shared name, and the state of the accounts the
-policy uses. See [Policy model list](web-ui.md#policy-model-list).
+for other models. **Effective models** shows every model of the allowed
+providers as the policy decides it, with a switch per model, inline renames, and
+the state of the accounts the policy uses. See [Policy model list](web-ui.md#policy-model-list).
 
 ### With the CLI
 
@@ -45,7 +44,6 @@ rules = [
   { allow = "codex/gpt-6-codex" },
   { deny = "*-preview" },
 ]
-precedence = ["claude", "codex", "grok", "opencode-go", "vercel"]
 
 [accounts]
 codex = ["codex-1a2b3c4d5e"]
@@ -56,14 +54,8 @@ opencode-go = ["*"]
 [models]
 "codex/gpt-6-codex-mini" = false
 
-[winners]
-"kimi-k3" = "vercel"
-
 [renames]
-"opencode-go/claude-haiku-5-5" = "haiku-go"
-
-[aliases]
-"fast" = ["codex/gpt-6-codex-mini", "vercel/openai/gpt-6-mini"]
+"vercel/moonshotai/kimi-k3" = "kimi-k3"
 
 [limits]
 requests_per_minute = 60
@@ -88,10 +80,7 @@ A model's switch in the editor writes `models`.
 | `rules` | Allow and deny globs on `model` or `provider/model`, in order: `{ allow = "…" }` or `{ deny = "…" }`. The first that matches decides. See [Model names](#model-names) |
 | `models` | `provider/model` → `true` or `false`, for models no rule matches |
 | `deny_other_models` | `true` denies a model that no rule matches and `models` does not list. Default `false` |
-| `precedence` | Provider order for a model name that several providers serve. Not used on a [provider's own path](routing-and-sessions.md#one-path-per-provider) |
-| `winners` | Per-model provider choice, before `precedence` |
-| `renames` | `provider/model` → the name keys see instead of its plain name |
-| `aliases` | Extra names. Each maps to one `provider/model`, or to a list tried in order |
+| `renames` | `provider/model` → the name keys see instead of the provider's own. See [Model names](#model-names) |
 | `scopes` | What the key can do. Default `["proxy"]` |
 | `mcp_servers` | MCP servers the key can use through `/mcp`, or `*` |
 | `allow_tools`, `deny_tools` | Globs on `tool` or `server/tool`. Deny wins. See [MCP gateway](mcp-gateway.md#policies) |
@@ -102,7 +91,7 @@ A model's switch in the editor writes `models`.
 
 | Scope | Allows |
 |---|---|
-| `proxy` | The LLM endpoints (`/v1/...`) and each provider's own path (`/<provider>/...`) |
+| `proxy` | The [provider paths](routing-and-sessions.md#one-path-per-provider) (`/<provider>/...`) |
 | `mcp` | The MCP gateway at `/mcp` |
 | `egress` | HTTPS CONNECT on the [forward proxy](forward-proxy.md) |
 | `management` | The T3 Code hubs endpoints (`/v0/management/...`) |
@@ -214,48 +203,40 @@ list loads. If the stored-policy status or key list cannot load, its error and
 
 ## Model names
 
-A client sends a model name. The policy turns it into one or more targets
-(`provider/model`):
+Each provider has [its own path](routing-and-sessions.md#one-path-per-provider),
+and a model name is looked up among that provider's models:
 
-1. Xolotl keeps each model in the catalog whose provider is allowed and that
-   the policy allows: the first rule that matches decides, else its `models`
-   entry, else `deny_other_models` (allowed when it is not set). To make an
-   exception to a rule, put a rule for the exact `provider/model` above it.
-2. When several providers serve the same name, one provider wins the plain
-   name: the one in `winners`, else the first in `precedence`, else the first
-   in the default order `claude`, `codex`, `grok`, `opencode-go`, else
-   alphabetical. The other providers do not get the plain name.
-3. Renames are added. A renamed model does not take part in step 2, so its
-   plain name goes to the next provider that serves it. A rename does not
-   allow a model: a denied model stays hidden.
-4. Aliases are added. An alias or a rename with the same spelling as a plain
-   name replaces it. An alias and a rename can't have the same name, and two
-   models can't be renamed to the same name.
+- **Which models.** The first rule that matches a model decides, else its
+  `models` entry, else `deny_other_models` (allowed when it is not set). To make
+  an exception to a rule, put a rule for the exact `provider/model` above it.
+- **Which names.** A model has the provider's own name, or the one that
+  `renames` gives it. A renamed model is listed under its new name only. Its own
+  name still works in requests.
 
-The `provider/model` form always works for a model the policy allows, also for
-a model that lost its plain name.
+A rename belongs to one provider, so two providers can give a model the same
+name. On one provider, two models can't be renamed to the same name, and a
+rename takes the name of a model that already has it, as long as the provider
+still lists the renamed model. A rename does not allow a
+model: a denied model stays hidden.
 
-An alias with a list is a fallback chain: on a 429 or 5xx, xolotl tries the next
-target.
+`provider/model` works too, on that provider's path.
 
 ### Example
 
-The catalog has `claude-haiku-5-5` on `claude` and on `opencode-go`. With the
-default order, a key sees `claude-haiku-5-5` on `claude`. The OpenCode Go copy
-is still `opencode-go/claude-haiku-5-5`, or `haiku-go` with the rename above.
-`fast` tries a Codex model first and a Vercel model when Codex answers with a
-429 or 5xx.
+Vercel AI Gateway puts the maker in front of each name. With the rename above, a
+client on `/vercel` sees `kimi-k3` and not `moonshotai/kimi-k3`, and can ask for
+either one. On `/opencode-go`, which has a `kimi-k3` of its own, nothing changes.
 
 ### See what a key sees
 
-Select a policy in **Policies** and open **Resolved routes**. Each row shows the
-model name, whether it is an alias, its targets in fallback order, and native
-and translated endpoints for the first target. **Subscription accounts** lists
+Select a policy in **Policies** and open **Resolved models**. Each row shows the
+provider's path, the model name, the provider's own name for the model, and the
+endpoints that serve it. **Subscription accounts** lists
 the allowed accounts of each pool, or **No accounts** for an empty pool. A failed
-account read is shown separately with **Retry accounts**; routes remain visible.
+account read is shown separately with **Retry accounts**; models remain visible.
 The preview includes unsaved changes.
 
-![Resolved policy routes show an alias with ordered fallback targets, native and translated endpoints, and empty subscription pools](assets/policy-routes.png)
+![Resolved models show each provider's path, model names, a rename, endpoints and empty subscription pools](assets/policy-routes.png)
 
 With the CLI:
 
@@ -263,11 +244,11 @@ With the CLI:
 xolotl policies view devcontainer
 ```
 
-This lists every name, where it routes, and the endpoints it is served on,
-natively and through translation. It lists the accounts that exist now and that
+This lists every name on each provider's path, the provider's own name for the
+model, and the endpoints that serve it. It lists the accounts that exist now and that
 keys can use for each subscription provider the policy allows, and says
 `no accounts` where there are none. With MCP servers, it also lists the tools a
-key can call. A client gets the same names from `GET /v1/models`.
+key can call. A client gets the same names from `GET /<provider>/v1/models`.
 
 ### Exclude a model
 
@@ -282,8 +263,7 @@ When you exclude the model later, with a rule, its `models` switch or
   requests, and the conversation after any number of compactions. A session
   that stays on one account ([Context lock](accounts.md#context-lock)) stays
   there.
-- A session that never used the model can't use it. It gets a 404, or a 403
-  on a provider's own path.
+- A session that never used the model can't use it. It gets a 403.
 
 Xolotl tells sessions apart by the session ID each client sends: Claude Code,
 Codex, Grok and OpenCode all send one. A client that sends no session ID gets a
@@ -333,16 +313,14 @@ Every field is optional. A missing limit is no limit. A limit must be at least
 
 | Limit | Counts |
 |---|---|
-| `requests_per_minute`, `requests_per_day` | Requests to `/v1/...`, `/backend-api/codex/...` and the provider paths (`/<provider>/...`). An alias that falls back to its next target counts once |
+| `requests_per_minute`, `requests_per_day` | Requests to the provider paths (`/<provider>/...`) |
 | `tokens_per_minute`, `tokens_per_day` | Input plus output tokens, as the upstream reports them. Input includes cache reads and writes |
 
 - **Windows** slide: a minute is the last 60 seconds, a day the last 24 hours.
 - **Per key or per policy.** With `per = "key"` (default) each key has its own
   allowance. With `per = "policy"` all keys of the policy share one. `per`
   applies to the provider and account limits too.
-- **Provider limits** count the requests sent to the provider. When a
-  provider is at its limit, an alias tries its next target; the last target
-  answers 429. A provider limit names a provider the policy allows.
+- **Provider limits** count the requests sent to the provider. A provider limit names a provider the policy allows.
 - **Account limits** count the requests sent to the account, also one that
   fails over to another account. An account at its limit is skipped and the
   pool serves from its other accounts. When every account is at a limit, the
@@ -353,7 +331,7 @@ Every field is optional. A missing limit is no limit. A limit must be at least
   completes. The next one is refused.
 - **Refused requests do not count**, so a client that retries gets through as
   soon as the window allows.
-- **Not limited:** `GET /v1/models`, `/mcp`, the management and admin APIs, and
+- **Not limited:** the model lists, `/mcp`, the management and admin APIs, and
   the bootstrap admin token.
 - **No spend limits.** Xolotl counts requests and tokens, not money.
 

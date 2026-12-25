@@ -17,7 +17,7 @@ use crate::config::{CatalogConfig, Endpoints, GatewayConfig, ProviderConfig, Pro
 use crate::db::now;
 use crate::keys::{IssueRequest, Scope};
 use crate::limits::{Limits, Meter};
-use crate::policy::{AliasTargets, Policy};
+use crate::policy::Policy;
 use crate::secrets::MemoryStore;
 use crate::subscription::{Credential, SubProvider, auth_index};
 
@@ -177,8 +177,8 @@ async fn health_and_auth() {
     let h = harness().await;
     assert_eq!(h.call("GET", "/healthz", None, None).await.0, 200);
     assert_eq!(h.call("GET", "/readyz", None, None).await.0, 200);
-    assert_eq!(h.call("POST", "/v1/chat/completions", None, Some(json!({}))).await.0, 401);
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some("xol_nope"), Some(json!({}))).await.0, 401);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", None, Some(json!({}))).await.0, 401);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some("xol_nope"), Some(json!({}))).await.0, 401);
     let proxy_key = h.key(policy("p")).await;
     assert_eq!(h.call("GET", "/admin/keys", Some(&proxy_key), None).await.0, 403);
     assert_eq!(h.call("GET", "/v0/management/auth-files", Some(&proxy_key), None).await.0, 401);
@@ -428,8 +428,8 @@ async fn keys_key_reaches_nothing_else() {
         ("GET", "/admin/providers", None),
         ("GET", "/admin/status", None),
         ("POST", "/admin/reload", None),
-        ("POST", "/v1/chat/completions", Some(json!({"model": "qwen3", "messages": []}))),
-        ("GET", "/v1/models", None),
+        ("POST", "/llama/v1/chat/completions", Some(json!({"model": "qwen3", "messages": []}))),
+        ("GET", "/llama/v1/models", None),
     ] {
         assert_eq!(h.call(method, uri, k, body).await.0, 403, "{method} {uri}");
     }
@@ -485,226 +485,15 @@ async fn gateway_routing_respects_policy() {
         .mount(&h.upstream)
         .await;
     let key = h.key(Policy { name: "local".into(), providers: vec!["llama".into()], ..Default::default() }).await;
-    // Plain name (unique in the catalog) and explicit form both work.
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(json!({"model": "qwen3", "messages": []}))).await.0, 200);
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(json!({"model": "llama/qwen3", "messages": []}))).await.0, 200);
-    // Providers outside the policy are invisible.
-    let (status, body) = h.call("POST", "/v1/responses", Some(&key), Some(json!({"model": "gpt-6-codex"}))).await;
-    assert_eq!(status, 404, "{body}");
-}
-
-#[tokio::test]
-async fn precedence_decides_plain_names_and_prefix_reaches_losers() {
-    let h = harness().await;
-    h.account(Credential {
-        provider: SubProvider::Claude,
-        access_token: "claude-tok".into(),
-        expires_at: Some(now() + 3600),
-        account_id: Some("u1".into()),
-        ..Default::default()
-    })
-    .await;
-    h.account(Credential { provider: SubProvider::OpencodeGo, api_key: Some("ocg-key".into()), ..Default::default() }).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .and(header("authorization", "Bearer claude-tok"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"from": "claude"})))
-        .mount(&h.upstream)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/zen/go/v1/messages"))
-        .and(header("x-api-key", "ocg-key"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"from": "opencode-go"})))
-        .mount(&h.upstream)
-        .await;
-    let body = json!({"model": "claude-haiku-5-5", "messages": []});
-
-    let default_key = h.key(policy("default")).await;
-    let (status, v) = h.call("POST", "/v1/messages", Some(&default_key), Some(body.clone())).await;
-    assert_eq!((status, v["from"].as_str()), (200, Some("claude")), "subscription default order");
-    let (_, v) = h.call("POST", "/v1/messages", Some(&default_key), Some(json!({"model": "opencode-go/claude-haiku-5-5"}))).await;
-    assert_eq!(v["from"], "opencode-go", "explicit prefix reaches the losing provider");
-
-    let mut p = policy("go-first");
-    p.precedence = vec!["opencode-go".into()];
-    let go_key = h.key(p).await;
-    let (_, v) = h.call("POST", "/v1/messages", Some(&go_key), Some(body)).await;
-    assert_eq!(v["from"], "opencode-go");
-
-    // Claude Code's model list, in Anthropic's shape, marks translated routes.
-    let auth = format!("Bearer {default_key}");
-    let (status, list) = h.call_with("GET", "/v1/models", &[("authorization", &auth), ("anthropic-version", "2023-06-01")], None).await;
-    assert_eq!(status, 200);
-    let data = list["data"].as_array().unwrap();
-    let entry = |id: &str| data.iter().find(|m| m["id"] == id).unwrap_or_else(|| panic!("{id} missing from {list}")).clone();
-    assert_eq!(entry("claude-opus-5")["type"], "model");
-    assert_eq!(entry("claude-opus-5")["endpoints"], json!(["/v1/messages"]));
-    assert_eq!(entry("gpt-6-codex")["endpoints"], json!(["/v1/responses"]));
-    assert_eq!(entry("gpt-6-codex")["translated_endpoints"], json!(["/v1/messages", "/v1/chat/completions"]));
-    let (_, list) = h.call("GET", "/v1/models", Some(&default_key), None).await;
-    let kimi = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "kimi-k3").unwrap().clone();
-    assert_eq!(kimi["object"], "model");
-    assert_eq!(kimi["translated_endpoints"], json!(["/v1/messages", "/v1/responses"]));
-}
-
-#[tokio::test]
-async fn malformed_translated_count_has_anthropic_error() {
-    let h = harness().await;
-    let key = h.key(policy("p")).await;
-    let (status, body) = h.call("POST", "/v1/messages/count_tokens", Some(&key), Some(json!({"model": "gpt-6-codex"}))).await;
-    assert_eq!(status, 400);
-    assert!(body.to_string().contains("messages must be an array"), "{body}");
-    assert_eq!(body["type"], "error", "Anthropic envelope on /v1/messages");
-}
-
-#[tokio::test]
-async fn messages_client_reaches_codex_through_translation() {
-    let h = harness().await;
-    h.codex_account().await;
-    let stream = [
-        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message"}}),
-        json!({"type": "response.output_text.delta", "delta": "from codex"}),
-        json!({"type": "response.output_item.done", "item": {"type": "message"}}),
-        json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 11, "output_tokens": 5}}}),
-    ]
-    .iter()
-    .map(|e| format!("data: {e}\n\n"))
-    .collect::<String>();
-    Mock::given(method("POST"))
-        .and(path("/backend-api/codex/responses"))
-        .and(header("authorization", "Bearer codex-tok"))
-        .and(body_partial_json(json!({"model": "gpt-6-codex", "stream": true, "store": false})))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
-        .mount(&h.upstream)
-        .await;
-    let key = h.key(policy("p")).await;
-    let body = json!({"model": "gpt-6-codex", "max_tokens": 100, "stream": true, "system": "sys", "messages": [{"role": "user", "content": "hi"}]});
-    let (status, out) = h.call_with("POST", "/v1/messages", &[("x-api-key", &key), ("anthropic-version", "2023-06-01")], Some(body)).await;
-    assert_eq!(status, 200, "{out}");
-    let text = out.as_str().unwrap();
-    assert!(text.starts_with("event: message_start"), "{text}");
-    assert!(text.contains(r#""text":"from codex""#), "{text}");
-    assert!(text.contains(r#""stop_reason":"end_turn""#), "{text}");
-
-    // Sent in Codex's format, without the client's Anthropic headers.
-    let reqs = h.upstream.received_requests().await.unwrap();
-    let sent = reqs.iter().find(|r| r.url.path() == "/backend-api/codex/responses").unwrap();
-    assert!(sent.headers.get("anthropic-version").is_none());
-    let sent: Value = serde_json::from_slice(&sent.body).unwrap();
-    assert_eq!(sent["input"][0]["role"], "developer");
-    assert_eq!(sent["input"][1]["content"][0], json!({"type": "input_text", "text": "hi"}));
-
-    // Usage is recorded from the upstream response, against the upstream endpoint.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let rows = h.state.db.usage_summary("model", 0, &Default::default()).await.unwrap();
-    let row = rows.iter().find(|r| r.key.as_deref() == Some("gpt-6-codex")).unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!((row.input_tokens, row.output_tokens), (11, 5));
-}
-
-#[tokio::test]
-async fn claude_accounts_serve_only_the_claude_code_path() {
-    let mut h = harness().await;
-    // A wire override can't put Claude accounts on another endpoint (config validation also rejects it).
-    let mut catalog = h.state.cfg.catalog.clone();
-    catalog.wires.insert("claude".into(), vec![Wire::Chat, Wire::Responses]);
-    h.state.catalog = Arc::new(ModelCatalog::new(catalog, h.state.gateway.kinds()));
-    h.account(Credential {
-        provider: SubProvider::Claude,
-        access_token: "claude-tok".into(),
-        expires_at: Some(now() + 3600),
-        account_id: Some("u1".into()),
-        ..Default::default()
-    })
-    .await;
-    h.account(Credential { provider: SubProvider::OpencodeGo, api_key: Some("ocg-key".into()), ..Default::default() }).await;
-    Mock::given(method("POST"))
-        .and(path("/zen/go/v1/messages"))
-        .and(header("x-api-key", "ocg-key"))
-        .and(body_partial_json(json!({
-            "model": "claude-haiku-5-5",
-            "thinking": {"type": "adaptive"},
-            "output_config": {"effort": "high"},
-            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
-        })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "msg_1", "type": "message", "role": "assistant", "content": [{"type": "text", "text": "hello"}],
-            "stop_reason": "end_turn", "usage": {"input_tokens": 2, "output_tokens": 3},
-        })))
-        .mount(&h.upstream)
-        .await;
-    let mut p = policy("p");
-    p.aliases.insert("haiku".into(), AliasTargets::Many(vec!["claude/claude-haiku-5-5".into(), "opencode-go/claude-haiku-5-5".into()]));
-    let key = h.key(p).await;
-    let chat = |model: &str| json!({"model": model, "reasoning_effort": "high", "messages": [{"role": "user", "content": "hi"}]});
-
-    // A Claude subscription account is never translated: the other endpoints get a 400 naming the Messages path.
-    for (path, body) in
-        [("/v1/chat/completions", chat("claude-opus-5")), ("/v1/responses", json!({"model": "claude-opus-5", "input": "hi"}))]
-    {
-        let (status, out) = h.call("POST", path, Some(&key), Some(body)).await;
-        assert_eq!(status, 400, "{path}: {out}");
-        assert!(out["error"]["message"].as_str().unwrap().contains("/v1/messages"), "{out}");
-    }
-    let (_, models) = h.call("GET", "/v1/models", Some(&key), None).await;
-    let opus = models["data"].as_array().unwrap().iter().find(|m| m["id"] == "claude-opus-5").unwrap().clone();
-    assert_eq!((opus["endpoints"].clone(), opus["translated_endpoints"].clone()), (json!(["/v1/messages"]), json!([])));
-
-    // The same model family on another provider is translated.
-    let (status, out) = h.call("POST", "/v1/chat/completions", Some(&key), Some(chat("opencode-go/claude-haiku-5-5"))).await;
-    assert_eq!(status, 200, "{out}");
-    assert_eq!(out["object"], "chat.completion");
-    assert_eq!(out["choices"][0]["message"]["content"], "hello");
-    assert_eq!(out["usage"]["total_tokens"], 5);
-    // An alias over both skips the Claude account off the Claude Code path.
-    let (status, out) = h.call("POST", "/v1/chat/completions", Some(&key), Some(chat("haiku"))).await;
-    assert_eq!(status, 200, "{out}");
-    let claude_calls = h.upstream.received_requests().await.unwrap().iter().filter(|r| r.url.path() == "/v1/messages").count();
-    assert_eq!(claude_calls, 0, "nothing reached the Claude account");
-}
-
-#[tokio::test]
-async fn responses_client_reaches_a_chat_provider_through_translation() {
-    let h = harness().await;
-    Mock::given(method("POST"))
-        .and(path("/llama/v1/chat/completions"))
-        .and(header("authorization", "Bearer llama-key"))
-        .and(body_partial_json(json!({"model": "qwen3", "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": null,
-                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}],
-            "usage": {"prompt_tokens": 4, "completion_tokens": 1},
-        })))
-        .mount(&h.upstream)
-        .await;
-    let key = h.key(policy("p")).await;
-    let body = json!({"model": "qwen3", "instructions": "sys", "input": "hi", "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}]});
-    let (status, out) = h.call("POST", "/v1/responses", Some(&key), Some(body)).await;
-    assert_eq!(status, 200, "{out}");
-    assert_eq!(out["object"], "response");
-    assert_eq!(out["status"], "completed");
-    assert_eq!(out["output"][0]["type"], "function_call");
-    assert_eq!(out["output"][0]["call_id"], "c1");
-}
-
-#[tokio::test]
-async fn alias_falls_back_between_targets() {
-    let h = harness().await;
-    Mock::given(path("/llama/v1/chat/completions"))
-        .and(body_partial_json(json!({"model": "busy"})))
-        .respond_with(ResponseTemplate::new(429))
-        .mount(&h.upstream)
-        .await;
-    Mock::given(path("/llama/v1/chat/completions"))
-        .and(body_partial_json(json!({"model": "qwen3"})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
-        .mount(&h.upstream)
-        .await;
-    let mut p = policy("p");
-    p.aliases.insert("fast".into(), AliasTargets::Many(vec!["llama/busy".into(), "llama/qwen3".into()]));
-    let key = h.key(p).await;
-    let (status, body) = h.call("POST", "/v1/chat/completions", Some(&key), Some(json!({"model": "fast"}))).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["ok"], true);
+    // The plain name and the one with the provider in front both work.
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(json!({"model": "qwen3", "messages": []}))).await.0, 200);
+    assert_eq!(
+        h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(json!({"model": "llama/qwen3", "messages": []}))).await.0,
+        200
+    );
+    // Providers outside the policy are refused.
+    let (status, body) = h.call("POST", "/codex/v1/responses", Some(&key), Some(json!({"model": "gpt-6-codex"}))).await;
+    assert_eq!(status, 403, "{body}");
 }
 
 #[tokio::test]
@@ -918,41 +707,26 @@ async fn responses_route_to_codex_pool_and_websocket_gets_426() {
             ..Default::default()
         })
         .await;
-    let (status, body) = h.call("POST", "/v1/responses", Some(&key), Some(json!({"model": "gpt-6-codex", "input": []}))).await;
+    let (status, body) = h.call("POST", "/codex/v1/responses", Some(&key), Some(json!({"model": "gpt-6-codex", "input": []}))).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(h.call("GET", "/v1/responses", Some(&key), None).await.0, 426);
+    assert_eq!(h.call("GET", "/codex/v1/responses", Some(&key), None).await.0, 426);
 }
 
 #[tokio::test]
-async fn grok_shell_gets_its_model_shape_limited_by_policy() {
+async fn grok_shell_gets_its_model_shape() {
     let h = harness().await;
     let key = h.key(Policy { name: "grok".into(), providers: vec!["grok".into(), "codex".into()], ..Default::default() }).await;
     let auth = format!("Bearer {key}");
     let ua = ("user-agent", "grok-shell/1.0.52 (linux; x86_64)");
-    let (status, v) = h.call_with("GET", "/v1/models", &[("authorization", &auth), ua], None).await;
+    let (status, v) = h.call_with("GET", "/grok/v1/models", &[("authorization", &auth), ua], None).await;
     assert_eq!(status, 200, "{v}");
-    let data = v["data"].as_array().unwrap();
-    assert_eq!(data.len(), 2, "only the policy's names: {v}");
-    let grok = data.iter().find(|m| m["id"] == "grok-build").unwrap();
     assert_eq!(
-        *grok,
-        json!({"id": "grok-build", "model": "grok-build", "name": "grok-build", "api_backend": "responses", "supported_in_api": true})
+        v["data"],
+        json!([{"id": "grok-build", "model": "grok-build", "name": "grok-build", "api_backend": "responses", "supported_in_api": true}])
     );
     // Other clients keep the OpenAI shape.
-    let (_, v) = h.call("GET", "/v1/models", Some(&key), None).await;
+    let (_, v) = h.call("GET", "/grok/v1/models", Some(&key), None).await;
     assert_eq!(v["data"][0]["object"], "model");
-
-    // Names no target can serve on Responses are left out.
-    let key = h.key(policy("all")).await;
-    let auth = format!("Bearer {key}");
-    let (_, v) = h.call_with("GET", "/v1/models", &[("authorization", &auth), ua], None).await;
-    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
-    for id in ["claude-opus-5", "claude-haiku-5-5"] {
-        assert!(!ids.contains(&id), "{id} belongs to the Claude pool, which serves only /v1/messages: {ids:?}");
-    }
-    for id in ["grok-build", "gpt-6-codex", "qwen3", "kimi-k3"] {
-        assert!(ids.contains(&id), "{id} reaches Responses natively or translated: {ids:?}");
-    }
 }
 
 #[tokio::test]
@@ -984,61 +758,24 @@ async fn native_responses_clients_get_json_unless_they_stream() {
         .await;
     let key = h.key(policy("p")).await;
     for body in [json!({"model": "grok-build", "input": "hi"}), json!({"model": "grok-build", "input": "hi", "stream": false})] {
-        let (status, out) = h.call("POST", "/v1/responses", Some(&key), Some(body.clone())).await;
+        let (status, out) = h.call("POST", "/grok/v1/responses", Some(&key), Some(body.clone())).await;
         assert_eq!(status, 200, "{out}");
         assert!(out.is_object(), "JSON for {body}: {out}");
         assert_eq!(out["id"], "resp_1");
         assert_eq!(out["output"][0]["content"][0]["text"], "hi there", "{out}");
     }
     let (status, out) =
-        h.call("POST", "/v1/responses", Some(&key), Some(json!({"model": "grok-build", "input": "hi", "stream": true}))).await;
+        h.call("POST", "/grok/v1/responses", Some(&key), Some(json!({"model": "grok-build", "input": "hi", "stream": true}))).await;
     assert_eq!(status, 200);
     let text = out.as_str().unwrap();
     assert!(text.contains("response.completed") && text.contains(": keepalive"), "{text}");
 }
 
 #[tokio::test]
-async fn chat_client_reaches_grok_through_translation() {
-    let h = harness().await;
-    h.account(Credential {
-        provider: SubProvider::Grok,
-        access_token: "xai-tok".into(),
-        refresh_token: Some("rt".into()),
-        expires_at: Some(now() + 3600),
-        account_id: Some("sub-1".into()),
-        ..Default::default()
-    })
-    .await;
-    let stream = [
-        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message"}}),
-        json!({"type": "keepalive"}),
-        json!({"type": "response.output_text.delta", "delta": "from grok"}),
-        json!({"type": "response.output_item.done", "item": {"type": "message"}}),
-        json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 3, "output_tokens": 2}}}),
-    ]
-    .iter()
-    .map(|e| format!("data: {e}\n\n"))
-    .collect::<String>();
-    Mock::given(method("POST"))
-        .and(path("/grok/v1/responses"))
-        .and(header("authorization", "Bearer xai-tok"))
-        .and(header("x-xai-token-auth", "xai-grok-cli"))
-        .and(body_partial_json(json!({"model": "grok-build", "stream": true})))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
-        .mount(&h.upstream)
-        .await;
-    let key = h.key(policy("p")).await;
-    let body = json!({"model": "grok-build", "messages": [{"role": "user", "content": "hi"}]});
-    let (status, out) = h.call("POST", "/v1/chat/completions", Some(&key), Some(body)).await;
-    assert_eq!(status, 200, "{out}");
-    assert_eq!(out["choices"][0]["message"]["content"], "from grok", "{out}");
-}
-
-#[tokio::test]
 async fn messages_accept_x_api_key() {
     let h = harness().await;
     let key = h.key(policy("cc")).await;
-    let (status, v) = h.call_with("POST", "/v1/messages", &[("x-api-key", &key)], Some(json!({"model": "claude-opus-5"}))).await;
+    let (status, v) = h.call_with("POST", "/claude/v1/messages", &[("x-api-key", &key)], Some(json!({"model": "claude-opus-5"}))).await;
     // Authenticated, but no Claude accounts yet: Anthropic-shaped 503.
     assert_eq!(status, 503);
     assert_eq!(v["type"], "error");
@@ -1057,7 +794,7 @@ async fn policy_limits_answer_429_in_the_endpoint_shape() {
     let limits = Limits { requests_per_minute: Some(2), tokens_per_day: Some(1_000), ..Default::default() };
     let key = h.key(Policy { limits, ..policy("lim") }).await;
     let chat = || json!({"model": "llama/qwen3", "messages": []});
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(chat())).await.0, 200);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(chat())).await.0, 200);
 
     // Keys list: the key's consumption, its policy's limits, and the consumption they check.
     let (_, keys) = h.call("GET", "/admin/keys", Some(&h.admin), None).await;
@@ -1080,7 +817,7 @@ async fn policy_limits_answer_429_in_the_endpoint_shape() {
         let req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_default()).unwrap();
         router(h.state.clone()).oneshot(req)
     };
-    let resp = raw("/v1/chat/completions", Some(chat())).await.unwrap();
+    let resp = raw("/llama/v1/chat/completions", Some(chat())).await.unwrap();
     assert_eq!(resp.status(), 429);
     let retry: i64 = resp.headers()["retry-after"].to_str().unwrap().parse().unwrap();
     assert!((1..=60).contains(&retry), "{retry}");
@@ -1088,7 +825,7 @@ async fn policy_limits_answer_429_in_the_endpoint_shape() {
     assert_eq!(body["error"]["type"], "rate_limit_error");
     assert!(body["error"]["message"].as_str().unwrap().contains("requests_per_minute of 2 for this key"));
     // Messages clients get Anthropic's error shape.
-    let (status, body) = h.call("POST", "/v1/messages", Some(&key), Some(json!({"model": "llama/qwen3", "messages": []}))).await;
+    let (status, body) = h.call("POST", "/llama/v1/messages", Some(&key), Some(json!({"model": "llama/qwen3", "messages": []}))).await;
     assert_eq!(status, 429, "{body}");
     assert_eq!((body["type"].as_str(), body["error"]["type"].as_str()), (Some("error"), Some("rate_limit_error")));
     let resp = raw("/llama/v1/props", None).await.unwrap();
@@ -1100,7 +837,7 @@ async fn policy_limits_answer_429_in_the_endpoint_shape() {
     let body: Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(body["type"], "error", "Anthropic shape on Messages: {body}");
     // Refused requests are not counted, whether by a limit or by the policy.
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(json!({"model": "nope"}))).await.0, 404);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(json!({"model": "gpt-6-codex"}))).await.0, 404);
     assert_eq!(h.state.limiter.consumption("lim/client", now()).requests_per_minute, 2);
 
     // Limits are validated on save.
@@ -1112,7 +849,7 @@ async fn policy_limits_answer_429_in_the_endpoint_shape() {
 }
 
 #[tokio::test]
-async fn provider_limits_skip_to_the_next_alias_target() {
+async fn provider_limits_hold_on_that_provider_alone() {
     let h = harness().await;
     Mock::given(method("POST"))
         .and(path("/llama/v1/chat/completions"))
@@ -1124,15 +861,13 @@ async fn provider_limits_skip_to_the_next_alias_target() {
         .await;
     let mut limits = Limits::default();
     limits.providers.insert("llama".into(), crate::limits::Allowance { requests_per_minute: Some(1), ..Default::default() });
-    let mut p = Policy { limits, ..policy("prov") };
-    p.aliases.insert("fast".into(), crate::policy::AliasTargets::Many(vec!["llama/qwen3".into(), "codex/gpt-6-codex".into()]));
-    let key = h.key(p).await;
+    let key = h.key(Policy { limits, ..policy("prov") }).await;
     let chat = |model: &str| json!({"model": model, "messages": []});
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(chat("fast"))).await.0, 200);
-    // llama is at its limit: the alias goes on to codex, which has no accounts here.
-    let (status, body) = h.call("POST", "/v1/chat/completions", Some(&key), Some(chat("fast"))).await;
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(chat("llama/qwen3"))).await.0, 200);
+    // Codex has no limit of its own, and no accounts here.
+    let (status, body) = h.call("POST", "/codex/v1/responses", Some(&key), Some(json!({"model": "gpt-6-codex", "input": "x"}))).await;
     assert_eq!(status, 503, "{body}");
-    let (status, body) = h.call("POST", "/v1/chat/completions", Some(&key), Some(chat("llama/qwen3"))).await;
+    let (status, body) = h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(chat("llama/qwen3"))).await;
     assert_eq!(status, 429, "{body}");
     assert!(body["error"]["message"].as_str().unwrap().contains("on provider \"llama\""), "{body}");
     // A request counts once in total; one that reaches no account and the
@@ -1167,16 +902,14 @@ async fn chat_streams_report_usage_for_token_limits() {
         .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
         .mount(&h.upstream)
         .await;
-    let limits = Limits { tokens_per_day: Some(13), ..Default::default() };
+    let limits = Limits { tokens_per_day: Some(12), ..Default::default() };
     let key = h.key(Policy { limits, ..policy("st") }).await;
     let omitted = json!({"model": "llama/qwen3", "messages": [], "stream": true});
     let refused = json!({"model": "llama/qwen3", "messages": [], "stream": true, "stream_options": {"include_usage": false}});
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(omitted.clone())).await.0, 200);
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(refused.clone())).await.0, 200);
-    // The provider's own path asks too.
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(omitted.clone())).await.0, 200);
     assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(refused)).await.0, 200);
-    assert_eq!(h.state.limiter.consumption("st/client", now()).tokens_per_day, 18);
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(omitted)).await.0, 429);
+    assert_eq!(h.state.limiter.consumption("st/client", now()).tokens_per_day, 12);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(omitted)).await.0, 429);
 }
 
 #[tokio::test]
@@ -1279,10 +1012,9 @@ async fn management_only_policy_saves_reloads_and_cannot_cross_authorization_bou
     assert_eq!(saved, loaded);
     assert_eq!(h.call("GET", "/v0/management/auth-files", Some(key), None).await.0, 200);
     for (method, route, body) in [
-        ("GET", "/v1/models", None),
-        ("POST", "/v1/chat/completions", Some(json!({"model": "llama/qwen3", "messages": []}))),
-        ("POST", "/v1/messages", Some(json!({"model": "claude/claude-opus-5", "messages": []}))),
-        ("POST", "/v1/responses", Some(json!({"model": "codex/gpt-6-codex", "input": "hi"}))),
+        ("GET", "/llama/v1/models", None),
+        ("POST", "/claude/v1/messages", Some(json!({"model": "claude/claude-opus-5", "messages": []}))),
+        ("POST", "/codex/v1/responses", Some(json!({"model": "codex/gpt-6-codex", "input": "hi"}))),
         ("POST", "/llama/v1/chat/completions", Some(json!({"model": "qwen3", "messages": []}))),
         ("POST", "/mcp", Some(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))),
         ("GET", "/admin/keys", None),
@@ -1411,12 +1143,19 @@ async fn admin_policies_keys_and_accounts() {
     // Policies: validation, view, deletion guard.
     let bad = json!({"name": "dev", "providers": ["nope"]});
     assert_eq!(h.call("PUT", "/admin/policies/dev", Some(&h.admin), Some(bad)).await.0, 400);
-    let dev = json!({"name": "dev", "providers": ["claude", "opencode-go"], "aliases": {"haiku-go": "opencode-go/claude-haiku-5-5"}});
+    let dev = json!({"name": "dev", "providers": ["claude", "opencode-go"], "renames": {"opencode-go/claude-haiku-5-5": "haiku-go"}});
     let (status, body) = h.call("PUT", "/admin/policies/dev", Some(&h.admin), Some(dev)).await;
     assert_eq!(status, 200, "{body}");
     let (_, view) = h.call("GET", "/admin/policies/dev/view", Some(&h.admin), None).await;
-    let names: Vec<&str> = view["models"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["claude-haiku-5-5", "claude-opus-5", "haiku-go", "kimi-k3"]);
+    let names = |view: &Value| -> Vec<String> {
+        view["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| format!("{} {}", m["provider"].as_str().unwrap(), m["name"].as_str().unwrap()))
+            .collect()
+    };
+    assert_eq!(names(&view), ["claude claude-haiku-5-5", "claude claude-opus-5", "opencode-go haiku-go", "opencode-go kimi-k3"]);
 
     // The preview lists denied models too, with the name each one is served under.
     let draft = json!({
@@ -1433,8 +1172,7 @@ async fn admin_policies_keys_and_accounts() {
         json!({"provider": "opencode-go", "model": "kimi-k3", "allowed": false, "rule": "opencode-go/kimi-k3", "name": null})
     );
     assert_eq!(row("claude", "claude-opus-5")["name"], "opus");
-    let names: Vec<&str> = view["models"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["claude-haiku-5-5", "opus"]);
+    assert_eq!(names(&view), ["claude claude-haiku-5-5", "claude opus", "opencode-go claude-haiku-5-5"]);
 
     // Keys: issued into the vault, never returned.
     let (status, issued) =
@@ -1690,7 +1428,7 @@ async fn ui_sign_in_with_oidc_gives_an_admin_session() {
     assert_eq!(h.call_with("GET", "/admin/keys", &[("cookie", &cookie), ("x-csrf-token", "nope")], None).await.0, 401);
     let signed_in = [("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
     assert_eq!(h.call_with("GET", "/admin/keys", &signed_in, None).await.0, 200);
-    assert_eq!(h.call_with("GET", "/v1/models", &signed_in, None).await.0, 401);
+    assert_eq!(h.call_with("GET", "/llama/v1/models", &signed_in, None).await.0, 401);
 
     // A callback completes once.
     assert_eq!(h.callback(&state, &pending).await, ("/?signin=expired".into(), None));
@@ -1757,20 +1495,25 @@ async fn upgrading_keeps_the_keys_of_old_policies_working() {
     // As a version before 0.4.0 stored it.
     let record = json!({
         "name": "old", "providers": ["claude", "llama"], "allow_models": ["qwen3", "claude-*"], "deny_models": ["claude-opus-*"], "scopes": ["proxy"],
+        "precedence": ["llama"], "winners": {"qwen3": "llama"}, "aliases": {"small": ["llama/qwen3", "claude/claude-haiku-5-5"]},
+        "renames": {"claude/claude-haiku-5-5": "claude-haiku-5-5"},
     });
     h.state.secrets.put("policies/old", record.as_object().unwrap().clone()).await.unwrap();
     h.state.keys.reload().await.unwrap();
 
-    let (status, models) = h.call("GET", "/v1/models", Some(&key), None).await;
-    assert_eq!(status, 200, "{models}");
-    let mut names: Vec<&str> = models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
-    names.sort();
-    assert_eq!(names, vec!["claude-haiku-5-5", "qwen3"]);
+    for (uri, name) in [("/claude/v1/models", "claude-haiku-5-5"), ("/llama/v1/models", "small")] {
+        let (status, models) = h.call("GET", uri, Some(&key), None).await;
+        assert_eq!(status, 200, "{models}");
+        let names: Vec<&str> = models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(names, [name]);
+    }
 
     let (_, stored) = h.call("GET", "/admin/policies/old", Some(&h.admin), None).await;
     assert_eq!(stored["rules"], json!([{"deny": "claude-opus-*"}, {"allow": "qwen3"}, {"allow": "claude-*"}]));
     assert_eq!(stored["accounts"], json!({"claude": ["*"]}));
     assert_eq!(stored["deny_other_models"], true);
+    assert_eq!(stored["renames"], json!({"claude/claude-haiku-5-5": "claude-haiku-5-5", "llama/qwen3": "small"}));
+    assert!(["precedence", "winners", "aliases"].iter().all(|f| stored.get(*f).is_none()), "{stored}");
 }
 
 #[tokio::test]
@@ -1782,7 +1525,7 @@ async fn a_policy_that_does_not_load_is_visible_to_the_operator() {
     h.state.keys.reload().await.unwrap();
 
     // The client's answer does not change.
-    let (status, body) = h.call("GET", "/v1/models", Some(&key), None).await;
+    let (status, body) = h.call("GET", "/llama/v1/models", Some(&key), None).await;
     assert_eq!(status, 401, "{body}");
     assert!(!body.to_string().contains("providerz"), "{body}");
 
@@ -1804,7 +1547,7 @@ async fn a_policy_that_does_not_load_is_visible_to_the_operator() {
     // Saving a valid version repairs it through the same API.
     let (status, body) = h.call("PUT", "/admin/policies/broken", Some(&h.admin), Some(json!({"name": "broken", "providers": ["*"]}))).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(h.call("GET", "/v1/models", Some(&key), None).await.0, 200);
+    assert_eq!(h.call("GET", "/llama/v1/models", Some(&key), None).await.0, 200);
     let (_, s) = h.call("GET", "/admin/status", Some(&h.admin), None).await;
     assert_eq!(s["unloaded_policies"], json!([]));
 }
@@ -1830,15 +1573,13 @@ async fn ui_admin_endpoints() {
     let (_, routes) = h.call("GET", "/admin/catalog/routes", Some(&h.admin), None).await;
     let codex = routes.as_array().unwrap().iter().find(|r| r["model"] == "gpt-6-codex").unwrap();
     assert_eq!(codex["endpoints"], json!(["/v1/responses"]));
-    assert_eq!(codex["translated_endpoints"], json!(["/v1/messages", "/v1/chat/completions"]));
 
-    // Preview an unsaved policy: the resolved names, and who wins shared names.
-    let draft = json!({"name": "", "providers": ["claude", "opencode-go"], "winners": {"claude-haiku-5-5": "opencode-go"}});
+    // Preview an unsaved policy: each provider's names.
+    let draft = json!({"name": "", "providers": ["claude", "opencode-go"], "renames": {"opencode-go/claude-haiku-5-5": "haiku"}});
     let (status, view) = h.call("POST", "/admin/policy-preview", Some(&h.admin), Some(draft)).await;
     assert_eq!(status, 200, "{view}");
-    let haiku = view["models"].as_array().unwrap().iter().find(|m| m["name"] == "claude-haiku-5-5").unwrap();
-    assert_eq!(haiku["targets"], json!(["opencode-go/claude-haiku-5-5"]));
-    assert_eq!(view["shared"], json!([{"model": "claude-haiku-5-5", "providers": ["claude", "opencode-go"], "winner": "opencode-go"}]));
+    let haiku = view["models"].as_array().unwrap().iter().find(|m| m["name"] == "haiku").unwrap();
+    assert_eq!(*haiku, json!({"provider": "opencode-go", "name": "haiku", "model": "claude-haiku-5-5", "endpoints": ["/v1/messages"]}));
     let (status, err) = h.call("POST", "/admin/policy-preview", Some(&h.admin), Some(json!({"name": "x", "providers": ["nope"]}))).await;
     assert_eq!(status, 400);
     assert!(err["error"]["message"].as_str().unwrap().contains("unknown provider"));
@@ -3062,7 +2803,7 @@ mod mcp_gateway {
 }
 
 #[tokio::test]
-async fn opencode_sessions_reach_upstream_on_native_translated_and_passthrough_routes() {
+async fn opencode_sessions_reach_upstream() {
     let h = harness().await;
     h.account(Credential { provider: SubProvider::OpencodeGo, api_key: Some("test-key".into()), ..Default::default() }).await;
     let key = h.key(policy("session-test")).await;
@@ -3073,7 +2814,7 @@ async fn opencode_sessions_reach_upstream_on_native_translated_and_passthrough_r
         )
         .mount(&h.upstream)
         .await;
-    for route in ["/v1/chat/completions", "/v1/messages", "/opencode-go/v1/chat/completions"] {
+    for route in ["/opencode-go/v1/chat/completions", "/opencode-go/v1/messages"] {
         for source in [None, Some("x-opencode-session"), Some("x-claude-code-session-id"), Some("session_id")] {
             let auth = format!("Bearer {key}");
             let mut headers = vec![("authorization", auth.as_str()), ("user-agent", "sample-client/1.0")];
@@ -3095,7 +2836,7 @@ async fn opencode_sessions_reach_upstream_on_native_translated_and_passthrough_r
         }
     }
     let requests = h.upstream.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 12);
+    assert_eq!(requests.len(), 8);
     let derived = requests[0].headers["x-opencode-session"].to_str().unwrap();
     assert!(derived.starts_with("xolotl-"));
     for (i, req) in requests.iter().enumerate() {
@@ -3541,8 +3282,8 @@ async fn a_request_no_account_admits_counts_nowhere() {
     limits.accounts.insert(id.clone(), one);
     let key = h.key(Policy { limits, ..policy("acct") }).await;
     let responses = json!({"model": "gpt-6-codex", "input": []});
-    assert_eq!(h.call("POST", "/v1/responses", Some(&key), Some(responses.clone())).await.0, 200);
-    let (status, body) = h.call("POST", "/v1/responses", Some(&key), Some(responses.clone())).await;
+    assert_eq!(h.call("POST", "/codex/v1/responses", Some(&key), Some(responses.clone())).await.0, 200);
+    let (status, body) = h.call("POST", "/codex/v1/responses", Some(&key), Some(responses.clone())).await;
     assert_eq!(status, 429, "the only account is at its limit: {body}");
     // The opencode-go passthrough reaches no account either.
     assert_eq!(h.call("GET", "/opencode-go/v1/usage", Some(&key), None).await.0, 503);
@@ -3558,9 +3299,9 @@ async fn a_request_no_account_admits_counts_nowhere() {
     assert_eq!((c.requests_per_day, p.requests_per_day), (1, 1), "replayed");
     // So another provider still has the rest of the daily allowance.
     let chat = json!({"model": "llama/qwen3", "messages": []});
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(chat.clone())).await.0, 200);
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(chat.clone())).await.0, 200);
-    assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(chat)).await.0, 429);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(chat.clone())).await.0, 200);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(chat.clone())).await.0, 200);
+    assert_eq!(h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(chat)).await.0, 429);
 }
 
 #[tokio::test]
@@ -3597,7 +3338,7 @@ async fn metadata_cache_retains_last_good_and_survives_restart() {
 }
 
 #[tokio::test]
-async fn metadata_discovery_hints_respect_all_alias_targets_and_policy() {
+async fn metadata_discovery_hints() {
     let h = harness_with(|c| {
         for (name, limit) in [("llama/qwen3", 1000000), ("codex/gpt-6-codex", 999999), ("claude/claude-opus-5", 200000)] {
             c.catalog.metadata.insert(
@@ -3614,18 +3355,15 @@ async fn metadata_discovery_hints_respect_all_alias_targets_and_policy() {
         }
     })
     .await;
-    let mut p = policy("sample");
-    p.aliases.insert("sample-mixed".into(), AliasTargets::Many(vec!["llama/qwen3".into(), "codex/gpt-6-codex".into()]));
-    let key = h.key(p).await;
-    let (_, list) =
-        h.call_with("GET", "/v1/models", &[("authorization", &format!("Bearer {key}")), ("anthropic-version", "2023-06-01")], None).await;
-    let data = list["data"].as_array().unwrap();
-    assert!(data.iter().any(|m| m["id"] == "qwen3[1m]"));
-    assert!(data.iter().any(|m| m["id"] == "gpt-6-codex"));
-    assert!(data.iter().any(|m| m["id"] == "sample-mixed"));
-    assert!(!data.iter().any(|m| m["id"] == "sample-mixed[1m]"));
-    assert!(data.iter().all(|m| m["description"].is_string()));
-    let (_, openai) = h.call("GET", "/v1/models", Some(&key), None).await;
+    let key = h.key(policy("sample")).await;
+    let auth = format!("Bearer {key}");
+    let claude_code = [("authorization", auth.as_str()), ("anthropic-version", "2023-06-01")];
+    for (provider, id) in [("llama", "qwen3[1m]"), ("codex", "gpt-6-codex"), ("claude", "claude-opus-5")] {
+        let (_, list) = h.call_with("GET", &format!("/{provider}/v1/models"), &claude_code, None).await;
+        let row = list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap_or_else(|| panic!("{id}: {list}"));
+        assert!(row["description"].is_string());
+    }
+    let (_, openai) = h.call("GET", "/llama/v1/models", Some(&key), None).await;
     assert!(openai["data"].as_array().unwrap().iter().all(|m| !m["id"].as_str().unwrap().ends_with("[1m]")));
     let (_, rows) = h.call("GET", "/admin/catalog/routes", Some(&h.admin), None).await;
     let r = rows.as_array().unwrap().iter().find(|r| r["model"] == "qwen3").unwrap();
@@ -3650,11 +3388,13 @@ async fn metadata_suffix_routes_and_counts_as_one_model_and_denials_hold() {
     })
     .await;
     Mock::given(method("POST"))
-        .and(path("/llama/v1/chat/completions"))
+        .and(path("/llama/v1/messages"))
         .and(body_partial_json(json!({"model":"qwen3"})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}),
-        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"type":"message","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}),
+            ),
+        )
         .expect(2)
         .mount(&h.upstream)
         .await;
@@ -3663,7 +3403,7 @@ async fn metadata_suffix_routes_and_counts_as_one_model_and_denials_hold() {
         assert_eq!(
             h.call(
                 "POST",
-                "/v1/messages",
+                "/llama/v1/messages",
                 Some(&key),
                 Some(json!({"model":model,"max_tokens":10,"messages":[{"role":"user","content":"hello"}]}))
             )
@@ -3675,7 +3415,10 @@ async fn metadata_suffix_routes_and_counts_as_one_model_and_denials_hold() {
     let mut denied = policy("denied");
     denied.models.insert("llama/qwen3".into(), false);
     let denied_key = h.key(denied).await;
-    assert_eq!(h.call("POST", "/v1/messages", Some(&denied_key), Some(json!({"model":"llama/qwen3[1m]","messages":[]}))).await.0, 404);
+    assert_eq!(
+        h.call("POST", "/llama/v1/messages", Some(&denied_key), Some(json!({"model":"llama/qwen3[1m]","messages":[]}))).await.0,
+        403
+    );
     // Join the existing accounting producers through observable read-back (bounded test-only wait).
     let rows = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -3695,25 +3438,10 @@ async fn metadata_suffix_routes_and_counts_as_one_model_and_denials_hold() {
 }
 
 #[tokio::test]
-async fn translated_count_is_authenticated_estimated_and_has_no_upstream_charge() {
-    let h = harness().await;
-    let key = h.key(policy("sample")).await;
-    let body = json!({"model":"llama/qwen3[1m]","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"sample","input_schema":{"type":"object"}}]});
-    assert_eq!(h.call("POST", "/v1/messages/count_tokens", None, Some(body.clone())).await.0, 401);
-    let (status, count) = h.call("POST", "/v1/messages/count_tokens", Some(&key), Some(body.clone())).await;
-    assert_eq!(status, 200);
-    assert_eq!(count["estimated"], true);
-    assert_eq!(count["input_tokens"], crate::metadata::estimate_tokens(&body));
-    assert!(h.upstream.received_requests().await.unwrap().is_empty());
-    assert!(h.state.db.usage_summary("model", 0, &Default::default()).await.unwrap().is_empty());
-    assert_eq!(h.call("POST", "/v1/messages/count_tokens", Some(&key), Some(json!({"model":"llama/qwen3","messages":"bad"}))).await.0, 400);
-}
-
-#[tokio::test]
-async fn codex_catalog_auth_policy_aliases_and_native_fields() {
+async fn codex_catalog_auth_policy_renames_and_native_fields() {
     let h = harness_with(|c| {
         c.catalog.metadata.insert(
-            "llama/qwen3".into(),
+            "codex/gpt-6-mini".into(),
             crate::metadata::Override {
                 values: crate::metadata::Metadata { max_input_tokens: Some(128000), max_output_tokens: Some(8000), ..Default::default() },
                 tools: Some(true),
@@ -3725,15 +3453,13 @@ async fn codex_catalog_auth_policy_aliases_and_native_fields() {
     })
     .await;
     h.codex_account().await;
-    Mock::given(method("GET")).and(path("/backend-api/codex/models")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":[{"slug":"gpt-6-codex","supported_in_api":true,"visibility":"list","context_window":400000,"max_context_window":1000000,"display_name":"Native label","description":"Native description","base_instructions":"native instructions","supported_reasoning_levels":[{"effort":"high","description":"Native high"}]}]}))).mount(&h.upstream).await;
+    Mock::given(method("GET")).and(path("/backend-api/codex/models")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":[{"slug":"gpt-6-codex","supported_in_api":true,"visibility":"list","context_window":400000,"max_context_window":1000000,"display_name":"Native label","description":"Native description","base_instructions":"native instructions","supported_reasoning_levels":[{"effort":"high","description":"Native high"}]},{"slug":"gpt-6-mini"}]}))).mount(&h.upstream).await;
     h.state.catalog.refresh_providers(&h.state.subs, &h.state.gateway, &["codex".to_string()].into_iter().collect()).await;
     let mut p = policy("sample");
-    p.providers = vec!["llama".into(), "codex".into()];
-    p.accounts.retain(|provider, _| provider == "codex");
-    p.aliases.insert("sample-alias".into(), AliasTargets::One("llama/qwen3".into()));
+    p.renames.insert("codex/gpt-6-mini".into(), "sample-alias".into());
     let key = h.key(p).await;
-    assert_eq!(h.call("GET", "/backend-api/codex/models", None, None).await.0, 401);
-    let (status, list) = h.call("GET", "/backend-api/codex/models?client_version=0.0.0", Some(&key), None).await;
+    assert_eq!(h.call("GET", "/codex/backend-api/codex/models", None, None).await.0, 401);
+    let (status, list) = h.call("GET", "/codex/backend-api/codex/models?client_version=0.0.0", Some(&key), None).await;
     assert_eq!(status, 200);
     let rows = list["models"].as_array().unwrap();
     let alias = rows.iter().find(|m| m["slug"] == "sample-alias").unwrap();
@@ -3753,57 +3479,29 @@ async fn codex_catalog_auth_policy_aliases_and_native_fields() {
     let mut denied = policy("denied");
     denied.deny_other_models = true;
     let denied_key = h.key(denied).await;
-    assert_eq!(h.call("GET", "/backend-api/codex/models", Some(&denied_key), None).await.1["models"], json!([]));
-    assert_eq!(h.call_with("GET", "/backend-api/codex/models", &[("cookie", "session=sample")], None).await.0, 401);
+    assert_eq!(h.call("GET", "/codex/backend-api/codex/models", Some(&denied_key), None).await.1["models"], json!([]));
+    assert_eq!(h.call_with("GET", "/codex/backend-api/codex/models", &[("cookie", "session=sample")], None).await.0, 401);
 }
 
 #[tokio::test]
-async fn translated_and_native_context_errors_use_anthropic_compaction_message() {
-    for native in [false, true] {
-        let h = harness_with(|c| {
-            if native {
-                c.catalog.wires.insert("llama".into(), vec![Wire::Messages]);
-            }
-        })
-        .await;
-        let key = h.key(policy("sample")).await;
-        Mock::given(method("POST"))
-            .and(path(if native { "/llama/v1/messages" } else { "/llama/v1/chat/completions" }))
-            .respond_with(ResponseTemplate::new(400).set_body_json(
+async fn context_errors_use_anthropic_compaction_message() {
+    let h = harness().await;
+    let key = h.key(policy("sample")).await;
+    Mock::given(method("POST"))
+        .and(path("/llama/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(
                 json!({"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"request rejected"}}),
-            ))
-            .mount(&h.upstream)
-            .await;
-        let (status, error) =
-            h.call("POST", "/v1/messages", Some(&key), Some(json!({"model":"llama/qwen3","messages":[],"max_tokens":10}))).await;
-        assert_eq!(status, 400);
-        assert_eq!(error["type"], "error");
-        assert_eq!(error["error"]["type"], "invalid_request_error");
-        assert_eq!(error["error"]["message"], "prompt is too long");
-    }
-}
-
-#[tokio::test]
-async fn codex_catalog_uses_reachable_alias_targets() {
-    let h = harness_with(|c| {
-        c.catalog.metadata.insert(
-            "llama/qwen3".into(),
-            crate::metadata::Override {
-                values: crate::metadata::Metadata { max_input_tokens: Some(128000), ..Default::default() },
-                tools: Some(true),
-                ..Default::default()
-            },
-        );
-    })
-    .await;
-    let mut p = policy("sample");
-    p.aliases.insert("sample-fallback".into(), AliasTargets::Many(vec!["claude/claude-opus-5".into(), "llama/qwen3".into()]));
-    let key = h.key(p).await;
-    let (status, list) = h.call("GET", "/backend-api/codex/models", Some(&key), None).await;
-    assert_eq!(status, 200);
-    let alias = list["models"].as_array().unwrap().iter().find(|m| m["slug"] == "sample-fallback").unwrap();
-    assert_eq!(alias["context_window"], 128000);
-    assert_eq!(alias["shell_type"], "unified_exec");
+            ),
+        )
+        .mount(&h.upstream)
+        .await;
+    let (status, error) =
+        h.call("POST", "/llama/v1/messages", Some(&key), Some(json!({"model":"qwen3","messages":[],"max_tokens":10}))).await;
+    assert_eq!(status, 400);
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["message"], "prompt is too long");
 }
 
 #[tokio::test]
@@ -3820,7 +3518,6 @@ async fn session_exchanges_are_exported_to_clickhouse() {
     )
     .unwrap();
     h.state.export = Some(export.clone());
-    // A Messages client on a Chat-only provider: the request is translated and streamed back.
     let sse = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi \"}}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -3835,11 +3532,13 @@ async fn session_exchanges_are_exported_to_clickhouse() {
     let key = h.key(Policy { name: "local".into(), providers: vec!["llama".into()], ..Default::default() }).await;
     let auth = format!("Bearer {key}");
     let body = json!({"model": "llama/qwen3", "max_tokens": 64, "stream": true, "messages": [{"role": "user", "content": "hello"}]});
-    let (status, _) =
-        h.call_with("POST", "/v1/messages", &[("authorization", &auth), ("x-claude-code-session-id", "s-1")], Some(body)).await;
+    let (status, _) = h
+        .call_with("POST", "/llama/v1/chat/completions", &[("authorization", &auth), ("x-claude-code-session-id", "s-1")], Some(body))
+        .await;
     assert_eq!(status, 200);
     // Not a session: an operator's request has no client key.
-    let (status, _) = h.call("POST", "/v1/chat/completions", Some(&h.admin), Some(json!({"model": "llama/qwen3", "messages": []}))).await;
+    let (status, _) =
+        h.call("POST", "/llama/v1/chat/completions", Some(&h.admin), Some(json!({"model": "llama/qwen3", "messages": []}))).await;
     assert_eq!(status, 200);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     export.shutdown().await;
@@ -3851,7 +3550,7 @@ async fn session_exchanges_are_exported_to_clickhouse() {
         sqlx::query_as("SELECT session_key FROM request_log WHERE session_key IS NOT NULL").fetch_one(&h.state.db.pool).await.unwrap();
     assert_eq!(row["session_key"], logged);
     assert_eq!(row["session_source"], "claude-code");
-    assert_eq!(row["client_endpoint"], "/v1/messages");
+    assert_eq!(row["client_endpoint"], "/v1/chat/completions");
     assert_eq!(row["endpoint"], "/v1/chat/completions");
     assert_eq!(row["provider"], "llama");
     assert_eq!(row["account_kind"], "openai-compatible");
@@ -3909,10 +3608,10 @@ async fn every_account_kind_is_exported_with_or_without_a_session() {
 
     // A pool account, in a session.
     let body = json!({"model": "gpt-6-codex", "stream": true, "instructions": "sys", "input": "hi"});
-    assert_eq!(h.call_with("POST", "/v1/responses", &headers, Some(body)).await.0, 200);
+    assert_eq!(h.call_with("POST", "/codex/v1/responses", &headers, Some(body)).await.0, 200);
     // A provider account, on an endpoint with no session.
     let body = json!({"model": "llama/qwen3", "input": "a sample"});
-    assert_eq!(h.call_with("POST", "/v1/embeddings", &headers, Some(body)).await.0, 200);
+    assert_eq!(h.call_with("POST", "/llama/v1/embeddings", &headers, Some(body)).await.0, 200);
     // A passthrough whose response is audio.
     let body = json!({"model": "qwen3", "input": "a sample"});
     assert_eq!(h.call_with("POST", "/llama/v1/audio/speech", &headers, Some(body)).await.0, 200);
@@ -3990,7 +3689,10 @@ async fn unreachable_nats_does_not_block_proxy_or_admin() {
         let key = h.key(Policy { name: "local".into(), providers: vec!["llama".into()], ..Default::default() }).await;
         let requests = async {
             assert_eq!(h.call("GET", "/admin/keys", Some(&h.admin), None).await.0, 200);
-            assert_eq!(h.call("POST", "/v1/chat/completions", Some(&key), Some(json!({"model": "qwen3", "messages": []}))).await.0, 200);
+            assert_eq!(
+                h.call("POST", "/llama/v1/chat/completions", Some(&key), Some(json!({"model": "qwen3", "messages": []}))).await.0,
+                200
+            );
         };
         tokio::time::timeout(Duration::from_secs(2), requests).await.expect("requests remain available");
         tokio::time::timeout(Duration::from_secs(2), async {

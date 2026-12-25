@@ -144,21 +144,19 @@ The **Policies** screen shows the models of a policy in two modes.
   rule** add a row at the top; its switch makes it an allow or a deny rule,
   and the arrows move it. The first rule that matches a model decides. Below
   the rules, **Every other model** sets what happens to a model no rule
-  matches and no switch sets. **Alias** adds an alias with a name, a target
-  you search for, and fallbacks tried in order.
+  matches and no switch sets.
 - **Effective models:** every model of the allowed providers as the policy
   decides it. Turn each model on or off, or every shown model at once, and
   rename it inline. A model a rule decides is greyed out, keeps its own
   switch, and names the rule; **Allow anyway** or **Deny anyway** adds an
   override, a rule for that model at the top, with a switch in its own colour.
-  The row shows which provider wins a name that several providers serve, and
-  the state of the accounts the policy uses. Filter by provider, sort, and
+  The row shows the state of the accounts the policy uses, and which model took
+  its name if a rename did. Filter by provider, sort, and
   show or hide denied models.
-- **Precedence:** set the order of the providers for shared names. See
-[Policies and client keys](policies-and-keys.md).
+See [Policies and client keys](policies-and-keys.md).
 
-The **Resolved routes** section lists every exposed model name, ordered targets,
-and native and translated endpoints. Below it, **Subscription accounts** shows
+The **Resolved models** section lists every model name on each provider's path,
+the provider's own name, and the endpoints that serve it. Below it, **Subscription accounts** shows
 allowed account IDs or an explicit empty pool. Failed account reads have a retry.
 Save warnings remain visible above the editor. Stored policies that did not load
 can be deleted beside their error after confirmation, once they have no keys.
@@ -192,8 +190,7 @@ is against its model's context window, its peak, its turns, its share of prompt
 tokens read from cache, and its [context lock](accounts.md#context-lock) with any
 failures and breaks. **Tools called** lists each tool a key called and how
 often, so you can remove unused tools from its policy by hand. Both follow the
-client filter. Tool names are as the upstream sent them: a name that xolotl
-shortened for a translated request stays shortened.
+client filter. Tool names are as the upstream sent them.
 
 ## Models
 

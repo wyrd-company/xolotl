@@ -81,14 +81,6 @@ impl SseParser {
     }
 }
 
-/// One event in wire form.
-pub fn frame(event: Option<&str>, data: &Value) -> String {
-    match event {
-        Some(e) => format!("event: {e}\ndata: {data}\n\n"),
-        None => format!("data: {data}\n\n"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -75,11 +75,11 @@ components:
       type: object
       required: [model, messages]
       additionalProperties: true
-      description: OpenAI Chat Completions request body for `POST /v1/chat/completions`.
+      description: OpenAI Chat Completions request body.
       properties:
         model:
           type: string
-          description: Model name or alias exposed by the caller's policy.
+          description: Model name exposed by the caller's policy.
         messages:
           type: array
           items:
@@ -87,37 +87,6 @@ components:
             additionalProperties: true
         stream:
           type: boolean
-    EmbeddingsRequest:
-      type: object
-      required: [model, input]
-      additionalProperties: true
-      description: OpenAI Embeddings request body for `POST /v1/embeddings`.
-      properties:
-        model:
-          type: string
-          description: Embedding model name or alias exposed by the caller's policy.
-        input:
-          description: Input string or array of strings/tokens to embed.
-    OpenAiCompatRequest:
-      type: object
-      required: [model]
-      additionalProperties: true
-      description: Unified OpenAI-compatible request body routed by `model` (uses `messages` for `/v1/chat/completions`, `input` for `/v1/embeddings`, or other endpoint-specific fields).
-      properties:
-        model:
-          type: string
-          description: Model name or alias exposed by the caller's policy.
-        messages:
-          type: array
-          items:
-            type: object
-            additionalProperties: true
-          description: Conversation messages (required by `/v1/chat/completions`).
-        input:
-          description: Input string or array (required by `/v1/embeddings`).
-        stream:
-          type: boolean
-          description: Stream server-sent events when supported by the endpoint.
     AnthropicMessageRequest:
       type: object
       required: [model, max_tokens, messages]
@@ -139,9 +108,6 @@ components:
       properties:
         input_tokens:
           type: integer
-        estimated:
-          type: boolean
-          description: Present and `true` when computed locally for a translated target.
     ResponsesRequest:
       type: object
       required: [model]
@@ -282,17 +248,6 @@ components:
             type: boolean
         deny_other_models:
           type: boolean
-        precedence:
-          type: array
-          items:
-            type: string
-        winners:
-          type: object
-          additionalProperties:
-            type: string
-        aliases:
-          type: object
-          additionalProperties: true
         renames:
           type: object
           additionalProperties:
@@ -331,9 +286,23 @@ components:
       properties:
         models:
           type: array
+          description: The model names on the path of each provider the policy allows.
           items:
             type: object
-            additionalProperties: true
+            required: [provider, name, model, endpoints]
+            properties:
+              provider:
+                type: string
+              name:
+                type: string
+                description: The name keys see, a rename or the provider's own.
+              model:
+                type: string
+                description: The provider's own name for the model.
+              endpoints:
+                type: array
+                items:
+                  type: string
         accounts:
           type: [object, 'null']
           additionalProperties: true
@@ -584,9 +553,9 @@ tags:
   - name: Health
     description: Unauthenticated liveness and readiness probes.
   - name: LLM Proxy
-    description: Model listing, inference, token counting, and compaction endpoints authenticated with a `proxy`-scoped client key.
+    description: Inference, token counting, and compaction on a provider's path, `/<provider>/v1/...`, authenticated with a `proxy`-scoped client key.
   - name: Provider Paths
-    description: Each provider's own path, `/<provider>/...`, authenticated with a `proxy`-scoped client key. Requests reach that provider and no other, and are never translated.
+    description: Each provider's own path, `/<provider>/...`, authenticated with a `proxy`-scoped client key. Requests reach that provider and no other, in the format the client sent.
   - name: MCP Gateway
     description: Code-mode Streamable HTTP MCP server exposing `search` and `execute` authenticated with an `mcp`-scoped client key.
   - name: Management Hubs
@@ -628,65 +597,20 @@ paths:
             text/plain:
               schema:
                 type: string
-  /v1/models:
-    get:
-      tags: [LLM Proxy]
-      summary: List policy-exposed models
-      description: Returns the models and aliases exposed by the caller's policy in OpenAI or Anthropic format (depending on client headers).
-      x-scope: proxy
-      security: [{ ClientKeyBearer: [] }]
-      responses:
-        '200':
-          description: Model catalog filtered to the client key's policy.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ModelsListResponse'
-        '401':
-          description: Missing, invalid, expired, disabled, or revoked key.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminError'
-        '403':
-          description: Key lacks the `proxy` scope.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminError'
-  /backend-api/codex/models:
-    get:
-      tags: [LLM Proxy]
-      summary: List Codex-native model catalog
-      description: Returns Codex-native model metadata and aliases filtered to the caller's policy.
-      x-scope: proxy
-      security: [{ ClientKeyBearer: [] }]
-      responses:
-        '200':
-          description: Codex-format model catalog JSON.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/JsonObject'
-        '401':
-          description: Unauthorized client key.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminError'
-        '403':
-          description: Key lacks the `proxy` scope.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminError'
-  /v1/messages:
+  /{provider}/v1/messages:
     post:
       tags: [LLM Proxy]
       summary: Anthropic Messages inference
-      description: Serves Anthropic Messages requests natively on Claude, Anthropic, Vercel, or OpenCode Go providers or translates them to Responses or Chat Completions.
+      description: Sends an Anthropic Messages request to the provider, such as `claude`, an Anthropic API account, Vercel or an OpenCode Go model that speaks it.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -704,7 +628,7 @@ paths:
               schema:
                 type: string
         '400':
-          description: Invalid request or model cannot be served on this endpoint.
+          description: Invalid request.
           content:
             application/json:
               schema:
@@ -716,13 +640,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '403':
-          description: Missing scope or disallowed target.
+          description: Missing scope, or the policy does not permit the provider or the model.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '404':
-          description: Model name not exposed by policy.
+          description: Unknown provider, or a model that belongs to another provider.
           content:
             application/json:
               schema:
@@ -739,13 +663,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-  /v1/messages/count_tokens:
+  /{provider}/v1/messages/count_tokens:
     post:
       tags: [LLM Proxy]
       summary: Count tokens for Anthropic Messages
-      description: 'Forwards to native Messages providers or returns a local UTF-8 byte estimate (`estimated: true`, `x-xolotl-token-count` header) for translated targets.'
+      description: Counts the tokens of an Anthropic Messages request at the provider. It counts as a request against the policy's rate limits, but is not a turn of a session and is not exported.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -766,18 +697,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '404':
-          description: Model not exposed by policy.
+          description: Unknown provider, or a model that belongs to another provider.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-  /v1/responses:
+  /{provider}/v1/responses:
     post:
       tags: [LLM Proxy]
       summary: OpenAI Responses inference
-      description: Serves OpenAI Responses requests natively on Codex, Grok, OpenAI, and Vercel providers or translates them to Chat Completions.
+      description: Sends an OpenAI Responses request to the provider, such as `codex`, `grok`, an OpenAI API account or Vercel.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -795,13 +733,13 @@ paths:
               schema:
                 type: string
         '400':
-          description: Invalid request or unsupported endpoint for model.
+          description: Invalid request.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '404':
-          description: Model not exposed by policy.
+          description: Unknown provider, or a model that belongs to another provider.
           content:
             application/json:
               schema:
@@ -812,25 +750,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-    get:
-      tags: [LLM Proxy]
-      summary: WebSocket upgrade probe (unsupported)
-      description: Returns HTTP 426 Upgrade Required so Codex CLI falls back to HTTP streaming.
-      x-scope: proxy
-      responses:
-        '426':
-          description: WebSocket transport is not supported; use HTTP POST.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminError'
-  /v1/responses/compact:
+  /{provider}/v1/responses/compact:
     post:
       tags: [LLM Proxy]
       summary: Compact OpenAI Responses context
-      description: Native-only compaction endpoint forwarded to Responses providers.
+      description: Sends a Responses compaction request to the provider.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -844,17 +777,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonObject'
-        '400':
-          description: Target does not support native Responses compaction.
+        '404':
+          description: The provider does not serve compaction, or the model belongs to another provider.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-  /backend-api/codex/responses:
+  /codex/v1/responses:
+    get:
+      tags: [LLM Proxy]
+      summary: WebSocket upgrade probe (unsupported)
+      description: Returns HTTP 426 Upgrade Required so Codex CLI falls back to HTTP streaming.
+      x-scope: proxy
+      responses:
+        '426':
+          description: WebSocket transport is not supported; use HTTP POST.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /codex/backend-api/codex/responses:
     post:
       tags: [LLM Proxy]
       summary: Codex backend Responses alias
-      description: Equivalent to `POST /v1/responses` for clients configured with a ChatGPT backend path.
+      description: Equivalent to `POST /codex/v1/responses` for clients configured with a ChatGPT backend path.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       requestBody:
@@ -891,11 +837,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
-  /backend-api/codex/responses/compact:
+  /codex/backend-api/codex/responses/compact:
     post:
       tags: [LLM Proxy]
       summary: Codex backend Responses compaction alias
-      description: Equivalent to `POST /v1/responses/compact`.
+      description: Equivalent to `POST /codex/v1/responses/compact`.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       requestBody:
@@ -911,18 +857,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonObject'
-  /v1/{rest}:
+  /{provider}/v1/chat/completions:
     post:
       tags: [LLM Proxy]
-      summary: Unified OpenAI-compatible POST endpoints
-      description: Routes `POST /v1/chat/completions` and other `/v1/*` endpoints (such as embeddings) according to the requested `model` in the policy.
+      summary: OpenAI Chat Completions inference
+      description: Sends an OpenAI Chat Completions request to the provider, such as Vercel, Mistral, an OpenAI-compatible server or an OpenCode Go model that speaks it.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       parameters:
-        - name: rest
+        - name: provider
           in: path
           required: true
-          description: Subpath under `/v1/`, for example `chat/completions` or `embeddings`.
+          description: A subscription provider (`claude`, `codex`, `grok`, `opencode-go`) or the name of a provider account.
           schema:
             type: string
       requestBody:
@@ -930,10 +876,10 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/OpenAiCompatRequest'
+              $ref: '#/components/schemas/ChatCompletionRequest'
       responses:
         '200':
-          description: Upstream JSON or SSE response (translated when needed for `/v1/chat/completions`).
+          description: Upstream JSON or SSE response.
           content:
             application/json:
               schema:
@@ -942,13 +888,13 @@ paths:
               schema:
                 type: string
         '400':
-          description: Invalid payload or endpoint not supported by the target.
+          description: Invalid payload.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '404':
-          description: Model not exposed by policy.
+          description: Unknown provider, or a model that belongs to another provider.
           content:
             application/json:
               schema:
@@ -1002,7 +948,7 @@ paths:
     get:
       tags: [Provider Paths]
       summary: List Codex models in Codex's own format
-      description: Returns Codex-native model metadata for the `codex` provider's models, and aliases of them, filtered to the caller's policy.
+      description: Returns Codex-native model metadata for the `codex` provider's models, under the names the caller's policy gives them.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       responses:
@@ -1069,7 +1015,7 @@ paths:
     post:
       tags: [Provider Paths]
       summary: Inference and other POST requests on one provider
-      description: Serves `v1/messages`, `v1/messages/count_tokens`, `v1/responses`, `v1/responses/compact` and `v1/chat/completions` as on the shared endpoints, for this provider alone and without translation. The `model` is a name the policy exposes on the provider, or the provider's own model name. Other paths are passed through to a provider account or OpenCode Go (for example OCR or batch endpoints).
+      description: Serves `v1/messages`, `v1/messages/count_tokens`, `v1/responses`, `v1/responses/compact` and `v1/chat/completions` as described at each. The `model` is a name the policy exposes on the provider, or the provider's own model name. Other paths are passed through to a provider account or OpenCode Go (for example OCR or batch endpoints).
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       parameters:
@@ -1396,8 +1342,8 @@ paths:
   /admin/policies/{name}/view:
     get:
       tags: [Admin API]
-      summary: Inspect resolved routes for a saved policy
-      description: Returns the effective model routes, fallback chains, endpoints, subscription accounts, and MCP tools a key under the policy sees.
+      summary: Inspect what a saved policy exposes
+      description: Returns the model names on each provider's path with their endpoints, the subscription accounts, and MCP tools a key under the policy sees.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
       parameters:
@@ -1417,7 +1363,7 @@ paths:
   /admin/policy-preview:
     post:
       tags: [Admin API]
-      summary: Preview resolved routes for an unsaved policy
+      summary: Preview what an unsaved policy exposes
       description: Evaluates a candidate policy payload against the current catalog without persisting it.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
@@ -1429,7 +1375,7 @@ paths:
               $ref: '#/components/schemas/Policy'
       responses:
         '200':
-          description: Resolved route preview JSON.
+          description: Policy view JSON.
           content:
             application/json:
               schema:

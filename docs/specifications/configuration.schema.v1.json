@@ -517,7 +517,7 @@
             "type": "array",
             "items": { "type": "string", "enum": ["messages", "responses", "chat"] }
           },
-          "description": "Native wire formats keyed by provider or provider/model (cannot override claude subscription accounts)."
+          "description": "Wire formats keyed by provider or provider/model, as the model lists report them (cannot override claude subscription accounts)."
         }
       }
     },

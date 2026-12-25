@@ -21,12 +21,10 @@ instead.
 
 One row for each request with a client key that xolotl sends to an account, of
 any kind: subscription pools, provider accounts and API key accounts alike. That
-is the LLM endpoints (`/v1/messages`, `/v1/responses`, `/v1/chat/completions`),
-the other `/v1/...` endpoints such as embeddings and OCR, and the provider paths. Two
+is every request on a provider's path: the LLM endpoints, and others such as
+embeddings and OCR. Two
 kinds of request are not exported: `count_tokens`, which is not an exchange, and
-requests with the bootstrap admin token, which have no client key. A request
-that moves to the next target of an alias gives one row per target, like the
-request log.
+requests with the bootstrap admin token, which have no client key.
 
 Each row has:
 
@@ -39,7 +37,7 @@ Each row has:
   `GET /admin/sessions`, and `session_source`, what it was read from. Both are
   empty for a request without a session: one on an endpoint that is not an
   LLM conversation, such as embeddings;
-- `request`: the body the client sent, whole, before translation and before
+- `request`: the body the client sent, whole, before
   xolotl adds anything for the upstream. The export excludes HTTP headers;
 - `response`: the body the upstream sent, whole: JSON, the SSE stream, or any
   other bytes, such as audio;
@@ -54,9 +52,9 @@ Each row has:
 - `error`: the failure the response reported, as `type: message`, cut at 4 KiB.
   The response itself is whole in `response`.
 
-`client_endpoint` is the endpoint the client called and `endpoint` the one the
-upstream served. They differ when xolotl translated the request, and then
-`response` is in the upstream's format.
+`client_endpoint` and `endpoint` are the endpoint without the provider in front,
+such as `/v1/messages`. They are the same, except in rows from releases up to
+0.8.4, which could translate a request to another endpoint of the upstream.
 
 ### Forward-proxy exchanges
 

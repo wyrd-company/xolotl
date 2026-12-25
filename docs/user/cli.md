@@ -31,7 +31,7 @@ These options apply to every command except `xolotl serve` and `xolotl check-con
 | [`xolotl serve`](#xolotl-serve) | Run the proxy server |
 | [`xolotl check-config`](#xolotl-check-config) | Validate a configuration file and print it with credentials redacted |
 | [`xolotl keys`](#xolotl-keys) | Manage downstream client keys |
-| [`xolotl policies`](#xolotl-policies) | Manage client key policies (provider/model access, precedence, aliases) |
+| [`xolotl policies`](#xolotl-policies) | Manage client key policies (provider/model access, names, limits) |
 | [`xolotl models`](#xolotl-models) | Show the model catalog discovered from all providers |
 | [`xolotl accounts`](#xolotl-accounts) | Manage subscription accounts |
 | [`xolotl auth`](#xolotl-auth) | Log in subscription accounts |
@@ -140,7 +140,7 @@ xolotl keys disable [CONNECTION OPTIONS] <id>
 
 ## `xolotl policies`
 
-Manage client key policies (provider/model access, precedence, aliases)
+Manage client key policies (provider/model access, names, limits)
 
 ```sh
 xolotl policies [CONNECTION OPTIONS] <SUBCOMMAND>
@@ -186,7 +186,7 @@ xolotl policies delete [CONNECTION OPTIONS] <name>
 
 ### `xolotl policies view`
 
-Show the model names the policy exposes and where they route
+Show the model names the policy exposes on each provider's path
 
 ```sh
 xolotl policies view [CONNECTION OPTIONS] <name>
@@ -323,7 +323,7 @@ xolotl accounts add-key [CONNECTION OPTIONS] [--provider <provider>] [--label <l
 
 ### `xolotl accounts add-provider`
 
-Add a provider account: an API-key upstream that clients address as `<name>/<model>` and `/<name>/...`. Reads the key from stdin
+Add a provider account: an API-key upstream that clients reach at `/<name>/...`. Reads the key from stdin
 
 ```sh
 xolotl accounts add-provider [CONNECTION OPTIONS] --kind <kind> [--base-url <base_url>] [--no-auth] [--header <headers>] <name>

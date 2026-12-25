@@ -45,7 +45,7 @@ Sleep 3s
 Type "export XOLOTL_API_KEY=$(bao kv get -field=api_key secret/xolotl/keys/agents/laptop)" Enter
 Sleep 2s
 
-Type `curl -s $XOLOTL_URL/v1/models -H "Authorization: Bearer $XOLOTL_API_KEY" | jq -r '.data[].id'` Enter
+Type `curl -s $XOLOTL_URL/local/v1/models -H "Authorization: Bearer $XOLOTL_API_KEY" | jq -r '.data[].id'` Enter
 Sleep 4s
 
 Type "xolotl keys list" Enter

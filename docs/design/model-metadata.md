@@ -34,26 +34,19 @@ entry overlays only its supplied values. Missing limits and prices remain
 unknown. The CLI and web UI expose the source key, last successful fetch age,
 and refresh failure. Configuration-only values identify their override source.
 
-Anthropic discovery adds `[1m]` only if every fallback target has a known input
-limit of at least 1,000,000. Other model discovery keeps canonical names.
-Messages routing and token counting strip the hint before policy lookup and
-accounting. Upstreams receive the canonical target name. Recognized upstream
-context errors become Anthropic `invalid_request_error` with `prompt is too long`,
-including HTTP and translated streaming errors. Token estimates never reject
+Anthropic discovery adds `[1m]` only if the model has a known input limit of at
+least 1,000,000. Other model discovery keeps canonical names. Messages requests
+and token counting strip the hint before policy lookup and accounting.
+Upstreams receive the canonical name. Recognized upstream
+context errors become Anthropic `invalid_request_error` with `prompt is too long`.
+Token estimates never reject
 requests against inferred limits.
 
-Translated Messages token counting uses serialized UTF-8 bytes divided by three,
-rounded up, for system, messages, tools and tool choice. The response and header
-identify it as an estimate. It makes no upstream request and incurs no usage
-charge. Images and tokenizer-specific behavior prevent exact counting.
-
-`GET` and `HEAD /backend-api/codex/models` use the same proxy-scope client-key
-authentication and policy view as `/v1/models`. Browser session cookies do not
-authorize it. Entries expose policy names and aliases which support Responses.
-Native Codex fields are retained. Other entries use conservative capability
-defaults and explicit tools, images and reasoning-level overrides. Alias context
-uses the minimum of all known target windows; an unknown target leaves it
-unspecified. Native Codex windows take precedence over LiteLLM unless configured.
+`GET` and `HEAD /codex/backend-api/codex/models` use the same proxy-scope
+client-key authentication and policy names as `/codex/v1/models`. Browser session
+cookies do not authorize it. Native Codex fields are retained. A model Codex
+reports nothing about uses conservative capability defaults. Explicit tools,
+images and reasoning-level overrides apply to both. Native Codex windows take precedence over LiteLLM unless configured.
 Responses are private and not cacheable by intermediaries.
 
 Accounting snapshots model prices at admission. The persisted API-equivalent

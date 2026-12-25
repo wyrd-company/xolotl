@@ -12,9 +12,8 @@ you add it:
   Xolotl holds several accounts per provider, as a pool, and sends each request
   to one of them.
 - **Provider accounts** are API-key upstreams, such as the Anthropic and
-  OpenAI APIs, Vercel AI Gateway, Mistral or a llama.cpp server. You give each one a name, and clients address
-  it by that name: `<name>/<model>` and `/<name>/...`. A provider account is a
-  provider of its own.
+  OpenAI APIs, Vercel AI Gateway, Mistral or a llama.cpp server. You give each one a name, and clients reach
+  it at `/<name>/...`. A provider account is a provider of its own.
 
 | Kind | Placement | Account | Web UI (**Add account**) | CLI |
 |---|---|---|---|---|
@@ -75,7 +74,7 @@ xolotl auth login codex --browser   # browser flow: paste the URL the browser en
 With the CLI, `xolotl auth login claude` prints the URL and asks for the code.
 
 Claude subscription accounts serve only the Claude Code API path,
-`/v1/messages`. Xolotl does not translate requests to them from other formats.
+`/v1/messages`.
 
 ### Grok Build
 
@@ -180,8 +179,8 @@ echo "$NEW_KEY" | xolotl providers set-key mistral-team   # replace the key
 xolotl accounts remove-provider mistral-team              # remove the account and its key
 ```
 
-A provider account that a policy names in `providers`, `precedence` or
-`winners` can't be removed: change the policy first. You change and remove
+A provider account that a policy names in `providers` can't be removed: change
+the policy first. You change and remove
 config-file providers in the config file.
 
 ### Anthropic and OpenAI API accounts
@@ -190,10 +189,10 @@ These accounts use pay-as-you-go API keys from the Claude Console or the OpenAI
 Platform, not a subscription. They serve the same endpoints as the subscription
 accounts, so a client can use either one:
 
-| Kind | Served natively | Served through translation |
-|---|---|---|
-| `anthropic` | `/v1/messages`, `/v1/messages/count_tokens` | `/v1/responses`, `/v1/chat/completions` |
-| `openai` | `/v1/responses`, `/v1/chat/completions` | `/v1/messages` |
+| Kind | Endpoints |
+|---|---|
+| `anthropic` | `/v1/messages`, `/v1/messages/count_tokens` |
+| `openai` | `/v1/responses`, `/v1/chat/completions` |
 
 Use a service account key for a shared or automated workload:
 
@@ -220,18 +219,10 @@ Claude Code request works without changes. Request bodies go upstream as the
 client sent them, so prompt cache breakpoints (`cache_control`) and OpenAI's
 `prompt_cache_key` keep working.
 
-A model that a subscription and an API account both serve is named by the
-subscription by default (see [precedence](policies-and-keys.md)). The API
-account's copy stays reachable as `<name>/<model>`. To use the API account when
-the subscription is at its limit, alias the model to both:
-
-```toml
-[aliases]
-"claude-opus-5-5" = ["claude/claude-opus-5-5", "anthropic-team/claude-opus-5-5"]
-```
-
-A 429 or 5xx from the subscription moves the request to the API account. An API
-account bills per token: allow it only in the policies that should spend money.
+An API account has [its own path](routing-and-sessions.md#one-path-per-provider),
+such as `/anthropic-team`. Requests on the subscription's path never move to it,
+so nothing is billed there unless a client is pointed at it. An API account
+bills per token: allow it only in the policies that should spend money.
 
 #### Workload identity federation
 
@@ -433,7 +424,7 @@ removed. A successful request clears it.
 A long conversation is cheap only while the provider's prompt cache holds it, and
 that cache belongs to one account and one model. So a session whose prompt
 reaches `lock_tokens` (60 000 tokens) stays on the account and model that served
-it, ahead of alias order, `soft_limit_percent` and the strategy above. The session
+it, ahead of `soft_limit_percent` and the strategy above. The session
 is identified from what the client sends, or else from its system prompt and
 first message.
 
