@@ -2279,10 +2279,11 @@ mod mcp_gateway {
         use crate::keys::Principal;
         use crate::mcp::oauth::{DEFAULT_REDIRECT_URI, RegistrationKind};
 
-        /// A mock authorization server and an OAuth-protected MCP server on one origin.
+        /// A mock authorization server and an OAuth-protected MCP server.
         #[derive(Default)]
         struct Auth {
             base: String,
+            resource: String,
             cimd: AtomicBool,
             registrations: AtomicUsize,
             token_calls: AtomicUsize,
@@ -2309,7 +2310,7 @@ mod mcp_gateway {
                 let u = url::Url::parse(auth_url).unwrap();
                 let q: HashMap<String, String> = u.query_pairs().map(|(k, v)| (k.into(), v.into())).collect();
                 assert_eq!(q["code_challenge_method"], "S256");
-                assert_eq!(q["resource"], format!("{}/mcp", self.base), "RFC 8707 resource");
+                assert_eq!(q["resource"], self.resource, "RFC 8707 resource");
                 let code = format!("code-{}", self.codes.lock().len() + 1);
                 self.codes.lock().insert(code.clone(), q["code_challenge"].clone());
                 let mut redirect = url::Url::parse(&q["redirect_uri"]).unwrap();
@@ -2331,7 +2332,7 @@ mod mcp_gateway {
             *a.last_token_request.lock() = f.clone();
             *a.last_token_auth.lock() = headers.get("authorization").map(|v| v.to_str().unwrap().to_string());
             let invalid = || (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response();
-            assert_eq!(f.get("resource").map(String::as_str), Some(format!("{}/mcp", a.base).as_str()), "resource on token requests");
+            assert_eq!(f.get("resource"), Some(&a.resource), "resource on token requests");
             match f["grant_type"].as_str() {
                 "authorization_code" => {
                     let Some(challenge) = a.codes.lock().remove(&f["code"]) else { return invalid() };
@@ -2350,22 +2351,38 @@ mod mcp_gateway {
             }
         }
 
+        enum OAuthOrigins {
+            Shared,
+            SeparateResource,
+            SplitAuthorizationEndpoint,
+        }
+
         async fn auth_server() -> Arc<Auth> {
+            oauth_servers(OAuthOrigins::Shared).await
+        }
+
+        async fn oauth_servers(origins: OAuthOrigins) -> Arc<Auth> {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
-            let a = Arc::new(Auth { base: base.clone(), ..Default::default() });
-            let prm = json!({"resource": format!("{base}/mcp"), "authorization_servers": [base], "scopes_supported": ["tools"]});
+            let shared_origin = matches!(origins, OAuthOrigins::Shared);
+            let mcp_listener = if shared_origin { None } else { Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()) };
+            let mcp_base =
+                mcp_listener.as_ref().map_or_else(|| base.clone(), |listener| format!("http://{}", listener.local_addr().unwrap()));
+            let authorization_base = if matches!(origins, OAuthOrigins::SplitAuthorizationEndpoint) { &mcp_base } else { &base };
+            let authorization_url = format!("{authorization_base}/authorize");
+            let a = Arc::new(Auth { base: base.clone(), resource: format!("{mcp_base}/mcp"), ..Default::default() });
+            let prm = json!({"resource": a.resource, "authorization_servers": [base], "scopes_supported": ["tools"]});
             let a2 = a.clone();
             let metadata = move || {
                 json!({
                     "issuer": a2.base,
-                    "authorization_endpoint": format!("{}/authorize", a2.base),
+                    "authorization_endpoint": authorization_url,
                     "token_endpoint": format!("{}/token", a2.base),
                     "registration_endpoint": format!("{}/register", a2.base),
                     "response_types_supported": ["code"],
                     "grant_types_supported": ["authorization_code", "refresh_token"],
                     "code_challenge_methods_supported": ["S256"],
-                    "authorization_response_iss_parameter_supported": true,
+                    "authorization_response_iss_parameter_supported": shared_origin,
                     "client_id_metadata_document_supported": a2.cimd.load(Ordering::SeqCst),
                 })
             };
@@ -2373,8 +2390,11 @@ mod mcp_gateway {
                 StreamableHttpService::new(|| Ok(Upstream), Default::default(), StreamableHttpServerConfig::default());
             let guard = {
                 let a = a.clone();
+                let challenge =
+                    format!("Bearer resource_metadata=\"{mcp_base}/.well-known/oauth-protected-resource/mcp\", scope=\"tools\"");
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
                     let a = a.clone();
+                    let challenge = challenge.clone();
                     async move {
                         use axum::response::IntoResponse;
                         let token =
@@ -2382,16 +2402,16 @@ mod mcp_gateway {
                         if token.is_some_and(|t| a.access.lock().contains(t)) {
                             return next.run(req).await;
                         }
-                        let challenge =
-                            format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"tools\"", a.base);
                         (axum::http::StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response()
                     }
                 }
             };
-            let mcp = axum::Router::new().nest_service("/mcp", svc).layer(axum::middleware::from_fn(guard));
+            let mcp = axum::Router::new()
+                .nest_service("/mcp", svc)
+                .layer(axum::middleware::from_fn(guard))
+                .route("/.well-known/oauth-protected-resource/mcp", axum::routing::get(move || std::future::ready(Json(prm.clone()))));
             let a3 = a.clone();
             let router = axum::Router::new()
-                .route("/.well-known/oauth-protected-resource/mcp", axum::routing::get(move || std::future::ready(Json(prm.clone()))))
                 .route("/.well-known/oauth-authorization-server", axum::routing::get(move || std::future::ready(Json(metadata()))))
                 .route(
                     "/register",
@@ -2401,14 +2421,19 @@ mod mcp_gateway {
                     }),
                 )
                 .route("/token", axum::routing::post(token))
-                .with_state(a.clone())
-                .merge(mcp);
+                .with_state(a.clone());
+            let router = if let Some(mcp_listener) = mcp_listener {
+                tokio::spawn(async move { axum::serve(mcp_listener, mcp).await.unwrap() });
+                router
+            } else {
+                router.merge(mcp)
+            };
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             a
         }
 
         async fn oauth_harness(a: &Auth, tweak: impl FnOnce(&mut Config)) -> Harness {
-            let url = format!("{}/mcp", a.base);
+            let url = a.resource.clone();
             harness_with(move |cfg| {
                 cfg.mcp.servers.insert("cloud".into(), McpServerConfig { url, auth: McpAuth::Oauth, ..Default::default() });
                 tweak(cfg);
@@ -2422,6 +2447,36 @@ mod mcp_gateway {
 
         async fn whoami(hub: &McpHub) -> Result<String, String> {
             hub.call(&principal(), "cloud", "whoami", Default::default()).await.map(|r| crate::mcp::text_of(&r))
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn authorization_endpoint_on_another_origin_requires_a_callback_issuer() {
+            let a = oauth_servers(OAuthOrigins::SplitAuthorizationEndpoint).await;
+            let h = oauth_harness(&a, |_| {}).await;
+            let hub = &h.state.mcp;
+
+            let start = hub.login_start("cloud").await.unwrap();
+            let redirect = url::Url::parse(&a.authorize(&start.url, None)).unwrap();
+            let (status, page) = h.call("GET", &format!("/admin/mcp/oauth/callback?{}", redirect.query().unwrap()), None, None).await;
+            assert_eq!(status, 400, "{page}");
+            assert!(page.as_str().unwrap().contains("missing required issuer"), "{page}");
+            assert_eq!(a.token_calls.load(Ordering::SeqCst), 0);
+
+            let start = hub.login_start("cloud").await.unwrap();
+            let redirect = url::Url::parse(&a.authorize(&start.url, Some(&a.base))).unwrap();
+            let (status, page) = h.call("GET", &format!("/admin/mcp/oauth/callback?{}", redirect.query().unwrap()), None, None).await;
+            assert_eq!(status, 200, "{page}");
+            assert_eq!(whoami(hub).await.unwrap(), "Bearer at-1");
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn separate_mcp_origin_accepts_no_callback_issuer_when_authorization_and_issuer_share_an_origin() {
+            let a = oauth_servers(OAuthOrigins::SeparateResource).await;
+            let h = oauth_harness(&a, |_| {}).await;
+            let hub = &h.state.mcp;
+            let start = hub.login_start("cloud").await.unwrap();
+            hub.login_complete(&start.flow_id, &a.authorize(&start.url, None)).await.unwrap();
+            assert_eq!(whoami(hub).await.unwrap(), "Bearer at-1");
         }
 
         #[tokio::test(flavor = "multi_thread")]

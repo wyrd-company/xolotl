@@ -128,6 +128,8 @@ and open the URL it prints. What happens next depends on the configuration:
 Many authorization servers accept plain-HTTP redirects only to loopback
 addresses. If xolotl is not on HTTPS, use the default.
 
+The authorization server must return the issuer as `iss` in the callback if it advertises RFC 9207 support or if its authorization endpoint and the issuer in its OAuth metadata use different origins (scheme, host, or port). If sign-in fails with “missing required issuer,” configure the authorization server to return `iss` as specified by RFC 9207. The MCP server can use a separate origin.
+
 Set **OAuth client registration** when adding or editing an OAuth server in the web UI. With the CLI, set `oauth.registration` in the TOML or JSON definition passed to `xolotl mcp put <file>`. The admin API uses the same field in the server definition.
 
 | Mode | How Xolotl gets a client ID |
