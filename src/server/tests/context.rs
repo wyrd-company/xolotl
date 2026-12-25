@@ -464,6 +464,26 @@ async fn chat_models(h: &Harness) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn failures_of_a_provider_account_break_its_lock_at_max_attempts_in_a_row() {
+    let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1000).await;
+    let key = h.key(policy("p")).await;
+    chat_mock(&h, "qwen3", chat_answer(5000)).await;
+    assert_eq!(chat(&h, &key, "qwen3").await, 200);
+    let row = session_row(&h, "p/client", 1).await;
+    assert_eq!((row.lock_model.as_deref(), row.lock_account.as_deref()), (Some("qwen3"), None));
+
+    h.upstream.reset().await;
+    chat_mock(&h, "qwen3", ResponseTemplate::new(503)).await;
+    for failures in 1..=2 {
+        assert_eq!(chat(&h, &key, "qwen3").await, 503);
+        assert_eq!(session_row(&h, "p/client", 1).await.lock_failures, failures);
+    }
+    assert_eq!(chat(&h, &key, "qwen3").await, 503);
+    let row = session_row(&h, "p/client", 1).await;
+    assert_eq!((row.last_break_reason.as_deref(), row.lock_model), (Some("upstream_errors"), None));
+}
+
+#[tokio::test]
 async fn a_name_that_means_another_model_now_breaks_the_lock() {
     let h = harness_with(|cfg| cfg.sessions.lock_tokens = 1000).await;
     let renames = BTreeMap::from([("llama/qwen3".to_string(), "fast".to_string())]);

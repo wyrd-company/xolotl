@@ -667,7 +667,7 @@ paths:
     post:
       tags: [LLM Proxy]
       summary: Count tokens for Anthropic Messages
-      description: Counts the tokens of an Anthropic Messages request at the provider. Not counted against rate limits as a turn, and not exported.
+      description: Counts the tokens of an Anthropic Messages request at the provider. It counts as a request against the policy's rate limits, but is not a turn of a session and is not exported.
       x-scope: proxy
       security: [{ ClientKeyBearer: [] }]
       parameters:

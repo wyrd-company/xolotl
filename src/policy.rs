@@ -178,17 +178,19 @@ fn valid_name(name: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
 }
 
-/// Read a stored policy. The flag says whether an earlier release wrote it,
-/// and so it differs from what is stored. The record is not rewritten: a write
+/// Read a stored policy, with what was changed in one that an earlier release
+/// wrote: nothing for a current one. The record is not rewritten: a write
 /// here could restore it over a newer one, and only saving the policy through
 /// [`crate::keys::KeyManager::put_policy`] stores the current form.
-pub fn from_stored(mut stored: Map<String, Value>) -> Result<(Policy, bool)> {
-    // A record can predate both changes.
-    let upgraded = upgrade_rules(&mut stored)? | upgrade_names(&mut stored)?;
+pub fn from_stored(mut stored: Map<String, Value>) -> Result<(Policy, Vec<String>)> {
+    let mut changes = Vec::new();
+    // A record can predate both.
+    upgrade_rules(&mut stored, &mut changes)?;
+    upgrade_names(&mut stored, &mut changes)?;
     let mut policy: Policy = serde_json::from_value(Value::Object(stored))?;
     policy.normalize();
     policy.validate_egress()?;
-    Ok((policy, upgraded))
+    Ok((policy, changes))
 }
 
 /// Rewrite a record that has `allow_models` or `deny_models`, the fields that
@@ -202,10 +204,11 @@ pub fn from_stored(mut stored: Map<String, Value>) -> Result<(Policy, bool)> {
 /// Those fields prove the record predates `accounts`. A record without them
 /// proves nothing: no `accounts` is also how a current policy says "no
 /// accounts", and granting them here would widen its access.
-fn upgrade_rules(stored: &mut Map<String, Value>) -> Result<bool> {
+fn upgrade_rules(stored: &mut Map<String, Value>, changes: &mut Vec<String>) -> Result<()> {
     if !stored.contains_key("allow_models") && !stored.contains_key("deny_models") {
-        return Ok(false);
+        return Ok(());
     }
+    changes.push("allow_models and deny_models are now rules, with accounts for its subscription providers".into());
     // No release wrote these next to the old fields, so there is no earlier meaning to keep.
     for field in ["rules", "models", "deny_other_models"] {
         anyhow::ensure!(!stored.contains_key(field), "allow_models and deny_models can't be combined with {field}");
@@ -235,7 +238,7 @@ fn upgrade_rules(stored: &mut Map<String, Value>) -> Result<bool> {
             .collect();
         stored.insert("accounts".into(), Value::Object(accounts));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Rewrite a record from when providers shared one set of model names:
@@ -243,18 +246,22 @@ fn upgrade_rules(stored: &mut Map<String, Value>) -> Result<bool> {
 /// - `precedence` and `winners` chose the provider of a shared name, and have
 ///   no meaning now.
 /// - An alias named one or more `provider/model` targets. It becomes a rename
-///   of its first target on each provider. A model has one name, so an alias
-///   of a model that already has a rename is dropped, and logged because
-///   requests for that name stop working.
-fn upgrade_names(stored: &mut Map<String, Value>) -> Result<bool> {
+///   of its first target on each provider, unless it is that model's own name,
+///   which works without one. A model has one name, so an alias of a model that
+///   already has a rename is dropped, and `changes` says so because requests
+///   for that name stop working.
+fn upgrade_names(stored: &mut Map<String, Value>, changes: &mut Vec<String>) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Targets {
         One(String),
         Many(Vec<String>),
     }
-    let ordered = stored.remove("precedence").is_some() | stored.remove("winners").is_some();
-    let Some(aliases) = stored.remove("aliases") else { return Ok(ordered) };
+    if stored.remove("precedence").is_some() | stored.remove("winners").is_some() {
+        changes.push("precedence and winners are dropped: a model name belongs to one provider".into());
+    }
+    let Some(aliases) = stored.remove("aliases") else { return Ok(()) };
+    changes.push("aliases are now renames".into());
     let aliases: BTreeMap<String, Targets> = serde_json::from_value(aliases).context("aliases")?;
     let mut renames: BTreeMap<String, String> = match stored.remove("renames") {
         Some(renames) => serde_json::from_value(renames).context("renames")?,
@@ -268,16 +275,20 @@ fn upgrade_names(stored: &mut Map<String, Value>) -> Result<bool> {
         let mut providers = BTreeSet::new();
         for target in targets {
             let t = Target::parse(&target).with_context(|| format!("alias {alias:?}: target {target:?} must be provider/model"))?;
-            if providers.insert(t.provider) && !renames.contains_key(&target) {
+            let first = providers.insert(t.provider);
+            if first && t.model == alias {
+                continue;
+            }
+            if first && !renames.contains_key(&target) {
                 renames.insert(target, alias.clone());
             } else {
-                let policy = stored.get("name").and_then(Value::as_str).unwrap_or_default();
-                tracing::warn!(policy, alias, target, "alias target dropped: a model has one name, and a name one model of a provider");
+                changes
+                    .push(format!("alias {alias:?} no longer reaches {target}: a model has one name, and a name one model of a provider"));
             }
         }
     }
     stored.insert("renames".into(), serde_json::to_value(renames)?);
-    Ok(true)
+    Ok(())
 }
 
 impl Policy {
@@ -495,15 +506,17 @@ impl Policy {
     }
 
     /// The names on `provider`'s path: each model's rename, else its own name.
-    /// A rename wins over a model of the same name. A session's `kept` models
-    /// are named as if the policy still allowed them.
+    /// A rename takes the name of another model only while the provider lists
+    /// the renamed one, so a model it retires gives the name back. A session's
+    /// `kept` models are named as if the policy still allowed them.
     pub fn names(&self, provider: &str, catalog: &Catalog, kept: &[Target]) -> Names {
         let usable = |model: &str| self.allows_model_keeping(provider, model, kept);
         let own = catalog.get(provider).into_iter().flatten().filter(|m| usable(m) && self.rename(provider, m).is_none());
         let mut names: Names = own.map(|m| (m.clone(), m.clone())).collect();
-        // The provider needn't list a renamed model.
         let renamed = self.renames.iter().filter_map(|(target, name)| Some((name, Target::parse(target)?)));
-        names.extend(renamed.filter(|(_, t)| t.provider == provider && usable(&t.model)).map(|(name, t)| (name.clone(), t.model)));
+        let listed = |model: &String| catalog.get(provider).is_some_and(|models| models.contains(model));
+        let renamed = renamed.filter(|(name, t)| t.provider == provider && usable(&t.model) && (listed(&t.model) || !listed(name)));
+        names.extend(renamed.map(|(name, t)| (name.clone(), t.model)));
         names
     }
 
@@ -620,6 +633,19 @@ mod tests {
         assert_eq!(model("vercel", "anthropic/claude-opus-5"), Ok("anthropic/claude-opus-5".into()), "its own name keeps working");
         assert_eq!(model("claude", "claude-opus-5"), Ok("claude-opus-5".into()));
         assert_eq!(model("claude", "kimi"), Err(Refused::NotHere), "another provider's name");
+
+        // A model the provider no longer lists takes no name from one it does.
+        p.renames.insert("claude/retired".into(), "claude-haiku-5-5".into());
+        p.renames.insert("claude/unlisted".into(), "new".into());
+        let claude = p.names("claude", &catalog(), &[]);
+        assert_eq!((claude["claude-haiku-5-5"].as_str(), claude["new"].as_str()), ("claude-haiku-5-5", "unlisted"));
+        p.renames.insert("claude/claude-haiku-5-5".into(), "haiku".into());
+        assert_eq!(
+            p.lookup("claude", &catalog(), &[], "claude-haiku-5-5").map(|t| t.model),
+            Ok("claude-haiku-5-5".into()),
+            "nor the own name of a renamed one"
+        );
+        p.renames.remove("claude/claude-haiku-5-5");
 
         // A rename takes the name of another model, and allows nothing.
         p.renames.insert("opencode-go/minimax-m3".into(), "claude-haiku-5-5".into());
@@ -751,9 +777,9 @@ mod tests {
         let mut denied = 0;
         for allow in lists {
             for deny in lists {
-                let (p, upgraded) =
+                let (p, changes) =
                     from_stored(stored(json!({"name": "a", "providers": ["*"], "allow_models": allow, "deny_models": deny}))).unwrap();
-                assert!(upgraded);
+                assert!(!changes.is_empty());
                 for (provider, model) in models {
                     let before = decided_before_rules(allow, deny, provider, model);
                     denied += usize::from(!before);
@@ -802,19 +828,25 @@ mod tests {
 
     #[test]
     fn names_from_before_providers_had_their_own_become_renames() {
-        let (p, upgraded) = from_stored(stored(json!({
+        let (p, changes) = from_stored(stored(json!({
             "name": "a", "providers": ["*"], "precedence": ["vercel"], "winners": {"kimi-k3": "vercel"},
             "renames": {"claude/claude-opus-5": "opus"},
             "aliases": {
                 "fast": ["codex/gpt-6-codex", "vercel/kimi-k3", "vercel/anthropic/claude-opus-5"],
                 "go": "opencode-go/kimi-k3", "go-too": "opencode-go/kimi-k3", "big": "claude/claude-opus-5",
+                "claude-haiku-5-5": "claude/claude-haiku-5-5", "small": "claude/claude-haiku-5-5",
             },
         })))
         .unwrap();
-        assert!(upgraded);
+        assert!(!changes.is_empty());
         p.validate(&known(), &BTreeSet::new()).unwrap();
-        let want =
-            [("claude/claude-opus-5", "opus"), ("codex/gpt-6-codex", "fast"), ("opencode-go/kimi-k3", "go"), ("vercel/kimi-k3", "fast")];
+        let want = [
+            ("claude/claude-haiku-5-5", "small"),
+            ("claude/claude-opus-5", "opus"),
+            ("codex/gpt-6-codex", "fast"),
+            ("opencode-go/kimi-k3", "go"),
+            ("vercel/kimi-k3", "fast"),
+        ];
         assert_eq!(p.renames, want.into_iter().map(|(m, n)| (m.to_string(), n.to_string())).collect(), "one name per model");
 
         for (record, why) in [
@@ -836,8 +868,8 @@ mod tests {
     #[test]
     fn a_current_policy_is_read_as_it_is() {
         let record = json!({"name": "a", "providers": ["*"], "rules": [{"allow": "x"}], "deny_other_models": true});
-        let (p, upgraded) = from_stored(stored(record)).unwrap();
-        assert!(!upgraded);
+        let (p, changes) = from_stored(stored(record)).unwrap();
+        assert!(changes.is_empty());
         assert!(p.accounts.is_empty(), "no accounts stays no accounts");
         assert_eq!(p.rules, vec![Rule::Allow("x".into())]);
     }

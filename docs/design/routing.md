@@ -46,7 +46,7 @@ A policy (`src/policy.rs`) is stored in OpenBao at `policies/<name>`, and every 
 **Names.** `Policy::names` gives the names on one provider's path: each allowed model's rename, else the provider's own name for it. `renames` maps `provider/model` to a name. It is one setting for one job: a shorter or steadier name than the provider's, such as `kimi-k3` for Vercel's `moonshotai/kimi-k3`.
 
 - A rename belongs to its provider. Two providers can each give a model the same name, and one provider's rename says nothing about another's models. Two models of one provider can't be renamed to the same name.
-- A rename overrides a model of the same name on that provider.
+- A rename overrides a model of the same name on that provider, while the provider lists the renamed model. One the provider has retired takes no name from a model it still serves.
 - A rename allows nothing: a denied model stays hidden, and takes no name.
 - The model's own name keeps working. Only the list changes.
 
@@ -59,7 +59,7 @@ A policy (`src/policy.rs`) is stored in OpenBao at `policies/<name>`, and every 
 
 A model the policy refuses gets a 403. An LLM request in a session is looked up as if the policy still allowed the models the session keeps ([Models a session keeps](sessions.md#models-a-session-keeps)).
 
-**Older policies.** `policy::from_stored` converts what an earlier release stored each time it reads it, and only saving the policy stores the new form. From before each provider had its own names, it drops `precedence` and `winners`, and turns each of `aliases` into a rename of the alias's first target on each provider. A model has one name, so an alias of a model that has a rename already is dropped, with a warning in the log. An alias also reached a model that the rules deny; a rename doesn't.
+**Older policies.** `policy::from_stored` converts what an earlier release stored each time it reads it, and only saving the policy stores the new form. From before each provider had its own names, it drops `precedence` and `winners`, and turns each of `aliases` into a rename of the alias's first target on each provider, unless the alias is that model's own name, which needs none. A model has one name, so an alias of a model that has a rename already is dropped. The log says what was converted and dropped, once per policy and start. An alias also reached a model that the rules deny; a rename doesn't.
 
 The names a policy gives can be inspected with `xolotl policies view <name>` (`GET /admin/policies/<name>/view`). Its `catalog` has every model of the allowed providers with the rule that decided, its name, or the model that took its name (`taken_by`). Its `accounts` maps each subscription provider the policy allows to the accounts that exist now and that the policy's `accounts` entry takes. It is `null` when the accounts can't be read, and the rest of the view still answers, because the web UI's save depends on the preview; a policy that allows no subscription provider reads nothing.
 

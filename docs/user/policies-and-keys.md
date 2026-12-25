@@ -215,7 +215,8 @@ and a model name is looked up among that provider's models:
 
 A rename belongs to one provider, so two providers can give a model the same
 name. On one provider, two models can't be renamed to the same name, and a
-rename takes the name of a model that already has it. A rename does not allow a
+rename takes the name of a model that already has it, as long as the provider
+still lists the renamed model. A rename does not allow a
 model: a denied model stays hidden.
 
 `provider/model` works too, on that provider's path.

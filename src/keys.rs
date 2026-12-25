@@ -255,14 +255,16 @@ impl KeyManager {
             }
             match self.secrets.get(&format!("policies/{name}")).await {
                 Ok(Some(m)) => match crate::policy::from_stored(m) {
-                    Ok((p, upgraded)) => {
-                        if upgraded {
+                    Ok((p, changes)) => {
+                        if !changes.is_empty() {
                             if !self.state.read().migrated.contains(&name) {
                                 tracing::warn!(
                                     policy = %name,
                                     rules = p.rules.len(),
                                     accounts = ?p.accounts,
-                                    "using a policy from before 0.4.0, migrated in memory: allow_models and deny_models are now rules, with accounts for its subscription providers. Save the policy to store this form"
+                                    renames = ?p.renames,
+                                    "using a policy an earlier release stored, migrated in memory: {}. Save the policy to store this form",
+                                    changes.join("; ")
                                 );
                             }
                             fresh.migrated.insert(name.clone());
