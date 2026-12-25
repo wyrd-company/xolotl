@@ -164,8 +164,11 @@ const fault = (route, message) => route.fulfill({ status: 503, contentType: 'app
     await banner.waitFor();
     for (const warning of warnings) assert((await banner.innerText()).includes(warning));
     await page.getByLabel('Description', { exact: true }).fill('Changed through browser');
+    // The toast of the first save may still show, so the answer is what tells them apart.
+    const resaved = page.waitForResponse(response => response.url().endsWith('/admin/policies/browser-warned') && response.request().method() === 'PUT');
     await page.getByRole('button', { name: 'Save policy', exact: true }).click();
-    await page.getByText('Saved policy browser-warned', { exact: true }).waitFor();
+    assert.equal((await resaved).status(), 200);
+    await page.getByText('Saved policy browser-warned', { exact: true }).first().waitFor();
     for (const warning of warnings) assert((await banner.innerText()).includes(warning));
     await page.screenshot({ path: `${output}/saved-warnings.png`, fullPage: true });
     check('All real server warnings survive create navigation and an existing-policy save');

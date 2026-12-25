@@ -12,9 +12,8 @@ you add it:
   Xolotl holds several accounts per provider, as a pool, and sends each request
   to one of them.
 - **Provider accounts** are API-key upstreams, such as the Anthropic and
-  OpenAI APIs, Vercel AI Gateway, Mistral or a llama.cpp server. You give each one a name, and clients address
-  it by that name: `<name>/<model>` and `/<name>/...`. A provider account is a
-  provider of its own.
+  OpenAI APIs, Vercel AI Gateway, Mistral or a llama.cpp server. You give each one a name, and clients reach
+  it at `/<name>/...`. A provider account is a provider of its own.
 
 | Kind | Placement | Account | Web UI (**Add account**) | CLI |
 |---|---|---|---|---|

@@ -323,7 +323,7 @@ xolotl accounts add-key [CONNECTION OPTIONS] [--provider <provider>] [--label <l
 
 ### `xolotl accounts add-provider`
 
-Add a provider account: an API-key upstream that clients address as `<name>/<model>` and `/<name>/...`. Reads the key from stdin
+Add a provider account: an API-key upstream that clients reach at `/<name>/...`. Reads the key from stdin
 
 ```sh
 xolotl accounts add-provider [CONNECTION OPTIONS] --kind <kind> [--base-url <base_url>] [--no-auth] [--header <headers>] <name>

@@ -238,8 +238,8 @@ pub enum AccountsCmd {
         #[arg(long)]
         label: Option<String>,
     },
-    /// Add a provider account: an API-key upstream that clients address as
-    /// `<name>/<model>` and `/<name>/...`. Reads the key from stdin.
+    /// Add a provider account: an API-key upstream that clients reach at
+    /// `/<name>/...`. Reads the key from stdin.
     AddProvider {
         name: String,
         #[arg(long, value_enum)]
