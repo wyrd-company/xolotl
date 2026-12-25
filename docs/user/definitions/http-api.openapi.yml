@@ -1342,8 +1342,8 @@ paths:
   /admin/policies/{name}/view:
     get:
       tags: [Admin API]
-      summary: Inspect resolved routes for a saved policy
-      description: Returns the effective model routes, fallback chains, endpoints, subscription accounts, and MCP tools a key under the policy sees.
+      summary: Inspect what a saved policy exposes
+      description: Returns the model names on each provider's path with their endpoints, the subscription accounts, and MCP tools a key under the policy sees.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
       parameters:
@@ -1363,7 +1363,7 @@ paths:
   /admin/policy-preview:
     post:
       tags: [Admin API]
-      summary: Preview resolved routes for an unsaved policy
+      summary: Preview what an unsaved policy exposes
       description: Evaluates a candidate policy payload against the current catalog without persisting it.
       x-scope: admin
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
@@ -1375,7 +1375,7 @@ paths:
               $ref: '#/components/schemas/Policy'
       responses:
         '200':
-          description: Resolved route preview JSON.
+          description: Policy view JSON.
           content:
             application/json:
               schema:

@@ -247,8 +247,7 @@ This lists every name on each provider's path, the provider's own name for the
 model, and the endpoints that serve it. It lists the accounts that exist now and that
 keys can use for each subscription provider the policy allows, and says
 `no accounts` where there are none. With MCP servers, it also lists the tools a
-key can call. A client gets the same names from
-`GET /<provider>/v1/models`.
+key can call. A client gets the same names from `GET /<provider>/v1/models`.
 
 ### Exclude a model
 
@@ -263,8 +262,7 @@ When you exclude the model later, with a rule, its `models` switch or
   requests, and the conversation after any number of compactions. A session
   that stays on one account ([Context lock](accounts.md#context-lock)) stays
   there.
-- A session that never used the model can't use it. It gets a 404, or a 403
-  on a provider's own path.
+- A session that never used the model can't use it. It gets a 403.
 
 Xolotl tells sessions apart by the session ID each client sends: Claude Code,
 Codex, Grok and OpenCode all send one. A client that sends no session ID gets a

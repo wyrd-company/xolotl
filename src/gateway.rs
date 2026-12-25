@@ -2,8 +2,7 @@
 //! Vercel AI Gateway, Mistral, any OpenAI-compatible server such as
 //! llama.cpp), plus a raw passthrough
 //! (`/<provider>/...`) for provider-specific APIs such as Mistral OCR / batch /
-//! files and Vercel's credits / generation / report endpoints. Model naming,
-//! aliases and fallbacks are handled by client policies.
+//! files and Vercel's credits / generation / report endpoints.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

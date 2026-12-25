@@ -99,7 +99,7 @@ export function PolicyLimits({
         </div>
         <ScopedLimits
           title="Per provider"
-          description="Requests sent to one provider. An alias goes on to its next target when a provider is at its limit."
+          description="Requests sent to one provider."
           entries={byProvider}
           options={providers.map((p) => ({ value: p, label: p }))}
           label={(p) => <Mono>{p}</Mono>}
