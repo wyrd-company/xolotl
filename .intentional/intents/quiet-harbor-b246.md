@@ -2,7 +2,14 @@
 xolotl: major
 ---
 
-A client now always names its provider in the URL. The shared URL is gone: `/v1/...` and `/backend-api/codex/...` answer 404, and xolotl no longer translates between the Anthropic Messages, OpenAI Responses and Chat Completions formats. Before you upgrade, point every client at its provider's path, which 0.8.4 already serves: `ANTHROPIC_BASE_URL=<xolotl>/claude` for Claude Code, a `base_url` of `<xolotl>/codex/v1` for Codex, and `<xolotl>/<provider>/v1` for an OpenAI SDK. A client reaches a provider only in a format that provider speaks, and a request never moves to another provider.
+A client now always names its provider in the URL. The shared URL is gone: `/v1/...` and `/backend-api/codex/...` answer 404, and xolotl no longer translates between the Anthropic Messages, OpenAI Responses and Chat Completions formats. Before you upgrade, point every client at its provider's path, which 0.8.4 already serves:
+
+- Claude Code: `ANTHROPIC_BASE_URL=<xolotl>/claude`.
+- Codex: `base_url = "<xolotl>/codex/v1"` and, if you set it, `model_catalog_url = "<xolotl>/codex/backend-api/codex/models"`.
+- Grok: `base_url = "<xolotl>/grok/v1"`.
+- An OpenAI SDK or an embeddings client: `<xolotl>/<provider>/v1`.
+
+`/mcp`, `/v0/management/` and the web UI stay where they are. A client reaches a provider only in a format that provider speaks, and a request never moves to another provider.
 
 Policies name models with `renames` alone, and each rename belongs to its provider, so two providers can give a model the same name. `precedence`, `winners` and `aliases` are gone. Stored policies are converted when xolotl reads them, and an alias becomes a rename of its first target on each provider. Check policies that use aliases:
 
