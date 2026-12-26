@@ -22,7 +22,7 @@ import { num } from "@/lib/format";
 import { SessionsCard, ToolsCard } from "@/pages/usage-sessions";
 import { GROUPS, narrowTo, readView, withParams } from "@/lib/usage-view";
 
-const EMPTY_KEY: Record<GroupBy, string> = { client: "admin token", account: "no account (gateway)", provider: "-", model: "no model" };
+const EMPTY_KEY: Record<GroupBy, string> = { client: "admin token", account: "no account", provider: "-", model: "no model" };
 export function UsagePage() {
   const [params, setParams] = useSearchParams();
   const { group, period, filters } = readView(params);

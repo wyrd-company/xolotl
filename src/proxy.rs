@@ -267,16 +267,7 @@ impl Accounting {
         let m = metrics();
         m.requests.add(1, &attrs);
         if let Some(prices) = &self.prices {
-            let reason = if prices.source.is_none() {
-                Some("model_not_found")
-            } else if prices.values.has_missing_rate(usage) {
-                Some("missing_rate")
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                m.pricing_misses.add(1, &[attrs[0].clone(), attrs[1].clone(), KeyValue::new("reason", reason)]);
-            }
+            m.record_pricing_miss(&r.provider, r.model.as_deref().unwrap_or_default(), prices, usage);
         }
         m.duration.record(self.started.elapsed().as_secs_f64(), &attrs[..3]);
         for (dir, n) in [("input", usage.input), ("output", usage.output), ("cached", usage.cached)] {

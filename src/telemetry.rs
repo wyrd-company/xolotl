@@ -20,6 +20,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 use crate::config::TelemetryConfig;
+use crate::metadata::Resolved;
+use crate::proxy::TokenUsage;
 
 #[derive(Default)]
 pub struct TelemetryGuard {
@@ -132,6 +134,28 @@ pub struct Metrics {
     pub tool_calls: Counter<u64>,
     pub export_rows: Counter<u64>,
     pub export_connected: Gauge<u64>,
+}
+
+impl Metrics {
+    pub(crate) fn record_pricing_miss(&self, provider: &str, model: &str, prices: &Resolved, usage: TokenUsage) {
+        let reason = if prices.source.is_none() {
+            Some("model_not_found")
+        } else if prices.values.has_missing_rate(usage) {
+            Some("missing_rate")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.pricing_misses.add(
+                1,
+                &[
+                    KeyValue::new("provider", provider.to_owned()),
+                    KeyValue::new("model", model.to_owned()),
+                    KeyValue::new("reason", reason),
+                ],
+            );
+        }
+    }
 }
 
 pub fn metrics() -> &'static Metrics {

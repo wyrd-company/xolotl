@@ -152,9 +152,12 @@ impl CaptureSink for LoggedCapture {
 impl LoggedCapture {
     fn request_record(&self, forwarded: &Forwarded) -> RequestRecord {
         let observed = &forwarded.observed;
-        let usage = if observed.complete && forwarded.error.is_none() { observed.usage } else { TokenUsage::default() };
-        let cost =
-            observed.model.as_deref().and_then(|model| self.catalog.forward_proxy_metadata(&forwarded.host, model).values.cost(usage));
+        let usage = if observed.complete { observed.usage } else { TokenUsage::default() };
+        let cost = observed.model.as_deref().and_then(|model| {
+            let prices = self.catalog.forward_proxy_metadata(&forwarded.host, model);
+            crate::telemetry::metrics().record_pricing_miss(&forwarded.host, model, &prices, usage);
+            prices.values.cost(usage)
+        });
         RequestRecord {
             started_at: Some(forwarded.started_at.as_second()),
             client_id: Some(forwarded.client_id.clone()),

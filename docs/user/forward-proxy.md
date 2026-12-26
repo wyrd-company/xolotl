@@ -185,9 +185,11 @@ processed yet; past that, it stops, and the row's token columns stay empty.
 
 ### Usage and list price
 
-The request log records captured model calls by client key, destination host, model and session digest. They appear in Usage and in the [closed five-minute interval report](api-reference.md#usageintervalpage), with the destination host as the provider and a null account. The request log keeps metadata only. Its list price uses the model catalog's rates for the observed tokens, with reasoning tokens included in output and cache reads priced separately from the rest of the input. A missing token count or required rate leaves the price unknown.
+The request log records captured model calls by client key, destination host, model and session digest. They appear in Usage, `GET /admin/usage` and the [closed five-minute interval report](api-reference.md#usageintervalpage), with the destination host as the provider and a null account. Failed requests can appear among recent errors. The session digest is for usage attribution only. Forward-proxy requests create no Sessions entry and count against no policy limit.
 
-To choose another registry entry or supply prices, use `catalog.metadata` with the capture host and request model as the key, for example `catalog.metadata."daily-cloudcode-pa.googleapis.com/gemini-4-neon"`. See [Configuration](configuration.md#catalog).
+The request log keeps metadata only, including complete usage events received before a disconnect. List price uses catalog rates for the observed tokens, with reasoning tokens included in output and cache reads priced separately. A missing token count or required rate leaves the price unknown.
+
+Pricing looks for the model name as sent. When a Gemini name with an effort suffix has no exact registry entry or override, pricing looks up its base name, such as `gemini-4-neon` for `gemini-4-neon-high`. The displayed name keeps the suffix. To choose another registry entry or supply prices, use `catalog.metadata` with the capture host and model as the key, for example `catalog.metadata."daily-cloudcode-pa.googleapis.com/gemini-4-neon"`. See [Configuration](configuration.md#catalog).
 
 ## When something fails
 

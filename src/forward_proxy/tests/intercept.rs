@@ -273,6 +273,22 @@ async fn next_capture(rx: &mut mpsc::UnboundedReceiver<Captured>) -> Captured {
     timeout(TEST_TIMEOUT, rx.recv()).await.expect("a captured request").unwrap()
 }
 
+async fn harness_with_gemini_prices() -> Harness {
+    let h = harness().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "gemini/gemini-4-neon": {
+                "input_cost_per_token": 0.01, "output_cost_per_token": 0.02, "cache_read_input_token_cost": 0.005
+            }
+        })))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    h.state.catalog.refresh_metadata(&reqwest::Client::new()).await;
+    h
+}
+
 #[tokio::test]
 async fn intercepts_a_capture_host_and_forwards_unchanged() {
     for http1 in [false, true] {
@@ -427,19 +443,8 @@ async fn model_posts_export_one_exchange_and_report_one_priced_usage_row() {
     let export = Exporter::new(spool.path(), 1 << 30, vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let origin = Origin::start(&[b"h2", b"http/1.1"], recording(seen.clone())).await;
-    let h = harness().await;
-    let model_name = "gemini-4-neon";
-    Mock::given(method("GET"))
-        .and(path("/metadata"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "gemini/gemini-4-neon": {
-                "input_cost_per_token": 0.01, "output_cost_per_token": 0.02, "cache_read_input_token_cost": 0.005
-            }
-        })))
-        .expect(1)
-        .mount(&h.upstream)
-        .await;
-    h.state.catalog.refresh_metadata(&reqwest::Client::new()).await;
+    let h = harness_with_gemini_prices().await;
+    let model_name = "gemini-4-neon-high";
     let capture = Arc::new(LoggedCapture { export: export.clone(), db: h.state.db.clone(), catalog: h.state.catalog.clone() });
     let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
     let s = setup_dialer(h, dialer, Some(capture), TEST_TIMEOUT, origin.ca.clone(), vec![]).await;
@@ -533,15 +538,15 @@ async fn model_posts_export_one_exchange_and_report_one_priced_usage_row() {
 }
 
 /// An SSE response of two chunks; the second waits for `release`.
-fn two_chunks(release: oneshot::Receiver<()>) -> Handler {
+fn two_chunks(first_chunk: &'static str, release: oneshot::Receiver<()>) -> Handler {
     let release = Arc::new(Mutex::new(Some(release)));
     Arc::new(move |_request| {
         let release = release.clone();
         Box::pin(async move {
             let release = release.lock().unwrap().take().unwrap();
-            let chunks = futures::stream::unfold((0, Some(release)), |(step, release)| async move {
+            let chunks = futures::stream::unfold((0, Some(release)), move |(step, release)| async move {
                 match step {
-                    0 => Some((Ok::<_, BoxError>(Frame::data(Bytes::from_static(b"data: {\"n\":1}\n\n"))), (1, release))),
+                    0 => Some((Ok::<_, BoxError>(Frame::data(Bytes::from_static(first_chunk.as_bytes()))), (1, release))),
                     1 => {
                         release.unwrap().await.unwrap();
                         Some((Ok(Frame::data(Bytes::from_static(b"data: {\"n\":2}\n\n"))), (2, None)))
@@ -558,7 +563,7 @@ fn two_chunks(release: oneshot::Receiver<()>) -> Handler {
 async fn streamed_chunks_reach_the_client_as_they_arrive() {
     // The second chunk waits until the client has read the first.
     let (release_tx, release_rx) = oneshot::channel::<()>();
-    let handler = two_chunks(release_rx);
+    let handler = two_chunks("data: {\"n\":1}\n\n", release_rx);
     let origin = Origin::start(&[b"h2", b"http/1.1"], handler).await;
     let (sink, mut rows) = TestSink::new(false);
     let s = setup(&origin, Some(sink), TEST_TIMEOUT).await;
@@ -573,6 +578,38 @@ async fn streamed_chunks_reach_the_client_as_they_arrive() {
         assert!(rest.is_empty(), "{rest:?}");
     }
     assert_eq!(next_capture(&mut rows).await.response_bytes, b"data: {\"n\":1}\n\ndata: {\"n\":2}\n\n");
+    s.proxy.stop().await;
+}
+
+#[tokio::test]
+async fn client_hangup_keeps_usage_seen_in_the_stream() {
+    const FIRST_CHUNK: &str = concat!(
+        "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":10,\"cachedContentTokenCount\":4,",
+        "\"candidatesTokenCount\":3,\"thoughtsTokenCount\":2}}}\n\n"
+    );
+    let (_keep_stream_open, wait) = oneshot::channel();
+    let origin = Origin::start(&[b"h2"], two_chunks(FIRST_CHUNK, wait)).await;
+    let (sink, mut captures) = TestSink::new(false);
+    let h = harness_with_gemini_prices().await;
+    let capture = Arc::new(LoggedCapture { export: sink, db: h.state.db.clone(), catalog: h.state.catalog.clone() });
+    let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
+    let s = setup_dialer(h, dialer, Some(capture), TEST_TIMEOUT, origin.ca.clone(), vec![]).await;
+    let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
+    let body = REQUEST_BODY.replace("gemini-3-pro", "gemini-4-neon");
+    let mut response = model_request(&client).body(body).send().await.unwrap();
+    assert_eq!(response.version(), http::Version::HTTP_2);
+    assert_eq!(response.chunk().await.unwrap().unwrap(), FIRST_CHUNK);
+    drop(response);
+
+    let capture = next_capture(&mut captures).await;
+    assert_eq!(capture.error.as_deref(), Some("proxy_error: the connection closed before the response ended"));
+    let (status, input, cached, output, cost): (u16, Option<i64>, Option<i64>, Option<i64>, Option<f64>) =
+        sqlx::query_as("SELECT status, input_tokens, cached_tokens, output_tokens, api_equivalent_cost FROM request_log")
+            .fetch_one(&s.h.state.db.pool)
+            .await
+            .unwrap();
+    assert_eq!((status, input, cached, output), (200, Some(10), Some(4), Some(5)));
+    assert!((cost.unwrap() - 0.18).abs() < 1e-12);
     s.proxy.stop().await;
 }
 
@@ -599,7 +636,7 @@ async fn failed_export_does_not_interrupt_the_next_live_stream() {
     )
     .unwrap();
     let (release, wait) = oneshot::channel();
-    let streaming = two_chunks(wait);
+    let streaming = two_chunks("data: {\"n\":1}\n\n", wait);
     let origin = Origin::start(
         &[b"h2", b"http/1.1"],
         Arc::new(move |request| {
@@ -949,7 +986,7 @@ async fn each_failure_gives_its_answer_and_its_row() {
 #[tokio::test]
 async fn shutdown_lets_a_request_in_flight_finish() {
     let (release_tx, release_rx) = oneshot::channel::<()>();
-    let origin = Origin::start(&[b"h2", b"http/1.1"], two_chunks(release_rx)).await;
+    let origin = Origin::start(&[b"h2", b"http/1.1"], two_chunks("data: {\"n\":1}\n\n", release_rx)).await;
     let (sink, mut rows) = TestSink::new(false);
     let s = setup(&origin, Some(sink), TEST_TIMEOUT).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], false);

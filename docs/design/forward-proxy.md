@@ -318,9 +318,9 @@ The envelope is the one gemini-cli's Code Assist client uses (`CaGenerateContent
 
 ### Request log and pricing
 
-Each submitted model capture writes one SQLite request-log row. It uses the client key ID, destination host as provider, request path without its query, status, model and session digest, with a null account. A complete capture provides the last reported token counts. If the relay ends early or capture loses metadata, token counts and price stay unknown. The Usage screen and `GET /admin/usage/intervals` include these rows. An interval counts the request when the log inserts it.
+Each submitted model capture writes one SQLite request-log row with the client key ID, destination host as provider, request path without its query, status, model and session digest, with a null account. The last token counts seen are kept even when the relay ends early, provided the capture read the metadata without gaps. The Usage screen, `GET /admin/usage` and `GET /admin/usage/intervals` include these rows. Failed requests can appear among recent errors. An interval counts the request when the log inserts it. The digest is used for usage attribution only. Forward-proxy requests create no Sessions entry and count against no policy limit, including when counters are rebuilt after a restart.
 
-The log prices the known counts with the [model catalog](model-metadata.md) at completion. Lookup uses the capture host and model, then the `gemini/<model>` entry for Gemini model names, then the bare model. An existing `catalog.metadata` override keyed by `<capture-host>/<model>` can choose a registry entry or supply rates. A missing required rate leaves the price unknown. The SQLite row's forward-proxy marker excludes it from rate-limit counters when they are rebuilt after a restart.
+The log prices the known counts with the [model catalog](model-metadata.md) at completion. Lookup uses the capture host and model, then the `gemini/<model>` entry for Gemini model names, then the bare model. When there is no exact Gemini registry entry or override, lookup repeats with the trailing effort suffix (`-low`, `-medium`, `-high` or `-xhigh`) and any preceding `-tiered` removed. The log keeps the original model name. A `catalog.metadata` override keyed by `<capture-host>/<model>` can choose a registry entry or supply rates. A missing required rate leaves the price unknown.
 
 ### Redaction
 
@@ -462,6 +462,7 @@ The tests need neither the Homelab OpenBao nor Google.
   - The row holds no header value and no query string.
   - The provider, model and token counts are filled. They stay filled with `bodies = false`, where the row has no bodies.
   - A model request with a synthetic Code Assist session ID appears once in the request log and the closed interval API, with the expected digest, token counts and list price.
+  - When the client disconnects after receiving a usage event, the request log keeps the token counts and list price observed before the disconnect.
 - **Limits:** with the capture task paused, a response that exactly fills the queue is read completely. One that overflows it leaves the token columns empty; the bodies are whole either way.
 - **A failing destination:** while a ClickHouse destination answers `500` and NATS is disconnected, a streamed response still reaches the client unchanged and at the upstream's pace.
 - **Failures:** each row of [Failures](#failures) gives the client answer and the row it states.
