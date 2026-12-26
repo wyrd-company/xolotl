@@ -94,7 +94,7 @@ SQLite database storing runtime state (cooldowns, usage snapshots, request/MCP l
 | Field | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `path` | `string` | `"xolotl.db"` | `XOLOTL_DATABASE` | Path to the SQLite database file (container image uses /data/xolotl.db). |
-| `retention_days` | `integer` | `90` | — | Days of request log, MCP call log, session history, and tool counts to retain. |
+| `retention_days` | `integer` | `90` | — | Days of request log, MCP call log, session history, tool counts, and quota-window history to retain. The last older quota reading can carry forward into the retained intervals. |
 
 ## `[vault]`
 

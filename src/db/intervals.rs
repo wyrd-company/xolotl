@@ -40,6 +40,7 @@ struct IntervalUsage {
     cache_write_tokens: Option<i64>,
     api_equivalent_cost: Option<f64>,
     priced_requests: i64,
+    unpriced_requests: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,20 +71,23 @@ impl Db {
     pub(crate) async fn log_usage_windows(conn: &mut SqliteConnection, u: &AccountUsage, observed: &[UsageWindow]) -> Result<()> {
         let public: Vec<_> = observed.iter().filter(|w| w.is_public()).collect();
         if !public.is_empty() {
-            // A slow poll can arrive after a newer provider reading. It was never
-            // visible to an older interval and cannot replace the newer reading.
+            // Coalesce the open interval inside the write transaction. A slow
+            // poll cannot replace a newer observation, even across intervals.
             sqlx::query(
-                "INSERT INTO usage_interval_windows (account, name, fetched_at, recorded_at, window)
-                 SELECT a.id, json_extract(w.value, '$.name'), ?1, unixepoch(), w.value
+                "INSERT INTO usage_interval_windows (account, name, fetched_at, starts_at, window)
+                 SELECT a.id, json_extract(w.value, '$.name'), ?1, unixepoch() / ?4 * ?4, w.value
                  FROM usage_interval_accounts a JOIN json_each(?2) w
                  WHERE a.account_id = ?3 AND a.removed_at IS NULL AND ?1 >= COALESCE((
                      SELECT fetched_at FROM usage_interval_windows WHERE account = a.id AND name = json_extract(w.value, '$.name')
-                     ORDER BY recorded_at DESC, id DESC LIMIT 1
-                 ), ?1)",
+                     ORDER BY starts_at DESC LIMIT 1
+                 ), ?1)
+                 ON CONFLICT (account, name, starts_at) DO UPDATE SET
+                     fetched_at = excluded.fetched_at, window = excluded.window",
             )
             .bind(u.fetched_at)
             .bind(serde_json::to_string(&public)?)
             .bind(&u.account_id)
+            .bind(INTERVAL_SECS)
             .execute(conn)
             .await?;
         }
@@ -98,8 +102,8 @@ impl Db {
         sqlx::query(
             "DELETE FROM usage_interval_windows WHERE id IN (
                  SELECT id FROM (
-                     SELECT id, ROW_NUMBER() OVER (PARTITION BY account, name ORDER BY recorded_at DESC, id DESC) AS rank
-                     FROM usage_interval_windows WHERE recorded_at < ?
+                     SELECT id, ROW_NUMBER() OVER (PARTITION BY account, name ORDER BY starts_at DESC) AS rank
+                     FROM usage_interval_windows WHERE starts_at < ?
                  ) WHERE rank > 1
              )",
         )
@@ -128,7 +132,9 @@ impl Db {
                     COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens,
                     COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
                     SUM(cache_write_tokens) AS cache_write_tokens, SUM(api_equivalent_cost ORDER BY id) AS api_equivalent_cost,
-                    COUNT(api_equivalent_cost) AS priced_requests
+                    COUNT(api_equivalent_cost) AS priced_requests,
+                    COUNT(*) FILTER (WHERE status >= 200 AND status < 300 AND api_equivalent_cost IS NULL
+                        AND COALESCE(input_tokens, output_tokens, cached_tokens, cache_write_tokens) IS NOT NULL) AS unpriced_requests
              FROM request_log WHERE ts >= ?2 AND ts < ?3
              GROUP BY starts_at, client_id, session_key, provider, account_id, model
              ORDER BY starts_at, client_id, session_key, provider, account_id, model",
@@ -148,8 +154,8 @@ impl Db {
              LEFT JOIN usage_interval_window_names n ON n.account = a.id AND n.first_seen < b.ends_at
              LEFT JOIN usage_interval_windows w ON w.id = (
                  SELECT id FROM usage_interval_windows
-                 WHERE account = a.id AND name = n.name AND recorded_at < b.ends_at
-                 ORDER BY recorded_at DESC, id DESC LIMIT 1
+                 WHERE account = a.id AND name = n.name AND starts_at < b.ends_at
+                 ORDER BY starts_at DESC LIMIT 1
              )
              ORDER BY b.ends_at, a.account_id, n.name",
         )
@@ -186,18 +192,124 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
 
     use super::*;
+    use crate::db::{RequestRecord, tests::account};
 
     #[tokio::test]
-    async fn upgrade_backfills_retained_requests_and_legacy_readings_then_prunes_whole_intervals() {
+    async fn usage_intervals_waits_for_a_writer_that_already_timestamped_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).await.unwrap();
+        let starts_at = now().div_euclid(INTERVAL_SECS) * INTERVAL_SECS - INTERVAL_SECS;
+        let mut writer = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE usage_interval_retention SET starts_at = ?").bind(starts_at).execute(&mut *writer).await.unwrap();
+        sqlx::query("INSERT INTO request_log (ts, provider, endpoint, status, latency_ms) VALUES (?, 'codex', '/v1/responses', 200, 0)")
+            .bind(starts_at + 1)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        // Poll the report on a separate pooled connection while the row is uncommitted.
+        let report = db.usage_intervals(starts_at, 1);
+        tokio::pin!(report);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut report).await.is_err(), "the report must wait for the writer");
+        writer.commit().await.unwrap();
+        let first = serde_json::to_value(report.await.unwrap()).unwrap();
+        assert_eq!(first["intervals"][0]["usage"][0]["requests"], 1);
+        assert_eq!(serde_json::to_value(db.usage_intervals(starts_at, 1).await.unwrap()).unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn usage_intervals_request_timestamp_is_taken_after_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("state.db")).await.unwrap();
+        let writer = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let request = RequestRecord { provider: "codex".into(), endpoint: "/v1/responses".into(), status: 200, ..Default::default() };
+        let insert = db.log_request(&request);
+        tokio::pin!(insert);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut insert).await.is_err());
+        // Crossing a second is enough to expose a timestamp bound before a wait.
+        let blocked_at = now();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while now() <= blocked_at {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        writer.commit().await.unwrap();
+        insert.await.unwrap();
+        let recorded_at: i64 = sqlx::query_scalar("SELECT ts FROM request_log").fetch_one(&db.pool).await.unwrap();
+        assert!(recorded_at > blocked_at);
+    }
+
+    #[tokio::test]
+    async fn usage_intervals_count_unpriced_usage_separately_from_failures() {
+        let db = Db::in_memory().await.unwrap();
+        let starts_at = now().div_euclid(INTERVAL_SECS) * INTERVAL_SECS - INTERVAL_SECS;
+        sqlx::query("UPDATE usage_interval_retention SET starts_at = ?").bind(starts_at).execute(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO request_log (ts, model, provider, endpoint, status, latency_ms, input_tokens, api_equivalent_cost)
+             VALUES (?1, 'known', 'codex', '/v1/responses', 200, 0, 5, 0),
+                    (?1, 'known', 'codex', '/v1/responses', 429, 0, NULL, NULL),
+                    (?1, 'unknown', 'codex', '/v1/responses', 200, 0, 5, NULL),
+                    (?1, 'unknown', 'codex', '/v1/responses', 502, 0, 3, NULL),
+                    (?1, 'no-usage', 'codex', '/v1/responses', 200, 0, NULL, NULL)",
+        )
+        .bind(starts_at + 1)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let page = db.usage_intervals(starts_at, 1).await.unwrap();
+        let totals: Vec<_> = page.intervals[0]
+            .usage
+            .iter()
+            .map(|row| (row.model.as_deref().unwrap(), row.requests, row.priced_requests, row.unpriced_requests, row.api_equivalent_cost))
+            .collect();
+        assert_eq!(totals, [("known", 2, 1, 0, Some(0.0)), ("no-usage", 1, 0, 0, None), ("unknown", 2, 0, 1, None)]);
+    }
+
+    #[tokio::test]
+    async fn usage_intervals_keeps_at_most_one_reading_per_window_per_interval() {
+        let db = Db::in_memory().await.unwrap();
+        db.upsert_account(&account("example", "codex")).await.unwrap();
+        let fetched_at = now() - INTERVAL_SECS;
+        let observe = |offset: i64, percent: f64| AccountUsage {
+            account_id: "example".into(),
+            fetched_at: fetched_at + offset,
+            windows: vec![UsageWindow { name: "weekly".into(), used_percent: percent, resets_at: None, window_secs: None }],
+            raw: None,
+        };
+        let before = now().div_euclid(INTERVAL_SECS) * INTERVAL_SECS;
+        for offset in 0..24 {
+            db.put_usage(&observe(offset, offset as f64)).await.unwrap();
+        }
+        db.put_usage(&observe(4, 99.0)).await.unwrap();
+        let after = now().div_euclid(INTERVAL_SECS) * INTERVAL_SECS;
+        let rows: Vec<(i64, i64, String)> =
+            sqlx::query_as("SELECT starts_at, fetched_at, window FROM usage_interval_windows ORDER BY starts_at")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert!(rows.first().unwrap().0 >= before);
+        assert!(rows.len() <= ((after - before) / INTERVAL_SECS + 1) as usize);
+        let (_, latest_at, latest) = rows.last().unwrap();
+        assert_eq!(*latest_at, fetched_at + 23);
+        assert_eq!(serde_json::from_str::<UsageWindow>(latest).unwrap().used_percent, 23.0);
+    }
+
+    #[tokio::test]
+    async fn usage_intervals_upgrade_backfills_legacy_readings_and_prunes_whole_intervals() {
         let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run_to(6, &pool).await.unwrap();
         let daily_cutoff = (now() - 86_400).div_euclid(INTERVAL_SECS) * INTERVAL_SECS;
         let early = daily_cutoff - INTERVAL_SECS;
-        let retained = daily_cutoff + 2 * INTERVAL_SECS;
+        let cutoff = daily_cutoff + 150;
+        let retained = daily_cutoff + INTERVAL_SECS;
         sqlx::query("INSERT INTO accounts (id, provider, created_at) VALUES ('test', 'codex', ?)")
             .bind(early)
             .execute(&pool)
@@ -217,10 +329,13 @@ mod tests {
             .unwrap();
         sqlx::query(
             "INSERT INTO request_log (ts, provider, endpoint, status, latency_ms, input_tokens, api_equivalent_cost)
-             VALUES (?, 'codex', '/v1/responses', 200, 0, 12, 0.25), (?, 'codex', '/v1/responses', 200, 0, 6, NULL)",
+             VALUES (?, 'codex', '/v1/responses', 200, 0, 12, 0.25), (?, 'codex', '/v1/responses', 200, 0, 6, NULL),
+                    (?, 'codex', '/v1/responses', 200, 0, 9, NULL), (?, 'codex', '/v1/responses', 200, 0, 3, NULL)",
         )
         .bind(early + 3)
         .bind(retained)
+        .bind(cutoff - 1)
+        .bind(cutoff + 1)
         .execute(&pool)
         .await
         .unwrap();
@@ -237,12 +352,42 @@ mod tests {
                 {"name": "weekly", "used_percent": 30.0, "window_secs": 604800, "resets_at": retained + 3600, "fetched_at": early + 1}
             ])
         );
-        let before_prune = serde_json::to_value(db.usage_intervals(retained, 1).await.unwrap()).unwrap();
-        assert_eq!(db.prune(1).await.unwrap(), 1);
-        let after_prune = serde_json::to_value(db.usage_intervals(retained, 1).await.unwrap()).unwrap();
-        assert!(after_prune["available_from"].as_i64().unwrap() >= daily_cutoff);
-        assert_eq!(after_prune["intervals"], before_prune["intervals"]);
-        let old_cursor = serde_json::to_value(db.usage_intervals(early, 1).await.unwrap()).unwrap();
-        assert_eq!(old_cursor["intervals"][0]["starts_at"], after_prune["available_from"]);
+        // Two more readings straddle the cutoff. The first retained interval
+        // needs the nearer predecessor, even though the account is now removed.
+        sqlx::query(
+            "INSERT INTO usage_interval_windows (account, name, fetched_at, starts_at, window)
+             SELECT id, 'weekly', ?1, ?2, ?3 FROM usage_interval_accounts
+             UNION ALL SELECT id, 'weekly', ?4, ?5, ?6 FROM usage_interval_accounts",
+        )
+        .bind(cutoff - 1)
+        .bind(daily_cutoff)
+        .bind(json!({"name":"weekly", "used_percent":31.0}).to_string())
+        .bind(retained + INTERVAL_SECS + 1)
+        .bind(retained + INTERVAL_SECS)
+        .bind(json!({"name":"weekly", "used_percent":32.0}).to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE usage_interval_accounts SET removed_at = ?")
+            .bind(retained + 2 * INTERVAL_SECS)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let before_prune = serde_json::to_value(db.usage_intervals(daily_cutoff, 3).await.unwrap()).unwrap();
+        assert_eq!(before_prune["intervals"][0]["usage"][0]["requests"], 2);
+        assert_eq!(before_prune["intervals"][1]["accounts"][0]["windows"][0]["fetched_at"], cutoff - 1);
+        assert_eq!(before_prune["intervals"][2]["accounts"][0]["windows"][0]["used_percent"], 32.0);
+
+        assert_eq!(db.prune_at(cutoff).await.unwrap(), 2);
+        let after_prune = serde_json::to_value(db.usage_intervals(early, 3).await.unwrap()).unwrap();
+        assert_eq!(after_prune["available_from"], retained);
+        assert_eq!(&after_prune["intervals"].as_array().unwrap()[..2], &before_prune["intervals"].as_array().unwrap()[1..]);
+        let remaining_in_partial: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_log WHERE ts >= ? AND ts < ?")
+            .bind(daily_cutoff)
+            .bind(retained)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_in_partial, 1);
     }
 }

@@ -34,7 +34,7 @@ Every upstream credential is an account of one kind ([Accounts and account kinds
 | ClickHouse (`export.clickhouse`, optional) | a row for each request of a client key to an account, of any kind: request log fields, the account kind, request and response bodies, the assembled output | Analysis of conversations. Off by default; see [Exchange export](export.md). |
 | NATS JetStream (`export.nats`, optional) | the same rows, one message each or in parts, until ClickHouse loads them and the stream's age limit removes them | Rows survive ClickHouse maintenance, and other readers can consume them. Off by default; see [Exchange export](export.md). |
 | Export spool (`export.spool_dir`, with an export) | each exchange, whole, from its first byte until every destination has stored it | The export's acceptance boundary: nothing passes xolotl that is not on disk. See [Exchange export](export.md#the-spool). |
-| SQLite (`database.path`) | accounts index, cooldowns, usage snapshots, request log and MCP call log, sessions and tool counts (pruned after `retention_days`, default 90) | Cheap, frequently changing state. Holds no secrets and is rebuilt from OpenBao if lost. Rate limit counters are rebuilt from the request log at startup. |
+| SQLite (`database.path`) | accounts index, cooldowns, usage snapshots, request log and MCP call log, sessions, tool counts and quota-window history (pruned after `retention_days`, default 90). An older quota reading can carry forward into retained intervals. | Cheap, frequently changing state. Holds no secrets and is rebuilt from OpenBao if lost. Rate limit counters are rebuilt from the request log at startup. |
 
 `src/vault.rs` is the OpenBao client: AppRole login, re-login on 403, KV v2 get/put/list/delete, versioned reads, check-and-set writes and version destroy. It implements the `SecretStore` trait (`src/secrets.rs`); tests use the in-memory `MemoryStore`.
 
@@ -58,7 +58,7 @@ Started by `server::spawn_background`:
 | `mcp.tools_refresh_secs` (300 s) | Re-read upstream MCP tool lists (only when MCP servers are configured) |
 | 15 s | Retry OpenBao writes of refreshed OAuth credentials that failed: subscription accounts ([details](subscriptions.md#when-the-vault-write-fails)) and MCP server logins |
 | `subscription.usage_poll_secs` (300 s) | Poll each enabled account's usage; this also keeps OAuth tokens fresh |
-| 24 h | Prune the request log, the MCP call log, sessions and tool counts |
+| 24 h | Prune the request log, the MCP call log, sessions, tool counts and quota-window history |
 
 On graceful shutdown the server makes one last attempt to save unsaved credentials, of subscription accounts and of MCP server logins, and logs an error for any that remain.
 

@@ -37,10 +37,10 @@ CREATE TABLE usage_interval_windows (
     account      INTEGER NOT NULL REFERENCES usage_interval_accounts(id) ON DELETE CASCADE,
     name         TEXT NOT NULL,
     fetched_at   INTEGER NOT NULL,
-    recorded_at  INTEGER NOT NULL,
-    window       TEXT NOT NULL
+    starts_at    INTEGER NOT NULL,
+    window       TEXT NOT NULL,
+    UNIQUE (account, name, starts_at)
 );
-CREATE INDEX usage_interval_windows_latest ON usage_interval_windows(account, name, recorded_at DESC, id DESC);
 
 -- Enumerate windows without scanning their observation history on each report.
 CREATE TABLE usage_interval_window_names (
@@ -52,11 +52,12 @@ CREATE TABLE usage_interval_window_names (
 CREATE TRIGGER usage_interval_window_added AFTER INSERT ON usage_interval_windows
 BEGIN
     INSERT OR IGNORE INTO usage_interval_window_names (account, name, first_seen)
-    VALUES (NEW.account, NEW.name, NEW.recorded_at);
+    VALUES (NEW.account, NEW.name, NEW.starts_at);
 END;
 
 -- The last legacy snapshot is the only reading available before the upgrade.
-INSERT INTO usage_interval_windows (account, name, fetched_at, recorded_at, window)
-SELECT a.id, json_extract(w.value, '$.name'), u.fetched_at, u.fetched_at, w.value
+INSERT INTO usage_interval_windows (account, name, fetched_at, starts_at, window)
+SELECT a.id, json_extract(w.value, '$.name'), u.fetched_at, u.fetched_at / 300 * 300, w.value
 FROM account_usage u JOIN usage_interval_accounts a ON a.account_id = u.account_id
-JOIN json_each(u.windows) w WHERE json_extract(w.value, '$.name') <> 'iguana_necktie';
+JOIN json_each(u.windows) w WHERE json_extract(w.value, '$.name') <> 'iguana_necktie'
+ON CONFLICT (account, name, starts_at) DO UPDATE SET window = excluded.window;

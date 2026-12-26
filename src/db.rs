@@ -508,7 +508,10 @@ impl Db {
     }
 
     pub async fn prune(&self, retention_days: u32) -> Result<u64> {
-        let cutoff = now() - i64::from(retention_days) * 86_400;
+        self.prune_at(now() - i64::from(retention_days) * 86_400).await
+    }
+
+    async fn prune_at(&self, cutoff: i64) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
         let r = sqlx::query("DELETE FROM request_log WHERE ts < ?").bind(cutoff).execute(&mut *tx).await?;
         Self::prune_usage_intervals(&mut tx, cutoff).await?;

@@ -155,7 +155,7 @@
           "type": "integer",
           "minimum": 0,
           "default": 90,
-          "description": "Days of request log, MCP call log, session history, and tool counts to retain."
+          "description": "Days of request log, MCP call log, session history, tool counts, and quota-window history to retain. The last older quota reading can carry forward into the retained intervals."
         }
       }
     },

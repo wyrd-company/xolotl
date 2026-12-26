@@ -199,13 +199,14 @@ JSON array of result objects.
 | `provider` | `string` | yes | Provider that served the requests. |
 | `account_id` | `string \| null` | yes | Subscription account ID, or null if no account was used. |
 | `model` | `string \| null` | yes | Logged model name, or null if absent. |
-| `requests` | `integer` | yes | Number of request log rows, including failures. |
+| `requests` | `integer` | yes | Number of request log rows, including failures and requests without token counts. |
 | `input_tokens` | `integer` | yes | Total reported input tokens, including cache reads and writes. |
 | `output_tokens` | `integer` | yes | Total reported output tokens. |
 | `cached_tokens` | `integer` | yes | Total reported input tokens read from cache. |
-| `cache_write_tokens` | `integer \| null` | yes | Total reported input tokens written to cache, or null if none of the rows recorded a count. Older request rows lack this field. |
+| `cache_write_tokens` | `integer \| null` | yes | Total reported input tokens written to cache, or null if none were recorded. Older rows and providers that do not supply `cache_creation_input_tokens` have no count. |
 | `api_equivalent_cost` | `number \| null` | yes | Sum of logged list prices in USD (including known zero prices), or null if `priced_requests` is zero. Prices are fixed when requests are logged. |
-| `priced_requests` | `integer` | yes | Number of requests with a known list price. Compare to `requests` to detect partial pricing. |
+| `priced_requests` | `integer` | yes | Number of requests with a known list price. Requests with a known zero price are included. |
+| `unpriced_requests` | `integer` | yes | Number of successful requests with reported token counts and no list price. Failures and requests without token counts are excluded. |
 
 ### `IntervalAccountWindows`
 
@@ -223,7 +224,7 @@ JSON array of result objects.
 | `used_percent` | `number` | yes | Percentage of the window used, as reported by the provider. |
 | `resets_at` | `integer \| null` | yes | Unix seconds of the advertised reset, or null if unknown. |
 | `window_secs` | `integer \| null` | yes | Window length in seconds, or null if unknown. |
-| `fetched_at` | `integer` | yes | Unix seconds when the provider was read. An older value can carry forward when the provider supplies no new reading for this window. |
+| `fetched_at` | `integer` | yes | Unix seconds when the provider was read. Compare this timestamp with the interval end to see the reading's age. A prior reading carries forward when the provider supplies no new reading for that window. |
 
 ### `ModelsListResponse`
 

@@ -89,7 +89,7 @@ components:
           description: IntervalAccountWindows objects for subscription accounts present immediately before the interval's end.
     IntervalUsageTotal:
       type: object
-      required: [client_id, session_key, provider, account_id, model, requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, api_equivalent_cost, priced_requests]
+      required: [client_id, session_key, provider, account_id, model, requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, api_equivalent_cost, priced_requests, unpriced_requests]
       properties:
         client_id:
           type: [string, 'null']
@@ -108,7 +108,7 @@ components:
           description: Logged model name, or null if absent.
         requests:
           type: integer
-          description: Number of request log rows, including failures.
+          description: Number of request log rows, including failures and requests without token counts.
         input_tokens:
           type: integer
           description: Total reported input tokens, including cache reads and writes.
@@ -120,13 +120,16 @@ components:
           description: Total reported input tokens read from cache.
         cache_write_tokens:
           type: [integer, 'null']
-          description: Total reported input tokens written to cache, or null if none of the rows recorded a count. Older request rows lack this field.
+          description: Total reported input tokens written to cache, or null if none were recorded. Older rows and providers that do not supply `cache_creation_input_tokens` have no count.
         api_equivalent_cost:
           type: [number, 'null']
           description: Sum of logged list prices in USD (including known zero prices), or null if `priced_requests` is zero. Prices are fixed when requests are logged.
         priced_requests:
           type: integer
-          description: Number of requests with a known list price. Compare to `requests` to detect partial pricing.
+          description: Number of requests with a known list price. Requests with a known zero price are included.
+        unpriced_requests:
+          type: integer
+          description: Number of successful requests with reported token counts and no list price. Failures and requests without token counts are excluded.
     IntervalAccountWindows:
       type: object
       required: [account_id, provider, windows]
@@ -160,7 +163,7 @@ components:
           description: Window length in seconds, or null if unknown.
         fetched_at:
           type: integer
-          description: Unix seconds when the provider was read. An older value can carry forward when the provider supplies no new reading for this window.
+          description: Unix seconds when the provider was read. Compare this timestamp with the interval end to see the reading's age. A prior reading carries forward when the provider supplies no new reading for that window.
     ModelsListResponse:
       type: object
       required: [data]
