@@ -1187,6 +1187,7 @@ impl Subscriptions {
 
     /// Merge usage windows observed on a response into the stored snapshot.
     async fn observe_headers(&self, id: &str, provider: SubProvider, h: &reqwest::header::HeaderMap) {
+        let fetched_at = now();
         let windows = match provider {
             SubProvider::Codex => codex::windows_from_headers(h),
             SubProvider::Claude => claude::windows_from_headers(h),
@@ -1196,30 +1197,35 @@ impl Subscriptions {
             return;
         }
         let mut merged = self.db.get_usage(id).await.ok().flatten().map(|u| u.windows).unwrap_or_default();
-        for w in windows {
+        for w in windows.iter().cloned() {
             match merged.iter_mut().find(|m| m.name == w.name) {
                 Some(m) => *m = w,
                 None => merged.push(w),
             }
         }
-        self.record_usage(id, provider, merged, None).await;
+        let usage = AccountUsage { account_id: id.to_owned(), fetched_at, windows: merged, raw: None };
+        self.record_usage(provider, usage, Some(&windows)).await;
     }
 
-    async fn record_usage(&self, id: &str, provider: SubProvider, mut windows: Vec<UsageWindow>, raw: Option<Value>) {
-        windows.retain(UsageWindow::is_public);
+    async fn record_usage(&self, provider: SubProvider, mut usage: AccountUsage, observed: Option<&[UsageWindow]>) {
+        usage.windows.retain(UsageWindow::is_public);
+        let id = &usage.account_id;
         let m = metrics();
-        for w in &windows {
+        for w in &usage.windows {
             m.account_usage.record(
                 w.used_percent,
                 &[
-                    KeyValue::new("account", id.to_string()),
+                    KeyValue::new("account", id.clone()),
                     KeyValue::new("provider", provider.as_str()),
                     KeyValue::new("window", w.name.clone()),
                 ],
             );
         }
-        let usage = AccountUsage { account_id: id.to_string(), fetched_at: now(), windows, raw };
-        if let Err(e) = self.db.put_usage(&usage).await {
+        let result = match observed {
+            Some(windows) => self.db.put_usage_observing(&usage, windows).await,
+            None => self.db.put_usage(&usage).await,
+        };
+        if let Err(e) = result {
             tracing::warn!(account = id, error = %e, "failed to store usage");
         }
     }
@@ -1255,6 +1261,7 @@ impl Subscriptions {
             anyhow::ensure!(status.is_success(), "usage request failed: {status}: {}", text.chars().take(200).collect::<String>());
             break serde_json::from_str(&text).context("usage response is not JSON")?;
         };
+        let fetched_at = now();
         let (windows, plan) = match provider {
             SubProvider::Codex => codex::parse_usage(&body),
             SubProvider::Claude => (claude::parse_usage(&body), None),
@@ -1297,7 +1304,8 @@ impl Subscriptions {
             anyhow::ensure!(body.is_object(), "Claude usage response is not an object");
             body["reset_credits"] = serde_json::to_value(claude::parse_reset_credits(&body, t))?;
         }
-        self.record_usage(id, provider, windows, Some(body)).await;
+        let usage = AccountUsage { account_id: id.to_owned(), fetched_at, windows, raw: Some(body) };
+        self.record_usage(provider, usage, None).await;
         self.db.get_usage(id).await?.context("usage vanished")
     }
 

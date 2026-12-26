@@ -129,6 +129,7 @@ Administration endpoints for policies, client keys, accounts, providers, catalog
 | `DELETE` | `/admin/providers/{name}` | `admin` | — | Remove a runtime provider account — Deletes a runtime provider account and its stored key when no policy references it. | `200`: Provider removed. (`application/json`: [`JsonObject`](#jsonobject)) |
 | `POST` | `/admin/providers/{name}/key` | `admin` | `application/json`: [`ProviderKeyRequest`](#providerkeyrequest) | Store or replace a provider API key — Saves `api_key` in OpenBao for a provider account and triggers model discovery. | `200`: Key save and discovery outcome JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
 | `GET` | `/admin/usage` | `admin` | — | Query aggregated LLM usage — Aggregates requests, errors, and tokens from the request log grouped by `client`, `account`, `provider`, or `model` with optional `since_secs` and exact-match filters. | `200`: JSON array of usage rows. (`application/json`: [`JsonArray`](#jsonarray)) |
+| `GET` | `/admin/usage/intervals` | `admin` | — | Report closed five-minute usage intervals — Supply `since` as an inclusive Unix timestamp divisible by 300. `limit` defaults to 288 intervals and accepts 1 to 288. Pass `next_since` on the next call. Each interval contains request totals grouped by client key, session, provider, account and model, plus each account's latest recorded readings before the end. A closed interval is stable while retained. Use `available_from` to detect a gap when the start has aged out. | `200`: A page of closed intervals and the cursor for the next read. (`application/json`: [`UsageIntervalPage`](#usageintervalpage)); `400`: Missing or invalid query parameters. (`application/json`: [`AdminError`](#adminerror)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Credentials lack the admin scope. (`application/json`: [`AdminError`](#adminerror)) |
 | `GET` | `/admin/sessions` | `admin` | — | List recent LLM sessions — Returns the most recent tracked conversations with context size, cache hit ratio, and context-lock state. | `200`: JSON array of session summaries. (`application/json`: [`JsonArray`](#jsonarray)) |
 | `GET` | `/admin/tools` | `admin` | — | List LLM tool call counts — Returns counts of tool calls observed in LLM responses, optionally filtered by client. | `200`: JSON array of tool call counts. (`application/json`: [`JsonArray`](#jsonarray)) |
 | `GET` | `/admin/mcp/servers` | `admin` | — | List upstream MCP servers — Returns configured and runtime MCP servers with connection state, tool count, and secret/OAuth status. | `200`: JSON array of MCP server summaries. (`application/json`: [`JsonArray`](#jsonarray)) |
@@ -171,6 +172,58 @@ JSON object payload matching the upstream or endpoint-specific wire schema.
 ### `JsonArray`
 
 JSON array of result objects.
+
+### `UsageIntervalPage`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `available_from` | `integer` | yes | Earliest retained interval start as Unix seconds. If it is greater than the requested `since`, the older range is unavailable. |
+| `next_since` | `integer` | yes | Pass this value as `since` on the next request. If `intervals` is empty, there is no closed interval at this cursor yet. |
+| `intervals` | `array` | yes | Closed UsageInterval objects in time order, including intervals with no requests. |
+
+### `UsageInterval`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `starts_at` | `integer` | yes | Inclusive interval start as Unix seconds, a multiple of 300. |
+| `ends_at` | `integer` | yes | Exclusive interval end as Unix seconds. |
+| `usage` | `array` | yes | IntervalUsageTotal objects for the requests logged in this interval. |
+| `accounts` | `array` | yes | IntervalAccountWindows objects for subscription accounts present immediately before the interval's end. |
+
+### `IntervalUsageTotal`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `client_id` | `string \| null` | yes | Client key ID, or null if the log row has no client key. |
+| `session_key` | `string \| null` | yes | Session digest, or null if the log row has no session. |
+| `provider` | `string` | yes | Provider that served the requests. |
+| `account_id` | `string \| null` | yes | Subscription account ID, or null if no account was used. |
+| `model` | `string \| null` | yes | Logged model name, or null if absent. |
+| `requests` | `integer` | yes | Number of request log rows, including failures. |
+| `input_tokens` | `integer` | yes | Total reported input tokens, including cache reads and writes. |
+| `output_tokens` | `integer` | yes | Total reported output tokens. |
+| `cached_tokens` | `integer` | yes | Total reported input tokens read from cache. |
+| `cache_write_tokens` | `integer \| null` | yes | Total reported input tokens written to cache, or null if none of the rows recorded a count. Older request rows lack this field. |
+| `api_equivalent_cost` | `number \| null` | yes | Sum of logged list prices in USD (including known zero prices), or null if `priced_requests` is zero. Prices are fixed when requests are logged. |
+| `priced_requests` | `integer` | yes | Number of requests with a known list price. Compare to `requests` to detect partial pricing. |
+
+### `IntervalAccountWindows`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `account_id` | `string` | yes | Subscription account ID. |
+| `provider` | `string` | yes | Subscription provider. |
+| `windows` | `array \| null` | yes | Latest recorded IntervalWindowReading for each observed window, or null when no window reading was available. |
+
+### `IntervalWindowReading`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | Name of the quota window. |
+| `used_percent` | `number` | yes | Percentage of the window used, as reported by the provider. |
+| `resets_at` | `integer \| null` | yes | Unix seconds of the advertised reset, or null if unknown. |
+| `window_secs` | `integer \| null` | yes | Window length in seconds, or null if unknown. |
+| `fetched_at` | `integer` | yes | Unix seconds when the provider was read. An older value can carry forward when the provider supplies no new reading for this window. |
 
 ### `ModelsListResponse`
 

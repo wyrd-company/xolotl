@@ -245,6 +245,7 @@ impl Accounting {
         self.record.input_tokens = usage.input;
         self.record.output_tokens = usage.output;
         self.record.cached_tokens = usage.cached;
+        self.record.cache_write_tokens = usage.cache_write;
         self.record.latency_ms = self.started.elapsed().as_millis() as i64;
         if let Some(s) = &self.session {
             self.record.session_key = Some(s.key().to_string());

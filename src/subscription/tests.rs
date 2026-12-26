@@ -247,8 +247,12 @@ async fn all_codex_accounts_cooling_report_the_first_to_reset() {
         resets_at: Some(now() + secs / 10),
         window_secs: Some(secs),
     };
-    subs.record_usage(&a.id, SubProvider::Codex, vec![window("5h", 100.0, 18_000), window("7d", 90.0, 604_800)], None).await;
-    subs.record_usage(&b.id, SubProvider::Codex, vec![window("7d", 35.0, 604_800), window("5h", 100.0, 18_000)], None).await;
+    for (account_id, windows) in [
+        (a.id.clone(), vec![window("5h", 100.0, 18_000), window("7d", 90.0, 604_800)]),
+        (b.id.clone(), vec![window("7d", 35.0, 604_800), window("5h", 100.0, 18_000)]),
+    ] {
+        subs.record_usage(SubProvider::Codex, AccountUsage { account_id, fetched_at: now(), windows, raw: None }, None).await;
+    }
 
     let resp = subs
         .execute(
@@ -287,8 +291,10 @@ async fn all_codex_accounts_cooling_respect_policy_limits() {
     subs.db.set_cooldown(&a.id, now() + 10, "quota exhausted").await.unwrap();
     subs.db.set_cooldown(&b.id, now() + 20, "quota exhausted").await.unwrap();
     let window = |used: f64| UsageWindow { name: "5h".into(), used_percent: used, resets_at: None, window_secs: Some(18_000) };
-    subs.record_usage(&a.id, SubProvider::Codex, vec![window(100.0)], None).await;
-    subs.record_usage(&b.id, SubProvider::Codex, vec![window(80.0)], None).await;
+    for (account_id, percent) in [(a.id.clone(), 100.0), (b.id.clone(), 80.0)] {
+        let usage = AccountUsage { account_id, fetched_at: now(), windows: vec![window(percent)], raw: None };
+        subs.record_usage(SubProvider::Codex, usage, None).await;
+    }
     let mut p = any_policy();
     // Both limits are reached; the day limit, not the first one checked, sets when a can serve.
     p.limits

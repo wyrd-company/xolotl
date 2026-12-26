@@ -24,6 +24,7 @@ use crate::subscription::{Credential, SubProvider, auth_index};
 mod api_accounts;
 mod context;
 mod provider_paths;
+mod usage_intervals;
 
 pub(crate) struct Harness {
     pub(crate) state: AppState,

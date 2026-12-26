@@ -104,6 +104,10 @@ The internal `iguana_necktie` bucket is excluded from parsing, stored-snapshot r
 
 Windows are stored per account in SQLite, shown by `xolotl accounts list` / `usage`, exported as `xolotl.account.usage_percent`, and used by selection (soft limit, least-used).
 
+The [closed usage interval report](sessions.md#closed-usage-intervals) keeps a history of normalized quota readings by account and window. Each reading carries the provider observation time and becomes eligible for intervals when SQLite records it. A poll or response header updates the history for the windows it reports. When it omits a window or fails, the last recorded reading for that window keeps its original observation time. A delayed observation whose provider read predates the latest one leaves that latest reading in place.
+
+An interval includes the accounts present immediately before it ended. `windows: null` means no reading was available for that account at that boundary. Account removal and re-addition begin a new lifetime for the report, keeping already closed intervals stable. History retains the last reading before the request-log cutoff when it can still be carried into a retained interval. Upgrades start with the one stored snapshot per account, dated by that snapshot's original fetch time. Historical provider bodies, reset credits and credentials are excluded from the interval report.
+
 ### What a Codex client sees
 
 The Codex CLI reads usage from two places:

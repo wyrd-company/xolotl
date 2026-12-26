@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 
+mod intervals;
+pub(crate) use intervals::{INTERVAL_SECS, MAX_INTERVALS};
+
 pub fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
@@ -84,6 +87,7 @@ pub struct RequestRecord {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cached_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
     pub api_equivalent_cost: Option<f64>,
     pub latency_ms: i64,
     pub trace_id: Option<String>,
@@ -354,6 +358,12 @@ impl Db {
     // ---- usage snapshots ----
 
     pub async fn put_usage(&self, u: &AccountUsage) -> Result<()> {
+        self.put_usage_observing(u, &u.windows).await
+    }
+
+    /// Save the current snapshot, recording only windows observed this time.
+    pub(crate) async fn put_usage_observing(&self, u: &AccountUsage, observed: &[UsageWindow]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO account_usage (account_id, fetched_at, windows, raw) VALUES (?, ?, ?, ?)
              ON CONFLICT(account_id) DO UPDATE SET fetched_at = excluded.fetched_at,
@@ -363,8 +373,10 @@ impl Db {
         .bind(u.fetched_at)
         .bind(serde_json::to_string(&u.windows)?)
         .bind(u.raw.as_ref().map(|r| r.to_string()))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        Self::log_usage_windows(&mut tx, u, observed).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -401,10 +413,10 @@ impl Db {
         sqlx::query(
             "INSERT INTO request_log (ts, started_at, client_id, provider, account_id, model, endpoint, status,
                input_tokens, output_tokens, cached_tokens, latency_ms, trace_id, api_equivalent_cost,
-               session_key, context_tokens, context_window)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               session_key, context_tokens, context_window, cache_write_tokens)
+             VALUES (unixepoch(), ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                     ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )
-        .bind(now())
         .bind(r.started_at)
         .bind(&r.client_id)
         .bind(&r.provider)
@@ -421,6 +433,7 @@ impl Db {
         .bind(&r.session_key)
         .bind(r.context_tokens)
         .bind(r.context_window)
+        .bind(r.cache_write_tokens)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -496,7 +509,10 @@ impl Db {
 
     pub async fn prune(&self, retention_days: u32) -> Result<u64> {
         let cutoff = now() - i64::from(retention_days) * 86_400;
-        let r = sqlx::query("DELETE FROM request_log WHERE ts < ?").bind(cutoff).execute(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query("DELETE FROM request_log WHERE ts < ?").bind(cutoff).execute(&mut *tx).await?;
+        Self::prune_usage_intervals(&mut tx, cutoff).await?;
+        tx.commit().await?;
         let m = sqlx::query("DELETE FROM mcp_call_log WHERE ts < ?").bind(cutoff).execute(&self.pool).await?;
         let s = self.prune_sessions(cutoff).await?;
         Ok(r.rows_affected() + m.rows_affected() + s)

@@ -52,6 +52,115 @@ components:
         type: object
         additionalProperties: true
       description: JSON array of result objects.
+    UsageIntervalPage:
+      type: object
+      required: [available_from, next_since, intervals]
+      properties:
+        available_from:
+          type: integer
+          description: Earliest retained interval start as Unix seconds. If it is greater than the requested `since`, the older range is unavailable.
+        next_since:
+          type: integer
+          description: Pass this value as `since` on the next request. If `intervals` is empty, there is no closed interval at this cursor yet.
+        intervals:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsageInterval'
+          description: Closed UsageInterval objects in time order, including intervals with no requests.
+    UsageInterval:
+      type: object
+      required: [starts_at, ends_at, usage, accounts]
+      properties:
+        starts_at:
+          type: integer
+          description: Inclusive interval start as Unix seconds, a multiple of 300.
+        ends_at:
+          type: integer
+          description: Exclusive interval end as Unix seconds.
+        usage:
+          type: array
+          items:
+            $ref: '#/components/schemas/IntervalUsageTotal'
+          description: IntervalUsageTotal objects for the requests logged in this interval.
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/IntervalAccountWindows'
+          description: IntervalAccountWindows objects for subscription accounts present immediately before the interval's end.
+    IntervalUsageTotal:
+      type: object
+      required: [client_id, session_key, provider, account_id, model, requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, api_equivalent_cost, priced_requests]
+      properties:
+        client_id:
+          type: [string, 'null']
+          description: Client key ID, or null if the log row has no client key.
+        session_key:
+          type: [string, 'null']
+          description: Session digest, or null if the log row has no session.
+        provider:
+          type: string
+          description: Provider that served the requests.
+        account_id:
+          type: [string, 'null']
+          description: Subscription account ID, or null if no account was used.
+        model:
+          type: [string, 'null']
+          description: Logged model name, or null if absent.
+        requests:
+          type: integer
+          description: Number of request log rows, including failures.
+        input_tokens:
+          type: integer
+          description: Total reported input tokens, including cache reads and writes.
+        output_tokens:
+          type: integer
+          description: Total reported output tokens.
+        cached_tokens:
+          type: integer
+          description: Total reported input tokens read from cache.
+        cache_write_tokens:
+          type: [integer, 'null']
+          description: Total reported input tokens written to cache, or null if none of the rows recorded a count. Older request rows lack this field.
+        api_equivalent_cost:
+          type: [number, 'null']
+          description: Sum of logged list prices in USD (including known zero prices), or null if `priced_requests` is zero. Prices are fixed when requests are logged.
+        priced_requests:
+          type: integer
+          description: Number of requests with a known list price. Compare to `requests` to detect partial pricing.
+    IntervalAccountWindows:
+      type: object
+      required: [account_id, provider, windows]
+      properties:
+        account_id:
+          type: string
+          description: Subscription account ID.
+        provider:
+          type: string
+          description: Subscription provider.
+        windows:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/IntervalWindowReading'
+          description: Latest recorded IntervalWindowReading for each observed window, or null when no window reading was available.
+    IntervalWindowReading:
+      type: object
+      required: [name, used_percent, resets_at, window_secs, fetched_at]
+      properties:
+        name:
+          type: string
+          description: Name of the quota window.
+        used_percent:
+          type: number
+          description: Percentage of the window used, as reported by the provider.
+        resets_at:
+          type: [integer, 'null']
+          description: Unix seconds of the advertised reset, or null if unknown.
+        window_secs:
+          type: [integer, 'null']
+          description: Window length in seconds, or null if unknown.
+        fetched_at:
+          type: integer
+          description: Unix seconds when the provider was read. An older value can carry forward when the provider supplies no new reading for this window.
     ModelsListResponse:
       type: object
       required: [data]
@@ -2127,6 +2236,56 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonArray'
+  /admin/usage/intervals:
+    get:
+      tags: [Admin API]
+      summary: Report closed five-minute usage intervals
+      description: Supply `since` as an inclusive Unix timestamp divisible by 300. `limit` defaults to 288 intervals and accepts 1 to 288. Pass `next_since` on the next call. Each interval contains request totals grouped by client key, session, provider, account and model, plus each account's latest recorded readings before the end. A closed interval is stable while retained. Use `available_from` to detect a gap when the start has aged out.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: since
+          in: query
+          required: true
+          description: UTC-aligned interval start in nonnegative Unix seconds. Use 0 to begin at the oldest retained interval.
+          schema:
+            type: integer
+            minimum: 0
+            multipleOf: 300
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of intervals to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 288
+            default: 288
+      responses:
+        '200':
+          description: A page of closed intervals and the cursor for the next read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageIntervalPage'
+        '400':
+          description: Missing or invalid query parameters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the admin scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /admin/sessions:
     get:
       tags: [Admin API]

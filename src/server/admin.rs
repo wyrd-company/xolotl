@@ -18,7 +18,7 @@ use super::{AppState, authorize, json_error};
 use crate::accounts::{AccountKind, AddMethod};
 use crate::catalog::DiscoveryStatus;
 use crate::config::{ProviderConfig, ProviderKind};
-use crate::db::{UsageFilter, now};
+use crate::db::{INTERVAL_SECS, MAX_INTERVALS, UsageFilter, now};
 use crate::gateway::{ProviderChangeError, ProviderEntry};
 use crate::keys::{InvalidIssue, IssueRequest, Issued, NotPermitted, Principal, Revoked, Scope};
 use crate::limits::Meter;
@@ -61,6 +61,7 @@ pub fn router() -> Router<AppState> {
         .route("/providers/{name}", axum::routing::put(update_provider).delete(remove_provider))
         .route("/providers/{name}/key", post(set_provider_key))
         .route("/usage", get(usage))
+        .route("/usage/intervals", get(usage_intervals))
         .route("/sessions", get(sessions))
         .route("/tools", get(tools))
         .route("/mcp/servers", get(mcp_servers).post(mcp_create_server))
@@ -813,6 +814,29 @@ async fn usage(State(s): State<AppState>, h: HeaderMap, Query(q): Query<UsageQue
     let mut rows = s.db.usage_summary(&q.group_by, now() - q.since_secs, &filter).await.map_err(bad)?;
     let _ = &mut rows;
     ok(rows)
+}
+
+#[derive(Deserialize)]
+struct UsageIntervalsQuery {
+    since: i64,
+    limit: Option<u16>,
+}
+
+async fn usage_intervals(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    query: Result<Query<UsageIntervalsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Res {
+    admin(&s, &h).await?;
+    let Query(q) = query.map_err(|e| bad(e.into()))?;
+    if q.since < 0 || q.since % INTERVAL_SECS != 0 {
+        return Err(json_error(StatusCode::BAD_REQUEST, "since must be a nonnegative Unix timestamp divisible by 300"));
+    }
+    let limit = q.limit.unwrap_or(MAX_INTERVALS);
+    if !(1..=MAX_INTERVALS).contains(&limit) {
+        return Err(json_error(StatusCode::BAD_REQUEST, format!("limit must be between 1 and {MAX_INTERVALS}")));
+    }
+    ok(s.db.usage_intervals(q.since, limit).await.map_err(internal)?)
 }
 
 #[derive(Deserialize)]

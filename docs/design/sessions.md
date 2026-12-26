@@ -31,6 +31,14 @@ A request's size is the upstream's reported input tokens, cached and uncached, w
 
 Metrics carry provider and model, never the session key, so that their cardinality stays bounded.
 
+### Closed usage intervals
+
+`GET /admin/usage/intervals` pages five-minute UTC intervals from the request log, including intervals where no requests were logged. A request belongs to `[starts_at, ends_at)` by its SQLite write time. Requests that finish or reach storage late therefore appear in the interval where they were logged. The report acquires the SQLite write lock before choosing the last closed interval so an in-flight write cannot appear in an interval after it has been served.
+
+Rows group by client key ID, session digest, provider, account and model. The report adds the logged token counts and the list price computed at request time. Cache reads and writes are parts of the input total. A price can be unknown, and `priced_requests` tells callers how many of the requests contribute to the price sum. Older rows are used as stored, including missing session digests, cache write counts or prices. The response has totals and identifiers only.
+
+The retention task advances the earliest reportable boundary past any interval whose request rows can be partially pruned. Clients can start at `since=0` to read from that boundary, then reuse `next_since` to continue or poll for new closures. The report also includes [account window readings](subscriptions.md#usage) as of each boundary. It uses the same admin access as the existing usage summary.
+
 ## Context lock
 
 A successful request whose session has reached `sessions.lock_tokens` (default 60 000, 0 disables) forms a lock on what served it: the requested name, the provider and model, and the account when there is one. A provider account has no pooled account to stay on, so there the lock only shows where the session's cache is.
