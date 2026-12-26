@@ -295,6 +295,7 @@ mod tests {
                 .fetch_all(&db.pool)
                 .await
                 .unwrap();
+        assert!(rows.iter().all(|row| row.0 % INTERVAL_SECS == 0));
         assert!(rows.first().unwrap().0 >= before);
         assert!(rows.len() <= ((after - before) / INTERVAL_SECS + 1) as usize);
         let (_, latest_at, latest) = rows.last().unwrap();
