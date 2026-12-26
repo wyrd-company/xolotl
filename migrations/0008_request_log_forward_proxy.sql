@@ -1,0 +1,1 @@
+ALTER TABLE request_log ADD COLUMN forward_proxy INTEGER NOT NULL DEFAULT 0;

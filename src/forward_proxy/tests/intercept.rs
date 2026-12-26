@@ -14,8 +14,10 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 use super::*;
 use crate::context::SessionId;
-use crate::forward_proxy::capture::{CaptureHold, Forwarded};
+use crate::db::{INTERVAL_SECS, now};
+use crate::forward_proxy::capture::{CaptureHold, Forwarded, LoggedCapture};
 use crate::forward_proxy::testpki::TestPki;
+use crate::server::tests::Harness;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type TestBody = UnsyncBoxBody<Bytes, BoxError>;
@@ -214,7 +216,7 @@ struct Setup {
     proxy: Proxy,
     pki: TestPki,
     key: String,
-    h: crate::server::tests::Harness,
+    h: Harness,
 }
 
 async fn setup(origin: &Origin, capture: Option<Arc<dyn CaptureSink>>, idle: Duration) -> Setup {
@@ -224,17 +226,17 @@ async fn setup(origin: &Origin, capture: Option<Arc<dyn CaptureSink>>, idle: Dur
 /// A proxy whose capture host is `origin`, verified against `upstream_ca`.
 async fn setup_with(origin: &Origin, capture: Option<Arc<dyn CaptureSink>>, idle: Duration, upstream_ca: CertificateDer<'static>) -> Setup {
     let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
-    setup_dialer(dialer, capture, idle, upstream_ca, vec![]).await
+    setup_dialer(harness().await, dialer, capture, idle, upstream_ca, vec![]).await
 }
 
 async fn setup_dialer(
+    h: Harness,
     dialer: Arc<TestDialer>,
     capture: Option<Arc<dyn CaptureSink>>,
     idle: Duration,
     upstream_ca: CertificateDer<'static>,
     ports: Vec<u16>,
 ) -> Setup {
-    let h = harness().await;
     let key = h.key(egress_policy()).await;
     let pki = TestPki::start(&[CAPTURE], &[CAPTURE]).await;
     let interception =
@@ -416,7 +418,7 @@ async fn an_http2_head_response_keeps_the_content_length_without_a_body() {
 }
 
 #[tokio::test]
-async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
+async fn model_posts_export_one_exchange_and_report_one_priced_usage_row() {
     let clickhouse = wiremock::MockServer::start().await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).expect(1).mount(&clickhouse).await;
     crate::export::testing::clickhouse_columns(&clickhouse).await;
@@ -425,10 +427,29 @@ async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     let export = Exporter::new(spool.path(), 1 << 30, vec![crate::export::clickhouse::start(cfg, None, None).unwrap()]).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let origin = Origin::start(&[b"h2", b"http/1.1"], recording(seen.clone())).await;
-    let s = setup(&origin, Some(export.clone()), TEST_TIMEOUT).await;
+    let h = harness().await;
+    let model_name = "gemini-4-neon";
+    Mock::given(method("GET"))
+        .and(path("/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "gemini/gemini-4-neon": {
+                "input_cost_per_token": 0.01, "output_cost_per_token": 0.02, "cache_read_input_token_cost": 0.005
+            }
+        })))
+        .expect(1)
+        .mount(&h.upstream)
+        .await;
+    h.state.catalog.refresh_metadata(&reqwest::Client::new()).await;
+    let capture = Arc::new(LoggedCapture { export: export.clone(), db: h.state.db.clone(), catalog: h.state.catalog.clone() });
+    let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
+    let s = setup_dialer(h, dialer, Some(capture), TEST_TIMEOUT, origin.ca.clone(), vec![]).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root, &origin.ca], false);
 
-    let request_body = REQUEST_BODY.replace("session_id", "sessionId");
+    // Independently calculated from the signed FNV-1a of the synthetic conversation
+    // ID 9f5f6cdc-5117-4d3b-9096-d7a8c45301f9, as Broam would do.
+    let raw_session = "-3347837234397013453";
+    let digest = "a2f240e8f4513a3e05a0088b2e0942d1";
+    let request_body = REQUEST_BODY.replace("session_id", "sessionId").replace("sess-1", raw_session).replace("gemini-3-pro", model_name);
     let compressed_request = gzip(&request_body).await;
     let mut model = model_request(&client).header("content-encoding", "gzip").body(compressed_request.clone()).build().unwrap();
     model.url_mut().query_pairs_mut().append_pair("compressed", "1");
@@ -464,13 +485,47 @@ async fn model_posts_export_one_clickhouse_row_without_headers_or_oauth() {
     assert_eq!((row.client_id.as_str(), row.provider.as_str(), row.account_kind.as_str()), ("egress/client", CAPTURE, "forward-proxy"));
     assert!(row.account_id.is_empty() && row.context_window.is_none() && row.cost.is_none());
     assert_eq!((row.client_endpoint.as_str(), row.endpoint.as_str()), (MODEL_PATH, MODEL_PATH));
-    assert_eq!((row.model.as_str(), row.upstream_model.as_str()), ("gemini-3-pro", "gemini-3-pro"));
-    assert_eq!((row.session_source.as_str(), row.session_key), ("cloud-code", SessionId::sent("cloud-code", "sess-1").key));
+    assert_eq!((row.model.as_str(), row.upstream_model.as_str()), (model_name, model_name));
+    assert_eq!((row.session_source.as_str(), row.session_key.as_str()), ("cloud-code", digest));
     assert_eq!((row.input_tokens, row.output_tokens, row.cached_tokens), (Some(10), Some(5), Some(4)));
     assert_eq!((row.request.as_str(), row.response.as_str()), (request_body.as_str(), SSE_BODY));
     assert!(row.streamed && row.error.is_empty());
     assert_eq!((row.output_text.as_str(), row.stop_reason.as_str()), ("PONG", "tool_use"));
     assert_eq!(row.tool_calls, ["read_file"]);
+
+    let db = &s.h.state.db;
+    let (client_id, provider, endpoint, status, session_key): (String, String, String, u16, String) =
+        sqlx::query_as("SELECT client_id, provider, endpoint, status, session_key FROM request_log").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(
+        (client_id.as_str(), provider.as_str(), endpoint.as_str(), status, session_key.as_str()),
+        ("egress/client", CAPTURE, MODEL_PATH, 200, digest)
+    );
+    assert!(db.request_counts_since(0).await.unwrap().is_empty(), "limit counters must stay exempt after restart");
+
+    // Move the real log row into a closed interval without waiting on the wall clock.
+    let start = now().div_euclid(INTERVAL_SECS) * INTERVAL_SECS - INTERVAL_SECS;
+    sqlx::query("UPDATE usage_interval_retention SET starts_at = ?").bind(start).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE request_log SET ts = ?").bind(start).execute(&db.pool).await.unwrap();
+    let (status, report) = s.h.call("GET", &format!("/admin/usage/intervals?since={start}&limit=1"), Some(&s.h.admin), None).await;
+    assert_eq!(status, 200, "{report}");
+    let rows = report["intervals"][0]["usage"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let interval = &rows[0];
+    assert_eq!(
+        interval,
+        &json!({
+            "client_id": "egress/client", "provider": CAPTURE, "account_id": null, "model": model_name,
+            "session_key": digest, "requests": 1, "input_tokens": 10, "output_tokens": 5, "cached_tokens": 4,
+            "cache_write_tokens": null, "priced_requests": 1, "unpriced_requests": 0,
+            "api_equivalent_cost": interval["api_equivalent_cost"],
+        })
+    );
+    let expected_cost = 6.0 * 0.01 + 5.0 * 0.02 + 4.0 * 0.005;
+    assert!((interval["api_equivalent_cost"].as_f64().unwrap() - expected_cost).abs() < 1e-12);
+    for private in [raw_session, "PING!", "PONG", "upstream-fixture", &s.key] {
+        assert!(!report.to_string().contains(private), "{private} in the interval report");
+    }
+
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 4);
     assert_eq!(seen[0].headers["content-encoding"], "gzip");
@@ -950,7 +1005,7 @@ async fn each_upstream_connection_checks_the_address_again() {
     // The CONNECT sees a public address; the upstream connection's own lookup sees a private one.
     dialer.capture_answers.lock().unwrap().extend([vec![PUBLIC.parse().unwrap()], vec!["10.0.0.1:443".parse().unwrap()]]);
     let (sink, mut rows) = TestSink::new(false);
-    let s = setup_dialer(dialer.clone(), Some(sink), TEST_TIMEOUT, origin.ca.clone(), vec![]).await;
+    let s = setup_dialer(harness().await, dialer.clone(), Some(sink), TEST_TIMEOUT, origin.ca.clone(), vec![]).await;
     let client = client(&s.proxy, &s.key, &[&s.pki.root], false);
     let response = model_request(&client).send().await.unwrap();
     assert_eq!(response.status(), 502);
@@ -968,7 +1023,7 @@ async fn a_capture_host_on_another_port_is_tunneled() {
     let origin = Origin::start(&[b"h2", b"http/1.1"], recording(seen.clone())).await;
     let dialer = Arc::new(TestDialer { upstream: Some(origin.address), ..Default::default() });
     let (sink, mut rows) = TestSink::new(false);
-    let s = setup_dialer(dialer, Some(sink), TEST_TIMEOUT, origin.ca.clone(), vec![8443]).await;
+    let s = setup_dialer(harness().await, dialer, Some(sink), TEST_TIMEOUT, origin.ca.clone(), vec![8443]).await;
     // Trusting only the origin's CA works only through a tunnel.
     let client = client(&s.proxy, &s.key, &[&origin.ca], false);
     let response = client.post(format!("https://{CAPTURE}:8443{MODEL_PATH}")).body(REQUEST_BODY).send().await.unwrap();

@@ -145,6 +145,10 @@ impl Registry {
             "opencode-go" if model.starts_with("qwen") => "dashscope",
             _ => provider,
         };
+        self.lookup_in_family(provider, family, model, override_)
+    }
+
+    pub(crate) fn lookup_in_family(&self, provider: &str, family: &str, model: &str, override_: Option<&Override>) -> Resolved {
         let candidates = [format!("{provider}/{model}"), format!("{family}/{model}"), model.to_string()];
         let found = if let Some(key) = override_.and_then(|o| o.litellm_key.as_ref()) {
             self.entries.get_key_value(key)

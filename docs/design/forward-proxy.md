@@ -5,7 +5,7 @@ Xolotl runs an HTTPS forward proxy on a listener of its own, for clients that xo
 - **It points `HTTPS_PROXY` at the listener,** with a client key whose policy lists the `egress` scope.
 - **It trusts the CA** that issues xolotl's certificates.
 
-For each host on the capture list, xolotl terminates TLS with a certificate signed through the OpenBao PKI. It forwards each request to the real host unchanged and exports each model request as one exchange ([Exchange export](export.md)). Every other destination passes through as an encrypted tunnel that xolotl does not read. The client keeps its own sign-in, and its upstream credentials reach the upstream untouched.
+For each host on the capture list, xolotl terminates TLS with a certificate signed through the OpenBao PKI. It forwards each request to the real host unchanged, logs each model request for usage reporting, and exports it as one exchange ([Exchange export](export.md)). Every other destination passes through as an encrypted tunnel that xolotl does not read. The client keeps its own sign-in, and its upstream credentials reach the upstream untouched.
 
 `src/forward_proxy/` holds the listener, the tunnels, the interception, the capture and the certificates. `src/vault.rs` signs the certificates, and `src/export/` turns captured requests into rows. User documentation: [Forward proxy](../user/forward-proxy.md).
 
@@ -17,8 +17,8 @@ forward-proxy listener ── key with egress? ── no ──▶ 407 / 403
    │
    ├── host on capture_hosts ──▶ TLS with a certificate for host ──▶ each request forwarded unchanged
    │                                                                  over TLS to host, verified
-   │                                                                  └ model requests: each frame spooled
-   │                                                                     ──▶ Exporter ──▶ ClickHouse, NATS
+   │                                                                  └ model requests ┬──▶ SQLite request log
+   │                                                                                   └──▶ Exporter ──▶ ClickHouse, NATS
    │
    └── any other host ──▶ encrypted tunnel to host:port, bytes copied both ways, not read
 ```
@@ -199,7 +199,7 @@ For each captured request, the export is held open from the moment the request i
   - the outcome from [Failures](#failures), or `dropped`;
   - both counts for each direction;
   - the start time, and the instant forwarding ended.
-- **One submission.** The capture task reads every event before the terminal event, finishes its work, and submits once through its hold. `CaptureHold::submit` writes the row, without its bodies, and hands the spool file to the destinations before it releases the hold.
+- **One submission.** The capture task reads every event before the terminal event and submits once through its hold. The request-log write runs before the export is submitted, outside the forwarding path. A database error is logged and the export still runs. The export writes the row without its bodies, hands the spool file to the destinations, and releases the hold.
 - **The row's facts come from the guard:**
   - **Timing:** `started_at` is the guard's start time, and `latency_ms` runs to the instant forwarding ended. So the capture's own delay changes neither.
   - **Metadata cut short:** a direction whose bytes relayed exceed its bytes queued lost bytes to the reader, so the token columns stay empty. The bodies are whole either way.
@@ -303,7 +303,7 @@ Each destination builds the row from the spool file when it reads it, with the b
 | `output`, `output_text`, `stop_reason` | Assembled from the decoded response; empty with `bodies = false` |
 | `error` | The forwarding or capture failure in `Forwarded.error` in every row. When that field is empty, a row with a response uses `decode::upstream_error` for non-2xx status or the error reported by assembly for 2xx, and then says when a body couldn't be decoded. |
 
-`forward-proxy` is a label in the `account_kind` column, not an `AccountKind`. These requests don't pass through `Accounting`, so they write no request log row, count against no rate limit and record no session. The Usage screen doesn't show them. Their record is the exported row and the [forward-proxy metrics](#telemetry).
+`forward-proxy` is the export's `account_kind` label for this traffic.
 
 `decode::cloudcode::assemble` decodes a Code Assist body, the SSE stream or one JSON object, into an `ir::Response` for these rows.
 - **The envelope:** each SSE `data:` is `{"response": <GenerateContentResponse>, "traceId": ...}`.
@@ -315,6 +315,12 @@ Each destination builds the row from the spool file when it reads it, with the b
   - any other value is `end`.
 
 The envelope is the one gemini-cli's Code Assist client uses (`CaGenerateContentResponse`), around the Gemini API's `GenerateContentResponse`. That `agy` uses it too is assumed, and the live check proves or disproves it ([Tests](#tests)). A body that doesn't decode leaves its copies in the row, and `error` says what failed.
+
+### Request log and pricing
+
+Each submitted model capture writes one SQLite request-log row. It uses the client key ID, destination host as provider, request path without its query, status, model and session digest, with a null account. A complete capture provides the last reported token counts. If the relay ends early or capture loses metadata, token counts and price stay unknown. The Usage screen and `GET /admin/usage/intervals` include these rows. An interval counts the request when the log inserts it.
+
+The log prices the known counts with the [model catalog](model-metadata.md) at completion. Lookup uses the capture host and model, then the `gemini/<model>` entry for Gemini model names, then the bare model. An existing `catalog.metadata` override keyed by `<capture-host>/<model>` can choose a registry entry or supply rates. A missing required rate leaves the price unknown. The SQLite row's forward-proxy marker excludes it from rate-limit counters when they are rebuilt after a restart.
 
 ### Redaction
 
@@ -455,6 +461,7 @@ The tests need neither the Homelab OpenBao nor Google.
   - A model `POST` gives exactly one row in the existing format, with the request, the response and the assembled reply. A non-model request on the same host, and an `OPTIONS` to a model path, give none.
   - The row holds no header value and no query string.
   - The provider, model and token counts are filled. They stay filled with `bodies = false`, where the row has no bodies.
+  - A model request with a synthetic Code Assist session ID appears once in the request log and the closed interval API, with the expected digest, token counts and list price.
 - **Limits:** with the capture task paused, a response that exactly fills the queue is read completely. One that overflows it leaves the token columns empty; the bodies are whole either way.
 - **A failing destination:** while a ClickHouse destination answers `500` and NATS is disconnected, a streamed response still reaches the client unchanged and at the upstream's pace.
 - **Failures:** each row of [Failures](#failures) gives the client answer and the row it states.
@@ -470,6 +477,8 @@ The renewal steps give leaves from the new intermediate.
 - the model;
 - filled token counts;
 - `PING!` in `request` and the reply in `output_text`.
+
+A signed-in checkpoint must also compare the sent Code Assist session with the ID stored beside the request and with the digest computed from the conversation ID. The offline Antigravity API-key mode uses the public Gemini endpoint and doesn't send the Code Assist session field.
 
 A host off the capture list works through the proxy and produces no row.
 

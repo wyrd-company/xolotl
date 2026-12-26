@@ -97,6 +97,8 @@ pub struct RequestRecord {
     pub context_tokens: Option<i64>,
     /// The model's context window, when known.
     pub context_window: Option<i64>,
+    /// Forward-proxy traffic is logged for usage but exempt from LLM policy limits.
+    pub forward_proxy: bool,
 }
 
 /// Requests admitted or tokens finished by one client in one second, for
@@ -413,9 +415,9 @@ impl Db {
         sqlx::query(
             "INSERT INTO request_log (ts, started_at, client_id, provider, account_id, model, endpoint, status,
                input_tokens, output_tokens, cached_tokens, latency_ms, trace_id, api_equivalent_cost,
-               session_key, context_tokens, context_window, cache_write_tokens)
+               session_key, context_tokens, context_window, cache_write_tokens, forward_proxy)
              VALUES (unixepoch(), ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                     ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                     ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         )
         .bind(r.started_at)
         .bind(&r.client_id)
@@ -434,6 +436,7 @@ impl Db {
         .bind(r.context_tokens)
         .bind(r.context_window)
         .bind(r.cache_write_tokens)
+        .bind(r.forward_proxy)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -490,16 +493,18 @@ impl Db {
 
     /// Requests per client and second of admission, and tokens (input plus
     /// output) per client and second of completion, after `since`. Rows
-    /// without an admission time count the request at completion.
+    /// without an admission time count the request at completion. Forward-proxy
+    /// requests do not count against policy limits.
     pub async fn request_counts_since(&self, since: i64) -> Result<Vec<RequestCount>> {
         Ok(sqlx::query_as(
             "SELECT client_id, provider, account_id, COALESCE(started_at, ts) AS ts, COUNT(*) AS requests, 0 AS tokens
-             FROM request_log WHERE COALESCE(started_at, ts) > ? AND client_id IS NOT NULL
+             FROM request_log WHERE COALESCE(started_at, ts) > ? AND client_id IS NOT NULL AND forward_proxy = 0
              GROUP BY client_id, provider, account_id, COALESCE(started_at, ts)
              UNION ALL
              SELECT client_id, provider, account_id, ts, 0 AS requests,
                COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0) AS tokens
-             FROM request_log WHERE ts > ? AND client_id IS NOT NULL GROUP BY client_id, provider, account_id, ts",
+             FROM request_log WHERE ts > ? AND client_id IS NOT NULL AND forward_proxy = 0
+             GROUP BY client_id, provider, account_id, ts",
         )
         .bind(since)
         .bind(since)

@@ -124,6 +124,11 @@ impl ModelCatalog {
         self.metadata.read().lookup(provider, model, self.cfg.metadata.get(&format!("{provider}/{model}")))
     }
 
+    pub(crate) fn forward_proxy_metadata(&self, host: &str, model: &str) -> crate::metadata::Resolved {
+        let family = if model.starts_with("gemini-") { "gemini" } else { host };
+        self.metadata.read().lookup_in_family(host, family, model, self.cfg.metadata.get(&format!("{host}/{model}")))
+    }
+
     pub fn pricing_status(&self) -> PricingStatus {
         let registry = self.metadata.read();
         PricingStatus {

@@ -22,7 +22,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use self::coding::Coding;
+use crate::catalog::ModelCatalog;
 use crate::context::SessionId;
+use crate::db::{Db, RequestRecord};
 use crate::export::BodyInfo;
 use crate::export::spool::WriteFuture;
 use crate::proxy::TokenUsage;
@@ -118,6 +120,58 @@ impl CaptureHold {
     pub fn submit(mut self, forwarded: Forwarded) {
         if let Some(submit) = self.submit.take() {
             submit(forwarded);
+        }
+    }
+}
+
+/// Writes the usage log from the same observation as the exchange export.
+pub(crate) struct LoggedCapture {
+    pub export: Arc<dyn CaptureSink>,
+    pub db: Db,
+    pub catalog: Arc<ModelCatalog>,
+}
+
+impl CaptureSink for LoggedCapture {
+    fn hold(self: Arc<Self>, client_id: &str, host: &str, path: &str, trace_id: &str) -> Result<CaptureHold, String> {
+        let export = self.export.clone().hold(client_id, host, path, trace_id)?;
+        Ok(CaptureHold {
+            writer: export.writer.clone(),
+            submit: Some(Box::new(move |forwarded| {
+                tokio::spawn(async move {
+                    if let Err(error) = self.db.log_request(&self.request_record(&forwarded)).await {
+                        tracing::error!(%error, "failed to log forward-proxy request");
+                    }
+                    // The export hold stays active through the database write.
+                    export.submit(forwarded);
+                });
+            })),
+        })
+    }
+}
+
+impl LoggedCapture {
+    fn request_record(&self, forwarded: &Forwarded) -> RequestRecord {
+        let observed = &forwarded.observed;
+        let usage = if observed.complete && forwarded.error.is_none() { observed.usage } else { TokenUsage::default() };
+        let cost =
+            observed.model.as_deref().and_then(|model| self.catalog.forward_proxy_metadata(&forwarded.host, model).values.cost(usage));
+        RequestRecord {
+            started_at: Some(forwarded.started_at.as_second()),
+            client_id: Some(forwarded.client_id.clone()),
+            provider: forwarded.host.clone(),
+            model: observed.model.clone(),
+            endpoint: forwarded.path.clone(),
+            status: forwarded.status,
+            input_tokens: usage.input,
+            output_tokens: usage.output,
+            cached_tokens: usage.cached,
+            cache_write_tokens: usage.cache_write,
+            api_equivalent_cost: cost,
+            latency_ms: forwarded.latency_ms as i64,
+            trace_id: (!forwarded.trace_id.is_empty()).then(|| forwarded.trace_id.clone()),
+            session_key: observed.session_key.clone(),
+            forward_proxy: true,
+            ..Default::default()
         }
     }
 }

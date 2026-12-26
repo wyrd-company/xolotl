@@ -28,7 +28,7 @@ mod usage_intervals;
 
 pub(crate) struct Harness {
     pub(crate) state: AppState,
-    admin: String,
+    pub(crate) admin: String,
     pub(crate) upstream: MockServer,
 }
 
