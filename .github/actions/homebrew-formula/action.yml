@@ -1,0 +1,32 @@
+name: Write the xolotl Homebrew formula
+description: Writes the Homebrew formula for xolotl using the staged release archives and SHA256SUMS.
+
+inputs:
+  release:
+    description: The tag of the GitHub Release that holds the archives.
+    required: true
+  version:
+    description: The version of xolotl.
+    required: true
+  files-directory:
+    description: The folder with the archives and SHA256SUMS.
+    required: true
+  output:
+    description: The file path to write the formula to.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Write the formula
+      shell: bash
+      env:
+        RELEASE: ${{ inputs.release }}
+        VERSION: ${{ inputs.version }}
+        FILES_DIRECTORY: ${{ inputs.files-directory }}
+        OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$(dirname "$OUTPUT")"
+        "$GITHUB_ACTION_PATH/formula.sh" "$RELEASE" "$VERSION" "$FILES_DIRECTORY/SHA256SUMS" > "$OUTPUT"
+        ruby -c "$OUTPUT"

@@ -1,0 +1,53 @@
+name: Build the xolotl candidate image
+description: Build and push the multi-architecture xolotl candidate container image and record its digest.
+
+inputs:
+  image:
+    description: Registry image name, such as ghcr.io/wyrd-company/xolotl.
+    required: true
+  tag:
+    description: Candidate tag to push.
+    required: true
+  version:
+    description: Version of the xolotl release unit.
+    required: true
+  digest-file:
+    description: File path to write the pushed manifest or index digest to.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      with:
+        platforms: arm64
+
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+    - name: Build and push candidate image
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.tag }}
+        VERSION: ${{ inputs.version }}
+        DIGEST_FILE: ${{ inputs.digest-file }}
+      run: |
+        set -euo pipefail
+        metadata="$(mktemp)"
+        trap 'rm -f "$metadata"' EXIT
+        docker buildx build \
+          --platform linux/amd64,linux/arm64 \
+          --label "org.opencontainers.image.title=xolotl" \
+          --label "org.opencontainers.image.description=LLM subscription proxy and AI gateway backed by OpenBao" \
+          --label "org.opencontainers.image.url=https://github.com/$GITHUB_REPOSITORY" \
+          --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+          --label "org.opencontainers.image.version=$VERSION" \
+          --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+          --label "org.opencontainers.image.licenses=Apache-2.0" \
+          --cache-from type=gha,scope=docker-release \
+          --cache-to type=gha,mode=max,scope=docker-release \
+          --tag "$IMAGE:$TAG" \
+          --push \
+          --metadata-file "$metadata" \
+          .
+        jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata" > "$DIGEST_FILE"

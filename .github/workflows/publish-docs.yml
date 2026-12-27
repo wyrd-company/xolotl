@@ -1,15 +1,19 @@
 name: Publish to wyrd.foo
 
-# Publishes docs/user and the release data to wyrd.foo when a docs unit tag
-# (xolotl-docs@{version}) is pushed, and on a manual run. A plain push to main
-# does not publish. The code unit tag publishes from release.yml, after the
-# GitHub Release the publisher reads exists. A docs tag on the commit of a
-# code release tag whose Release is not published yet does not publish: the
-# docs job of release.yml publishes that commit when it has created the Release.
+# A release hook: release.yml calls it for xolotl and xolotl-docs after the
+# GitHub Release and Homebrew formula are published. It can also be run by hand.
 on:
-  push:
-    tags:
-      - "xolotl-docs@*"
+  workflow_call:
+    inputs:
+      ref:
+        description: Tag of the release to publish from, such as 0.9.0 or xolotl-docs@0.9.0
+        required: false
+        type: string
+    secrets:
+      WYRD_TOOLS_DOCS_PUBLISHER_APP_ID:
+        required: true
+      WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY:
+        required: true
   workflow_dispatch:
     inputs:
       ref:
@@ -33,33 +37,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: Check the docs tag
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    outputs:
-      publish: ${{ steps.check.outputs.publish }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: false
-      # Checkout does not reliably fetch annotated tag objects.
-      - name: Fetch the annotated tag objects
-        run: git fetch --force --tags origin
-      - id: check
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: .github/scripts/docs-tag.sh
-
   publish:
-    needs: check
-    if: >-
-      ${{ !cancelled() && needs.check.result != 'failure' &&
-      (github.event_name == 'workflow_dispatch' || needs.check.outputs.publish == 'true') }}
     uses: wyrd-company/wyrd.foo/.github/workflows/publish-docs.yml@5b0c4d53299c778e83426e0946274ba715447f92 # v2
     with:
       ref: ${{ inputs.ref || github.ref_name }}
@@ -67,4 +45,6 @@ jobs:
       feature-product: ${{ inputs.feature-product || '' }}
       feature-days: ${{ inputs.feature-days || '14' }}
       feature-reason: ${{ inputs.feature-reason || '' }}
-    secrets: inherit
+    secrets:
+      WYRD_TOOLS_DOCS_PUBLISHER_APP_ID: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_APP_ID }}
+      WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY }}

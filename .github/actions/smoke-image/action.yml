@@ -1,0 +1,43 @@
+name: Smoke test the xolotl candidate image
+description: Verify the multi-architecture manifest, OCI labels, and binary version of the candidate image by digest.
+
+inputs:
+  image:
+    description: Registry image name, such as ghcr.io/wyrd-company/xolotl.
+    required: true
+  digest:
+    description: Digest of the candidate manifest or index.
+    required: true
+  image-ref:
+    description: Candidate image reference pinned by digest.
+    required: true
+  version:
+    description: Expected version of the xolotl release unit.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check manifest platforms and run container
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        DIGEST: ${{ inputs.digest }}
+        IMAGE_REF: ${{ inputs.image-ref }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ "$IMAGE_REF" != "$IMAGE@$DIGEST" ]]; then
+          echo "::error::$IMAGE_REF is not $IMAGE@$DIGEST."
+          exit 1
+        fi
+        manifest="$(mktemp)"
+        trap 'rm -f "$manifest"' EXIT
+        docker buildx imagetools inspect "$IMAGE_REF" --raw > "$manifest"
+        jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' "$manifest" > /dev/null
+        docker pull --quiet "$IMAGE_REF"
+        actual="$(docker run --rm --network none "$IMAGE_REF" --version)"
+        if [[ "$actual" != "xolotl $VERSION" ]]; then
+          echo "::error::Expected 'xolotl $VERSION', got '$actual'."
+          exit 1
+        fi

@@ -1,0 +1,70 @@
+name: Build a xolotl release archive
+description: Builds the embedded web UI and release binary for one target and packs it with README, changelog, license, and example config.
+
+inputs:
+  target:
+    description: The Rust target triple, such as x86_64-unknown-linux-gnu.
+    required: true
+  output-directory:
+    description: The folder to write the release archive to.
+    required: true
+  rehearsal:
+    description: Whether this is a rehearsal of a commit that has no version tag.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      with:
+        package_json_file: ui/package.json
+
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      with:
+        node-version: 26
+        cache: pnpm
+        cache-dependency-path: ui/pnpm-lock.yaml
+
+    - name: Install UI dependencies
+      shell: bash
+      working-directory: ui
+      run: pnpm install --frozen-lockfile
+
+    - name: Build the web UI
+      shell: bash
+      working-directory: ui
+      run: pnpm build
+
+    - name: Build and package xolotl
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        OUTPUT_DIRECTORY: ${{ inputs.output-directory }}
+        REHEARSAL: ${{ inputs.rehearsal }}
+      run: |
+        set -euo pipefail
+        cargo build --release --locked
+        version="$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "xolotl").version')"
+        if [[ "$REHEARSAL" != true ]]; then
+          if [[ "$GITHUB_REF_NAME" != "$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version."
+            exit 1
+          fi
+          grep -Fqx "## $version" CHANGELOG.md || { echo "::error::CHANGELOG.md has no entry for $version."; exit 1; }
+        fi
+        reported="$(target/release/xolotl --version)"
+        if [[ "$reported" != "xolotl $version" ]]; then
+          echo "::error::Built binary reports '$reported', expected 'xolotl $version'."
+          exit 1
+        fi
+        name="xolotl-${version}-${TARGET}"
+        mkdir -p "$OUTPUT_DIRECTORY" "$RUNNER_TEMP/$name"
+        cp target/release/xolotl README.md CHANGELOG.md LICENSE config.example.toml "$RUNNER_TEMP/$name/"
+        tar -czf "$OUTPUT_DIRECTORY/$name.tar.gz" -C "$RUNNER_TEMP" "$name"
