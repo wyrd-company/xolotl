@@ -126,15 +126,22 @@ impl ModelCatalog {
 
     pub(crate) fn forward_proxy_metadata(&self, host: &str, model: &str) -> crate::metadata::Resolved {
         let gemini = model.starts_with("gemini-");
+        let claude = model.starts_with("claude-");
         let family = if gemini { "gemini" } else { host };
         let registry = self.metadata.read();
         let lookup = |name: &str| registry.lookup_in_family(host, family, name, self.cfg.metadata.get(&format!("{host}/{name}")));
         let exact = lookup(model);
-        if gemini
-            && exact.source.is_none()
-            && let Some((base, "low" | "medium" | "high" | "xhigh")) = model.rsplit_once('-')
+        if exact.source.is_none()
+            && let Some((base, effort)) = model.rsplit_once('-')
+            && match effort {
+                "low" | "medium" | "high" => gemini || claude,
+                "xhigh" => gemini,
+                "max" => claude,
+                _ => false,
+            }
         {
-            return lookup(base.strip_suffix("-tiered").unwrap_or(base));
+            let base = if gemini { base.strip_suffix("-tiered").unwrap_or(base) } else { base };
+            return lookup(base);
         }
         exact
     }
@@ -420,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_proxy_prices_exact_models_before_gemini_effort_aliases() {
+    fn forward_proxy_prices_exact_models_before_known_effort_aliases() {
         let host = "daily-cloudcode-pa.googleapis.com";
         let mut cfg = CatalogConfig::default();
         cfg.metadata.insert(
@@ -435,7 +442,9 @@ mod tests {
             json!({
                 "gemini/gemini-4-neon": {"input_cost_per_token": 0.01},
                 "gemini/gemini-4-neon-medium": {"input_cost_per_token": 0.02},
-                "claude-example": {"input_cost_per_token": 0.04}
+                "claude-example": {"input_cost_per_token": 0.04},
+                "claude-example-medium": {"input_cost_per_token": 0.05},
+                "other-example": {"input_cost_per_token": 0.06}
             }),
             1,
         )
@@ -450,11 +459,17 @@ mod tests {
             ("gemini-4-neon-xhigh", Some(0.03)),
             ("gemini-4-neon-preview", None),
             ("gemini-unknown-high", None),
-            ("claude-example-high", None),
+            ("gemini-4-neon-max", None),
+            ("claude-example-high", Some(0.04)),
+            ("claude-example-max", Some(0.04)),
+            ("claude-example-medium", Some(0.05)),
+            ("claude-example-xhigh", None),
+            ("other-example-high", None),
         ] {
             assert_eq!(catalog.forward_proxy_metadata(host, model).values.input_cost_per_token, expected, "{model}");
         }
         assert!(catalog.metadata(host, "gemini-4-neon-high").source.is_none(), "provider paths use exact model names");
+        assert!(catalog.metadata(host, "claude-example-high").source.is_none(), "provider paths use exact model names");
     }
 
     #[tokio::test]

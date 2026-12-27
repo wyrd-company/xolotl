@@ -189,7 +189,7 @@ The request log records captured model calls by client key, destination host, mo
 
 The request log keeps metadata only, including complete usage events received before a disconnect. List price uses catalog rates for the observed tokens, with reasoning tokens included in output and cache reads priced separately. A missing token count or required rate leaves the price unknown.
 
-Pricing looks for the model name as sent. When a Gemini name with an effort suffix has no exact registry entry or override, pricing looks up its base name, such as `gemini-4-neon` for `gemini-4-neon-high`. The displayed name keeps the suffix. To choose another registry entry or supply prices, use `catalog.metadata` with the capture host and model as the key, for example `catalog.metadata."daily-cloudcode-pa.googleapis.com/gemini-4-neon"`. See [Configuration](configuration.md#catalog).
+Pricing looks for the model name as sent. When a Gemini or Claude name with an Antigravity effort suffix has no exact registry entry or override, pricing looks up its base name, such as `gemini-4-neon` for `gemini-4-neon-high` or `claude-opus-5-5` for `claude-opus-5-5-max`. The displayed name keeps the suffix. To choose another registry entry or supply prices, use `catalog.metadata` with the capture host and model as the key, for example `catalog.metadata."daily-cloudcode-pa.googleapis.com/gemini-4-neon"`. See [Configuration](configuration.md#catalog).
 
 ## When something fails
 
