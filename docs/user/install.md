@@ -31,9 +31,7 @@ docker run -d --name xolotl -p 8317:8317 \
 
 ## Release binary
 
-Each [GitHub release](https://github.com/wyrd-company/xolotl/releases) has an
-archive with a `.sha256` file for each of these targets. The web UI is built
-into the binary.
+Each [GitHub release](https://github.com/wyrd-company/xolotl/releases) publishes a `.tar.gz` archive for each of these targets together with a combined `SHA256SUMS` file. The web UI is built into the binary.
 
 | Platform | Target |
 |---|---|
@@ -43,12 +41,25 @@ into the binary.
 
 ```sh
 version=<version>
-curl -LO "https://github.com/wyrd-company/xolotl/releases/download/$version/xolotl-$version-x86_64-unknown-linux-gnu.tar.gz"
-tar xzf "xolotl-$version-x86_64-unknown-linux-gnu.tar.gz"
+archive="xolotl-$version-x86_64-unknown-linux-gnu.tar.gz"
+curl -fLO "https://github.com/wyrd-company/xolotl/releases/download/$version/$archive" &&
+curl -fLO "https://github.com/wyrd-company/xolotl/releases/download/$version/SHA256SUMS" &&
+sha256sum --ignore-missing -c SHA256SUMS &&
+tar xzf "$archive" &&
 "xolotl-$version-x86_64-unknown-linux-gnu/xolotl" --version
 ```
 
-Replace `<version>` with the release version you want to install (for example `0.8.1`).
+Replace `<version>` with the release version you want to install. Releases up to `0.9.0` (such as `0.9.0` and `0.8.1`) publish per-archive `.tar.gz.sha256` files instead of a combined `SHA256SUMS`; for those releases, download and verify `$archive.sha256` instead:
+
+```sh
+version=0.9.0
+archive="xolotl-$version-x86_64-unknown-linux-gnu.tar.gz"
+curl -fLO "https://github.com/wyrd-company/xolotl/releases/download/$version/$archive" &&
+curl -fLO "https://github.com/wyrd-company/xolotl/releases/download/$version/$archive.sha256" &&
+sha256sum -c "$archive.sha256" &&
+tar xzf "$archive" &&
+"xolotl-$version-x86_64-unknown-linux-gnu/xolotl" --version
+```
 
 You can also use this binary as the CLI on your workstation.
 

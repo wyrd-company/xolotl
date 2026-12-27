@@ -1,0 +1,39 @@
+name: Smoke test a xolotl release archive
+description: Checks the extracted xolotl archive contents and verifies the binary reports the expected version and help text.
+
+inputs:
+  target:
+    description: The Rust target triple, such as x86_64-unknown-linux-gnu.
+    required: true
+  version:
+    description: The version the binary must report.
+    required: true
+  files-directory:
+    description: The folder holding every build's checked files.
+    required: true
+  archive-directory:
+    description: The folder that this build's archive was extracted to.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Test the extracted binary
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        VERSION: ${{ inputs.version }}
+        ARCHIVE_DIRECTORY: ${{ inputs.archive-directory }}
+      run: |
+        set -euo pipefail
+        folder="$ARCHIVE_DIRECTORY/xolotl-${VERSION}-${TARGET}"
+        for file in xolotl README.md CHANGELOG.md LICENSE config.example.toml; do
+          test -f "$folder/$file" || { echo "::error::Archive for $TARGET is missing $file."; exit 1; }
+        done
+        program="$folder/xolotl"
+        reported="$("$program" --version)"
+        if [[ "$reported" != "xolotl $VERSION" ]]; then
+          echo "::error::Binary reports '$reported', expected 'xolotl $VERSION'."
+          exit 1
+        fi
+        "$program" --help >/dev/null

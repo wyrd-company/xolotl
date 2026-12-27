@@ -1,265 +1,216 @@
-name: release
+# Rendered by Intentional Release's release-chain template. Apply the template again to change it.
+#
+# One run of this workflow carries a release on the standalone chain, from its
+# build to its end. version.yml starts it at the version tag of the release
+# unit named first in the release's plan, so every workflow it calls comes from
+# the tagged commit. Each job calls one step's workflow, and the plan decides
+# which jobs the release runs. To retry a failed release, re-run the run's
+# failed jobs: only they and the jobs after them run again, with the build
+# that was tested. To give up on a release, run abandon.yml with its version
+# tag.
+name: Release
 
-# Deploys only Intentional release records: annotated `X.Y.Z` tags (no `v`)
-# created by `intentional tag --plan` on the applied release commit.
-# Baseline records are skipped; any other tag is refused.
 on:
-  push:
-    tags:
-      - "[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: The release's version tag, of the release unit named first in its plan. Run the workflow at that tag.
+        required: true
+        type: string
+      plan:
+        description: The release's plan, as JSON on one line, as version.yml passes it.
+        required: true
+        type: string
 
-permissions:
-  contents: write
-  packages: write
+# One run of this workflow or of abandon.yml at a time, every re-run attempt
+# included. GitHub keeps up to 100 others waiting, in the order they arrived,
+# and cancels a new run beyond that.
+concurrency:
+  group: intentional-release
+  cancel-in-progress: false
+  queue: max
 
-env:
-  CARGO_TERM_COLOR: always
-  IMAGE: ghcr.io/${{ github.repository }}
+permissions: {}
 
 jobs:
-  guard:
+  claim:
+    name: Claim the release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # creates and deletes the release's claim, a custom ref
     outputs:
-      release: ${{ steps.verify.outputs.release }}
+      claimed: ${{ steps.claim.outputs.claimed }}
+      tags: ${{ steps.claim.outputs.tags }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-          fetch-tags: true
-      - name: Fetch the annotated tag object
-        run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-      - uses: wyrd-company/intentional@e060336ee919d107c27a16bceb32120c63d781f1 # 0.6.1
-        with:
-          command: check
-          # The action now defaults to its own version. Keep the release guard on CLI 0.4.1.
-          intentional-version: 0.4.1
-      - name: Require an Intentional release record
-        id: verify
+          persist-credentials: false
+          sparse-checkout: .github/actions/intentional-release
+      - id: claim
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: .github/scripts/release-tag.sh
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          PLAN: ${{ inputs.plan }}
+        run: bash .github/actions/intentional-release/release/claim.sh "$RELEASE" "$PLAN"
 
-  test:
-    needs: guard
-    if: needs.guard.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --locked
-
-  binary:
-    name: binary (${{ matrix.target }})
-    needs: [guard, test]
-    if: needs.guard.outputs.release == 'true'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          package_json_file: ui/package.json
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-        working-directory: ui
-      - name: Build the web UI (embedded into the binary)
-        run: pnpm build
-        working-directory: ui
-      - run: cargo build --release --locked
-      - name: Check it runs and has the tag's version
-        run: '[[ "$(target/release/xolotl --version)" == "xolotl ${GITHUB_REF_NAME}" ]]'
-      - name: Package
-        run: |
-          name=xolotl-${GITHUB_REF_NAME}-${{ matrix.target }}
-          mkdir "$name" && cp target/release/xolotl README.md CHANGELOG.md LICENSE config.example.toml "$name/"
-          tar czf "$name.tar.gz" "$name" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: xolotl-${{ matrix.target }}
-          path: |
-            xolotl-*.tar.gz
-            xolotl-*.tar.gz.sha256
-          if-no-files-found: error
-
-  github-release:
-    needs: [guard, binary]
-    if: needs.guard.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Release notes from the changelog
-        run: awk -v h="## ${GITHUB_REF_NAME}" '$0==h{f=1;next} /^## /{f=0} f' CHANGELOG.md > release-notes.md
-      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
-        with:
-          body_path: release-notes.md
-          files: |
-            dist/xolotl-*.tar.gz
-            dist/xolotl-*.tar.gz.sha256
-
-  # After the Release, so that the formula never points at a missing archive.
-  homebrew:
-    needs: [guard, github-release]
-    if: needs.guard.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          path: dist
-          merge-multiple: true
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: wyrd-company/homebrew-tools
-          path: homebrew-tools
-          ssh-key: ${{ secrets.FORMULAE_PUBLISH_KEY }}
-      - name: Write the formula
-        run: .github/scripts/homebrew-formula.sh "$GITHUB_REF_NAME" dist > homebrew-tools/Formula/xolotl.rb
-      - name: Publish the formula
-        working-directory: homebrew-tools
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Formula/xolotl.rb
-          # --cached also sees the first version of the formula.
-          if git diff --cached --quiet -- Formula/xolotl.rb; then
-            echo "Formula already up to date."
-            exit 0
-          fi
-          git commit -m "xolotl ${GITHUB_REF_NAME}"
-          git push origin HEAD
-
-  image:
-    name: image (${{ matrix.arch }})
-    needs: [guard, test]
-    if: needs.guard.outputs.release == 'true'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=docker-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
-      - name: Export the image digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          mkdir -p "${RUNNER_TEMP}/digests"
-          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: image-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  image-manifest:
-    needs: [guard, image]
-    if: needs.guard.outputs.release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          path: ${{ runner.temp }}/digests
-          pattern: image-digest-*
-          merge-multiple: true
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
-      - name: Publish the multi-architecture manifest
-        working-directory: ${{ runner.temp }}/digests
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          tags=()
-          while IFS= read -r tag; do tags+=(--tag "$tag"); done <<< "$TAGS"
-          sources=()
-          for digest in *; do sources+=("${IMAGE}@sha256:${digest}"); done
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
-      - name: Inspect the published image
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          expected_digest=
-          while IFS= read -r tag; do
-            docker buildx imagetools inspect "$tag" --raw > "${RUNNER_TEMP}/manifest.json"
-            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]' "${RUNNER_TEMP}/manifest.json"
-            digest=$(sha256sum "${RUNNER_TEMP}/manifest.json" | cut -d ' ' -f1)
-            expected_digest=${expected_digest:-$digest}
-            [[ "$digest" == "$expected_digest" ]]
-            echo "${tag}@sha256:${digest} contains linux/amd64 and linux/arm64"
-          done <<< "$TAGS"
-
-  # A release made with GITHUB_TOKEN starts no other workflows, and wyrd.foo
-  # reads the GitHub Release of the tag, so the code unit publishes from here,
-  # after the github-release job created the Release. This also publishes the
-  # docs of a docs tag on the same commit: publish-docs.yml leaves them to this
-  # job. The docs do not wait for the image: they name it only as `latest`.
-  docs:
-    needs: [guard, github-release]
-    if: needs.guard.outputs.release == 'true'
-    uses: wyrd-company/wyrd.foo/.github/workflows/publish-docs.yml@5b0c4d53299c778e83426e0946274ba715447f92 # v2
+  build:
+    needs: claim
+    if: needs.claim.outputs.claimed == 'true'
+    permissions:
+      contents: write # stages the files on the draft GitHub Release
+      id-token: write # attests the staged files' build provenance in a public repository
+      attestations: write
+      packages: write # pushes candidate images and OCI build provenance to GHCR
+    uses: ./.github/workflows/build.yml
     with:
-      ref: ${{ github.ref_name }}
-    secrets: inherit
+      release: ${{ inputs.release }}
+
+  smoke-github-release:
+    needs: [claim, build]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).targets['github-release'].kind == 'github-release'
+    permissions:
+      contents: write # GitHub lists draft releases only to callers with push access.
+      packages: read # pulls candidate container images from GHCR for smoke testing.
+    uses: ./.github/workflows/smoke.yml
+    with:
+      release: ${{ inputs.release }}
+      step: "smoked:github-release"
+      staged: ${{ needs.build.outputs.staged }}
+
+  smoke-homebrew:
+    needs: [claim, build]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).targets['homebrew'].kind == 'homebrew'
+    permissions:
+      contents: write # GitHub lists draft releases only to callers with push access.
+      packages: read # pulls candidate container images from GHCR for smoke testing.
+    uses: ./.github/workflows/smoke.yml
+    with:
+      release: ${{ inputs.release }}
+      step: "smoked:homebrew"
+      staged: ${{ needs.build.outputs.staged }}
+
+  smoke-ghcr:
+    needs: [claim, build]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).targets['ghcr'].kind == 'ghcr'
+    permissions:
+      contents: write # GitHub lists draft releases only to callers with push access.
+      packages: read # pulls candidate container images from GHCR for smoke testing.
+    uses: ./.github/workflows/smoke.yml
+    with:
+      release: ${{ inputs.release }}
+      step: "smoked:ghcr"
+      staged: ${{ needs.build.outputs.staged }}
+
+  publish-github-release:
+    needs: [claim, build, smoke-github-release, smoke-homebrew, smoke-ghcr]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).targets['github-release'].kind == 'github-release'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-github-release.yml
+    with:
+      release: ${{ inputs.release }}
+      staged: ${{ needs.build.outputs.staged }}
+
+  publish-homebrew:
+    needs: [claim, build, smoke-github-release, smoke-homebrew, smoke-ghcr, publish-github-release]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).targets['homebrew'].kind == 'homebrew'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-homebrew.yml
+    with:
+      release: ${{ inputs.release }}
+      staged: ${{ needs.build.outputs.staged }}
+    secrets:
+      FORMULAE_PUBLISH_KEY: ${{ secrets.FORMULAE_PUBLISH_KEY }}
+
+  publish-ghcr:
+    needs: [claim, build, smoke-github-release, smoke-homebrew, smoke-ghcr]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).targets['ghcr'].kind == 'ghcr'
+    permissions:
+      contents: write
+      packages: write # tags the verified container digest on GHCR
+    uses: ./.github/workflows/publish-ghcr.yml
+    with:
+      release: ${{ inputs.release }}
+      staged: ${{ needs.build.outputs.staged }}
+
+  hook-product-page:
+    needs: [claim, build, smoke-github-release, smoke-homebrew, smoke-ghcr, publish-github-release, publish-homebrew]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).hooks['product-page'].release_unit == 'xolotl'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-docs.yml
+    with:
+      "ref": ${{ fromJSON(needs.claim.outputs.tags)['xolotl'] }}
+    secrets:
+      WYRD_TOOLS_DOCS_PUBLISHER_APP_ID: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_APP_ID }}
+      WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY }}
+
+  hook-docs:
+    needs: [claim, build, smoke-github-release, smoke-homebrew, smoke-ghcr, publish-github-release, publish-homebrew]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      fromJSON(inputs.plan).hooks['docs'].release_unit == 'xolotl-docs'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-docs.yml
+    with:
+      "ref": ${{ fromJSON(needs.claim.outputs.tags)['xolotl-docs'] }}
+    secrets:
+      WYRD_TOOLS_DOCS_PUBLISHER_APP_ID: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_APP_ID }}
+      WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY: ${{ secrets.WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY }}
+
+  publish-notes:
+    name: Publish the GitHub Release
+    needs: [claim, build, smoke-github-release, smoke-homebrew, smoke-ghcr, publish-github-release, publish-homebrew, publish-ghcr, hook-product-page, hook-docs]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success' &&
+      !fromJSON(inputs.plan).targets['github-release']
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # publishes the GitHub Release and removes staged files by default
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/intentional-release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          PLAN: ${{ inputs.plan }}
+          STAGED: ${{ needs.build.outputs.staged }}
+        run: bash .github/actions/intentional-release/staged/publish-notes.sh "$RELEASE"
+
+  end:
+    name: End the release
+    needs: [claim, build, smoke-github-release, smoke-homebrew, smoke-ghcr, publish-github-release, publish-homebrew, publish-ghcr, hook-product-page, hook-docs, publish-notes]
+    if: >-
+      !failure() && !cancelled() && needs.claim.outputs.claimed == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # deletes the in-flight mark and the release's claim
+      actions: write # starts version.yml for the next release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/intentional-release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash .github/actions/intentional-release/release/end.sh "$RELEASE" "$DEFAULT_BRANCH"

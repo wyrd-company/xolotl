@@ -2,7 +2,8 @@
 # Validate the release formula before publishing it to the tap.
 set -euo pipefail
 
-scripts=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+formula_script="$repo/.github/actions/homebrew-formula/formula.sh"
 scratch=$(mktemp -d)
 tap=
 cleanup() {
@@ -11,16 +12,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-sums="$scratch/sums"
-mkdir "$sums"
+sums="$scratch/SHA256SUMS"
 targets=(aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu)
+: >"$sums"
 for target in "${targets[@]}"; do
   digest=$(printf '%s' "$target" | shasum -a 256 | cut -d' ' -f1)
-  printf '%s  xolotl-1.2.3-%s.tar.gz\n' "$digest" "$target" >"$sums/xolotl-1.2.3-$target.tar.gz.sha256"
+  printf '%s  xolotl-1.2.3-%s.tar.gz\n' "$digest" "$target" >>"$sums"
 done
 
 formula="$scratch/xolotl.rb"
-"$scripts/homebrew-formula.sh" 1.2.3 "$sums" >"$formula"
+"$formula_script" 1.2.3 1.2.3 "$sums" >"$formula"
 for target in "${targets[@]}"; do
   digest=$(printf '%s' "$target" | shasum -a 256 | cut -d' ' -f1)
   url="https://github.com/wyrd-company/xolotl/releases/download/1.2.3/xolotl-1.2.3-$target.tar.gz"
@@ -30,7 +31,7 @@ if grep -Eq '^[[:space:]]*version[[:space:]]' "$formula"; then
   echo 'Formula must not contain a version line' >&2
   exit 1
 fi
-"$scripts/homebrew-formula.sh" 1.2.3 "$sums" file:///dist >"$scratch/local.rb"
+"$formula_script" 1.2.3 1.2.3 "$sums" file:///dist >"$scratch/local.rb"
 grep -qF 'url "file:///dist/xolotl-1.2.3-x86_64-unknown-linux-gnu.tar.gz"' "$scratch/local.rb"
 
 expect_fail() {
@@ -42,11 +43,11 @@ expect_fail() {
   fi
   grep -qF "$reason" "$scratch/out"
 }
-expect_fail 'not a release version' "$scripts/homebrew-formula.sh" v1.2.3 "$sums"
-rm "$sums/xolotl-1.2.3-aarch64-apple-darwin.tar.gz.sha256"
-expect_fail 'No such file' "$scripts/homebrew-formula.sh" 1.2.3 "$sums"
-printf 'invalid\n' >"$sums/xolotl-1.2.3-aarch64-apple-darwin.tar.gz.sha256"
-expect_fail 'no SHA-256 digest' "$scripts/homebrew-formula.sh" 1.2.3 "$sums"
+expect_fail 'not a release version' "$formula_script" v1.2.3 v1.2.3 "$sums"
+grep -v 'aarch64-apple-darwin' "$sums" >"$scratch/missing"
+expect_fail 'SHA256SUMS does not list' "$formula_script" 1.2.3 1.2.3 "$scratch/missing"
+printf 'invalid  xolotl-1.2.3-aarch64-apple-darwin.tar.gz\n' >"$scratch/invalid"
+expect_fail 'SHA256SUMS does not list' "$formula_script" 1.2.3 1.2.3 "$scratch/invalid"
 
 if ! command -v brew >/dev/null && [[ -x /home/linuxbrew/.linuxbrew/bin/brew ]]; then
   export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"

@@ -120,7 +120,7 @@ docs/web-ui-demo.sh docs/web-ui-demo-record.sh docs/user/assets/demo.gif
 
 ### Releases
 
-Versions are managed with [Intentional](https://github.com/wyrd-company/intentional) (`cargo install intentional-cli --version 0.4.1 --locked`). Tags are plain versions (`0.1.0`, no `v`); `0.0.0` is the baseline.
+Versions are managed with [Intentional](https://github.com/wyrd-company/intentional) (`cargo install intentional-cli --version 0.4.1 --locked`). Tags are plain versions (`0.1.0`, no `v`) for `xolotl` and `xolotl-docs@0.1.0` for `xolotl-docs`; `0.0.0` is the baseline.
 
 Each user-visible change ships with an intent:
 
@@ -128,21 +128,8 @@ Each user-visible change ships with an intent:
 intentional add --release-unit xolotl:minor --message "Describe the change."
 ```
 
-To release, on a branch from `main`:
+Do not run `intentional apply` or push release tags by hand. When a commit with pending intents merges to `main` and CI (`ci.yml`) succeeds, `Version` (`.github/workflows/version.yml`) runs automatically: it applies the pending intents, runs `cargo update --workspace` to keep `Cargo.lock` in step, commits the version projections and changelogs to `main`, tags the commit with `intentional tag --plan`, marks the release in flight, and dispatches `Release` (`.github/workflows/release.yml`) at the release's tag.
 
-```sh
-intentional status && intentional check
-intentional plan > release-plan.json  # committed with the release; the tag step reads it
-intentional apply                     # version projections, changelogs, consumes intents
-cargo update -w --offline             # keep Cargo.lock in step
-git add -A && git commit -m "chore: release $(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-```
+When `xolotl` is in the release plan, `Release` builds and smoke-tests the release archives (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, plus a combined `SHA256SUMS`), the Homebrew formula, and the multi-arch container image (`ghcr.io/wyrd-company/xolotl`, `amd64` + `arm64`), publishes the GitHub Release, Homebrew formula, and GHCR tags, and runs the `publish-docs.yml` hooks for `xolotl` and `xolotl-docs`. A docs-only release (`xolotl-docs` alone) runs only the `publish-docs.yml` docs hook before publishing notes, without binary, Homebrew, or image publication. Either way, `Release` clears the in-flight mark so any queued intents cut next.
 
-Raise a PR with only that commit. After it merges, on `main` at that commit:
-
-```sh
-intentional tag --plan release-plan.json
-git push origin --follow-tags main    # the code tag and the docs tag together
-```
-
-Intentional is checked only at release time: the release workflow runs `intentional check` and only deploys a tag that is an Intentional release record (annotated, `baseline: false`, matching `Cargo.toml` and `CHANGELOG.md`): it tests, then publishes a GitHub release with the Linux x86_64, Linux arm64 and macOS arm64 binaries, the Homebrew formula, `ghcr.io/<repo>:<version>` (amd64 + arm64) and the wyrd.foo docs. Baseline records are skipped and any other tag is refused.
+To retry a failed release, re-run the failed jobs on its `Release` workflow run. To abandon an in-flight release, run `Abandon release` (`.github/workflows/abandon.yml`) on `main` with its version tag. See [docs/design/releases.md](docs/design/releases.md) for details.

@@ -1,0 +1,60 @@
+{
+  "targets": {
+    "github-release": {
+      "kind": "github-release",
+      "release_unit": "xolotl",
+      "follows": [],
+      "consumer_path": {}
+    },
+    "homebrew": {
+      "kind": "homebrew",
+      "release_unit": "xolotl",
+      "follows": [
+        "github-release"
+      ],
+      "consumer_path": {
+        "path": "Formula/xolotl.rb",
+        "repository": "wyrd-company/homebrew-tools"
+      }
+    },
+    "ghcr": {
+      "kind": "ghcr",
+      "release_unit": "xolotl",
+      "follows": [],
+      "consumer_path": {
+        "image": "wyrd-company/xolotl",
+        "registry": "ghcr.io"
+      }
+    }
+  },
+  "hooks": {
+    "product-page": {
+      "release_unit": "xolotl",
+      "follows": [
+        "github-release",
+        "homebrew"
+      ],
+      "tag_input": "ref"
+    },
+    "docs": {
+      "release_unit": "xolotl-docs",
+      "follows": [
+        "github-release",
+        "homebrew"
+      ],
+      "tag_input": "ref"
+    }
+  },
+  "environments": [],
+  "workflows": {
+    "built": "build.yml",
+    "smoked:github-release": "smoke.yml",
+    "smoked:homebrew": "smoke.yml",
+    "smoked:ghcr": "smoke.yml",
+    "published:github-release": "publish-github-release.yml",
+    "published:homebrew": "publish-homebrew.yml",
+    "published:ghcr": "publish-ghcr.yml",
+    "ran:product-page": "publish-docs.yml",
+    "ran:docs": "publish-docs.yml"
+  }
+}

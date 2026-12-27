@@ -1,29 +1,32 @@
 #!/usr/bin/env bash
-# Print the Homebrew formula of a release, from its archives' .sha256 files.
+# Print the Homebrew formula of a xolotl release from the release chain's SHA256SUMS.
 #
-#   homebrew-formula.sh <version> <directory with the .sha256 files> [base URL]
-#
-# Fails when a file is missing or has no digest, so a partial release can't
-# publish a formula that points at nothing.
+#   formula.sh <release tag> <version> <SHA256SUMS path> [base URL]
 set -euo pipefail
 
-version=${1:?version}
-dir=${2:?directory}
-base=${3:-https://github.com/wyrd-company/xolotl/releases/download/$version}
+release=${1:?release}
+version=${2:?version}
+sums=${3:?SHA256SUMS}
+base=${4:-https://github.com/wyrd-company/xolotl/releases/download/$release}
 
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
   echo "not a release version: $version" >&2
   exit 1
 }
 
 digest() {
-  local file="$dir/xolotl-$version-$1.tar.gz.sha256" value
-  value=$(cut -d' ' -f1 "$file")
-  if [[ ! $value =~ ^[0-9a-f]{64}$ ]]; then
-    echo "no SHA-256 digest in $file" >&2
-    return 1
-  fi
-  printf '%s' "$value"
+  local name="xolotl-$version-$1.tar.gz"
+  awk -v name="$name" '
+    { sub(/^\*/, "", $2) }
+    $2 == name && $1 ~ /^[0-9a-f]{64}$/ { digest = $1; found++ }
+    END {
+      if (found != 1) {
+        print "SHA256SUMS does not list " name " once" > "/dev/stderr"
+        exit 1
+      }
+      print digest
+    }
+  ' "$sums"
 }
 
 mac_arm=$(digest aarch64-apple-darwin)

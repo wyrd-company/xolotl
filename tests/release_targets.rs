@@ -4,12 +4,12 @@
 
 use std::process::Command;
 
-const RELEASE: &str = include_str!("../.github/workflows/release.yml");
-const FORMULA_SCRIPT: &str = include_str!("../.github/scripts/homebrew-formula.sh");
+const BUILD: &str = include_str!("../.github/workflows/build.yml");
+const FORMULA_SCRIPT: &str = include_str!("../.github/actions/homebrew-formula/formula.sh");
 const INSTALL: &str = include_str!("../docs/user/install.md");
 
 fn release_targets() -> Vec<&'static str> {
-    RELEASE.lines().filter_map(|l| l.trim().strip_prefix("- target: ")).collect()
+    BUILD.lines().filter_map(|l| l.trim().strip_prefix("- name: \"")).filter_map(|r| r.strip_suffix('"')).collect()
 }
 
 fn formula(digests: &[(&str, &str)]) -> std::process::Output {
@@ -20,11 +20,13 @@ fn formula_with_dir(digests: &[(&str, &str)], on_dir: impl FnOnce(&std::path::Pa
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     on_dir(dir);
+    let sums = dir.join("SHA256SUMS");
+    let mut content = String::new();
     for (target, digest) in digests {
-        std::fs::write(dir.join(format!("xolotl-1.2.3-{target}.tar.gz.sha256")), format!("{digest}  xolotl-1.2.3-{target}.tar.gz\n"))
-            .unwrap();
+        content.push_str(&format!("{digest}  xolotl-1.2.3-{target}.tar.gz\n"));
     }
-    Command::new("bash").arg(".github/scripts/homebrew-formula.sh").arg("1.2.3").arg(dir).output().unwrap()
+    std::fs::write(&sums, content).unwrap();
+    Command::new("bash").arg(".github/actions/homebrew-formula/formula.sh").arg("1.2.3").arg("1.2.3").arg(&sums).output().unwrap()
 }
 
 #[test]
