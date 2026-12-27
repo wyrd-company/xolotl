@@ -24,30 +24,34 @@ runs:
 
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-    - name: Build and push candidate image
+    - id: build
+      name: Build and push candidate image
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      with:
+        context: .
+        platforms: linux/amd64,linux/arm64
+        push: true
+        tags: ${{ inputs.image }}:${{ inputs.tag }}
+        labels: |
+          org.opencontainers.image.title=xolotl
+          org.opencontainers.image.description=LLM subscription proxy and AI gateway backed by OpenBao
+          org.opencontainers.image.url=https://github.com/${{ github.repository }}
+          org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          org.opencontainers.image.version=${{ inputs.version }}
+          org.opencontainers.image.revision=${{ github.sha }}
+          org.opencontainers.image.licenses=Apache-2.0
+        cache-from: type=gha,scope=docker-release
+        cache-to: type=gha,mode=max,scope=docker-release
+
+    - name: Record candidate image digest
       shell: bash
       env:
-        IMAGE: ${{ inputs.image }}
-        TAG: ${{ inputs.tag }}
-        VERSION: ${{ inputs.version }}
+        DIGEST: ${{ steps.build.outputs.digest }}
         DIGEST_FILE: ${{ inputs.digest-file }}
       run: |
         set -euo pipefail
-        metadata="$(mktemp)"
-        trap 'rm -f "$metadata"' EXIT
-        docker buildx build \
-          --platform linux/amd64,linux/arm64 \
-          --label "org.opencontainers.image.title=xolotl" \
-          --label "org.opencontainers.image.description=LLM subscription proxy and AI gateway backed by OpenBao" \
-          --label "org.opencontainers.image.url=https://github.com/$GITHUB_REPOSITORY" \
-          --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-          --label "org.opencontainers.image.version=$VERSION" \
-          --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-          --label "org.opencontainers.image.licenses=Apache-2.0" \
-          --cache-from type=gha,scope=docker-release \
-          --cache-to type=gha,mode=max,scope=docker-release \
-          --tag "$IMAGE:$TAG" \
-          --push \
-          --metadata-file "$metadata" \
-          .
-        jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata" > "$DIGEST_FILE"
+        if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "Invalid or missing candidate image digest: $DIGEST" >&2
+          exit 1
+        fi
+        printf '%s\n' "$DIGEST" > "$DIGEST_FILE"
