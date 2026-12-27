@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.1
+
+### Features
+
+- Added an admin endpoint for closed five-minute usage intervals. It reports request, token and list-price totals by client key, session, model and pool, with the latest recorded quota window readings for each account at the interval boundary.
+- Log intercepted forward-proxy model calls with their session digest, token counts and API list price. Usage totals include them in the Usage screen, `GET /admin/usage` and five-minute intervals, and failed requests can appear among recent errors.
+
+### Fixes
+
+- MCP OAuth sign-in now requires an issuer (`iss`) in the callback when the authorization endpoint and the issuer in its metadata use different origins. Configure the authorization server to return the issuer as specified by RFC 9207.
+
 ## 0.9.0
 
 ### Breaking
