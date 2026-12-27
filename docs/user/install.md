@@ -31,9 +31,7 @@ docker run -d --name xolotl -p 8317:8317 \
 
 ## Release binary
 
-Each [GitHub release](https://github.com/wyrd-company/xolotl/releases) has an
-archive with a `.sha256` file for each of these targets. The web UI is built
-into the binary.
+Each [GitHub release](https://github.com/wyrd-company/xolotl/releases) publishes a `.tar.gz` archive for each of these targets together with a combined `SHA256SUMS` file. The web UI is built into the binary.
 
 | Platform | Target |
 |---|---|
@@ -44,6 +42,8 @@ into the binary.
 ```sh
 version=<version>
 curl -LO "https://github.com/wyrd-company/xolotl/releases/download/$version/xolotl-$version-x86_64-unknown-linux-gnu.tar.gz"
+curl -LO "https://github.com/wyrd-company/xolotl/releases/download/$version/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS
 tar xzf "xolotl-$version-x86_64-unknown-linux-gnu.tar.gz"
 "xolotl-$version-x86_64-unknown-linux-gnu/xolotl" --version
 ```

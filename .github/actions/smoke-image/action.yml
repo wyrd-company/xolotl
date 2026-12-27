@@ -1,5 +1,5 @@
 name: Smoke test the xolotl candidate image
-description: Verify the multi-architecture manifest, OCI labels, and binary version of the candidate image by digest.
+description: Verify the digest reference, multi-architecture manifest platforms, and binary version of the candidate image.
 
 inputs:
   image:

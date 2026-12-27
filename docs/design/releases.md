@@ -31,7 +31,7 @@ The baseline tag carries a record with `baseline: true`.
 
 Intentional finds tags by name, so the release history survives a squash merge of this branch.
 
-`intentional apply` updates `Cargo.toml`, `docs/user/docs.yml`, `CHANGELOG.md` and `docs/user/CHANGELOG.md` but not `Cargo.lock`, so the release steps run `cargo update -w --offline` before committing. Otherwise `--locked` builds fail.
+`intentional apply` updates `Cargo.toml`, `docs/user/docs.yml`, `CHANGELOG.md` and `docs/user/CHANGELOG.md` but not `Cargo.lock`, so `version.yml` runs `cargo update --workspace` (`after-apply`) before committing. Otherwise `--locked` builds fail.
 
 ## CI (`.github/workflows/ci.yml`)
 
@@ -44,32 +44,33 @@ On pushes to `main` and on pull requests:
 
 Intentional is not checked here. `intentional check` only validates the config, the intent files and the committed version projections (it doesn't require a change to carry an intent), so it runs once, as the release gate. A malformed intent therefore shows up when a release is cut, not on the PR that added it.
 
-## Release workflow (`.github/workflows/release.yml`)
+## Release chain (`.github/workflows/version.yml`, `.github/workflows/release.yml`, `.github/workflows/abandon.yml`, `.github/workflows/rehearse.yml`)
 
-Triggered by any `X.Y.Z` tag. A `guard` job decides whether the tag is a real release. It fetches the annotated tag object explicitly (checkout doesn't reliably fetch it), runs `intentional check`, then runs `.github/scripts/release-tag.sh`, which:
+The release pipeline is rendered from Intentional Release's `release-chain` template (`.toha.json`, `.github/intentional/plan.json`).
 
-1. Refuses (fails) unless the tag:
-   - is annotated, and its message starts with `intentional release record`;
-   - has `tag-id: release-unit/xolotl/primary` and `version` equal to the tag name.
-2. If the record has `baseline: true`, stops without failing; nothing is released.
-3. Refuses unless the record has a plan digest, `Cargo.toml` has the tag's version, and `CHANGELOG.md` has a `## X.Y.Z` section. Together these prove the applied release was committed.
+### Automated cut (`.github/workflows/version.yml`)
 
-Only when the guard outputs `release=true` do the other jobs run:
-- tests;
-- a binary per target, each built on a native runner: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`;
-- a GitHub release with those archives and their `.sha256` files, with notes from the CHANGELOG section;
-- after the GitHub release, the Homebrew formula `Formula/xolotl.rb` in `wyrd-company/homebrew-tools`, written by `.github/scripts/homebrew-formula.sh` and pushed with the org secret `FORMULAE_PUBLISH_KEY`;
-- an `image` matrix builds the GHCR image `ghcr.io/wyrd-company/xolotl` on native runners: amd64 on `ubuntu-latest`, arm64 on `ubuntu-24.04-arm`. Each job shares its architecture’s `docker-*` build cache with CI, pushes by digest, and uploads its digest as an artifact. After both succeed, `image-manifest` joins them into one multi-architecture manifest tagged `X.Y.Z`, `X.Y` and `latest`, then verifies that all three tags have the same digest and contain both architectures;
-- after the GitHub release, the code unit is published to wyrd.foo by calling the wyrd.foo v2 reusable workflow (`publish-docs.yml@v2`) with the tag as `ref`.
+`version.yml` runs after `ci` succeeds on a push to `main`, or when dispatched at the end of a previous release or by `abandon.yml`. When no release is in flight and intents are pending, its `cut` job applies the intents, runs `cargo update --workspace`, commits the version projections and changelogs directly to `main`, tags the landed commit with `intentional tag --plan`, and pushes the tags together with the in-flight mark (`intentional-release/in-flight`). Its `start` job then dispatches `release.yml` at the first release unit's version tag with the release plan. While a release is in flight, `version.yml` tags nothing and leaves newly merged intents for the next release.
 
-The code unit publishes from this workflow, not from the tag push on its own: wyrd.foo reads the GitHub release of the tag, the release is created by the `github-release` job, and a release created with `GITHUB_TOKEN` starts no other workflows. The same run publishes the docs of a docs tag on the same commit (see below). The reusable workflow needs the org secrets `WYRD_TOOLS_DOCS_PUBLISHER_APP_ID` and `WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY`; without them the `docs` job fails after the binaries are released. The `homebrew`, image jobs and `docs` do not depend on each other: the docs name the image only as `latest`, and the publisher does not read it, so the docs do not wait for the image build.
+### Release execution (`.github/workflows/release.yml`)
 
-`release-tag.sh` was tested locally against a baseline tag, a release tag, a hand-made annotated tag and a lightweight tag. `docs-tag.sh` was tested locally against a docs tag with a published code release, one with a missing code release, one with no code tag on its commit, and a failed read.
+`release.yml` is triggered only by `workflow_dispatch` (at the tagged commit, never by a tag push). It claims the release and runs:
+
+- **Build (`build.yml`):** builds the binary archives on native runners for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (`.github/actions/build-release`), collects the three `.tar.gz` archives into a draft GitHub Release with a single combined `SHA256SUMS` manifest and provenance attestations, and builds and pushes a multi-architecture (`linux/amd64`, `linux/arm64`) candidate image to `ghcr.io/wyrd-company/xolotl` by digest (`.github/actions/build-image`);
+- **Smoke tests (`smoke.yml`):** verifies each target in the plan before publishing — the staged binary archives (`.github/actions/smoke-release`), the generated Homebrew formula (`.github/actions/homebrew-formula`), and the candidate container image by digest (`.github/actions/smoke-image`);
+- **Publish:** publishes the GitHub Release (`publish-github-release.yml`, with the three archives, `SHA256SUMS`, and CHANGELOG notes), updates `Formula/xolotl.rb` in `wyrd-company/homebrew-tools` using the org secret `FORMULAE_PUBLISH_KEY` (`publish-homebrew.yml`), and tags the verified container digest on GHCR with `X.Y.Z`, `X.Y` and `latest` (`publish-ghcr.yml`);
+- **Docs hooks:** `hook-product-page` (for `xolotl`) and `hook-docs` (for `xolotl-docs`) call `.github/workflows/publish-docs.yml` after `publish-github-release` and `publish-homebrew` succeed, passing each unit's tag as `ref` and using the org secrets `WYRD_TOOLS_DOCS_PUBLISHER_APP_ID` and `WYRD_TOOLS_DOCS_PUBLISHER_PRIVATE_KEY`;
+- **End (`end`):** deletes the in-flight mark and claim, then dispatches `version.yml` on `main` so any queued intents cut next.
+
+### Retry, abandon, and rehearsal
+
+- **Retry:** if a `Release` run fails, re-run its failed jobs from the GitHub Actions UI. Only the failed jobs and downstream jobs run again, reusing the already-built staged artifacts.
+- **Abandon:** to give up on an in-flight release and unblock future cuts, run **Actions → Abandon release → Run workflow** (`.github/workflows/abandon.yml`) on `main` with any version tag of that release.
+- **Rehearsal (`.github/workflows/rehearse.yml`):** runs on pull requests and pushes to `main` touching release-relevant paths, weekly on Mondays, and by hand. It rehearses the binary builds, `SHA256SUMS` collection, smoke tests, and Homebrew formula install/audit without cutting a release.
+- **Local tests:** `.github/scripts/test-release-scripts.sh` and `cargo test --locked --test release_targets` verify `.github/actions/homebrew-formula/formula.sh` against sample `SHA256SUMS` inputs and check the release target list.
 
 ## Docs publish workflow (`.github/workflows/publish-docs.yml`)
 
-Calls the same reusable workflow when a docs unit tag (`xolotl-docs@X.Y.Z`) is pushed, and on a manual run.
+Called by `release.yml` as a reusable `workflow_call` hook (`hook-product-page` for `xolotl`, `hook-docs` for `xolotl-docs`) after the GitHub Release and Homebrew formula are published, and available for manual `workflow_dispatch` runs. It does not trigger on tag pushes or pushes to `main`.
 
-On a docs tag push, a `check` job runs `.github/scripts/docs-tag.sh` first. The publisher reads the GitHub release of the code unit's tag and waits at most 600 s for it, and the release workflow creates that release only after the tests and every binary. So when a code release tag on the docs tag's commit (one that `release-tag.sh` accepts) has no published GitHub release, the check writes a notice and the run publishes nothing; the `docs` job of the release workflow publishes that commit after it creates the release. Every other docs tag publishes. A failed read of a release fails the check, so a missed publication shows as a red run. If the release workflow fails before its `docs` job, run this workflow by hand after the fix.
-
-The manual run takes the tag or commit as `ref`, and the optional `feature*` inputs. A push to `main` does not publish. To publish again without a new release, run it by hand: **Actions → Publish to wyrd.foo → Run workflow** with the tag, or `gh workflow run publish-docs.yml -f ref=<tag>`.
+The workflow delegates to `wyrd-company/wyrd.foo/.github/workflows/publish-docs.yml@v2` with `ref` (tag or commit) and the optional `feature*` inputs. To publish again without a new release, run it by hand: **Actions → Publish to wyrd.foo → Run workflow** with the tag, or `gh workflow run publish-docs.yml -f ref=<tag>`.
