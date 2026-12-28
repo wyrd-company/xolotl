@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,6 +65,8 @@ pub fn router() -> Router<AppState> {
         .route("/usage", get(usage))
         .route("/usage/intervals", get(usage_intervals))
         .route("/usage/accounts", get(budget::account_readings))
+        .route("/holds", put(budget::replace_holds))
+        .route("/holds/{id}", put(budget::put_hold).delete(budget::remove_hold))
         .route("/sessions", get(sessions))
         .route("/tools", get(tools))
         .route("/mcp/servers", get(mcp_servers).post(mcp_create_server))
@@ -97,7 +99,7 @@ pub(super) fn internal(e: anyhow::Error) -> Response {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 
-fn bad(e: anyhow::Error) -> Response {
+pub(super) fn bad(e: anyhow::Error) -> Response {
     json_error(StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
 

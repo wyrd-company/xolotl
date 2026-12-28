@@ -65,7 +65,7 @@ A key of its own for the forward proxy is optional, by the operator's decision (
 
 The other rules:
 
-- **Client use only.** Policy validation refuses `egress` beside `admin`, `management` or `keys`, and `admin` does not imply `egress`. So a key that works on this listener carries no administrative authority.
+- **Client use only.** Policy validation refuses `egress` beside `admin`, `management`, `keys` or `budget`, and `admin` does not imply `egress`. So a key that works on this listener carries no administrative authority.
 - **No bootstrap token.** The bootstrap admin token has no client id, so it is refused with `403`.
 - **Accounts don't apply.** A policy's providers, models, accounts and limits don't apply to forward-proxy traffic, because that traffic reaches no account of xolotl's. A dedicated key's policy needs no provider or MCP server.
 - **Keys that manage keys.** `egress` counts as client use for them, next to `proxy` and `mcp` ([Keys that manage keys](client-keys.md#keys-that-manage-keys)).
@@ -401,7 +401,7 @@ A host added to `capture_hosts` needs the same renewal, with the host added to `
 |---|---|
 | An open relay | Every CONNECT needs an authenticated client key whose policy lists `egress`. Other methods get `405`, and destination ports are limited to `ports`. |
 | A key exposed on the way to the listener | The listener speaks only TLS ([The listener's certificate](#the-listeners-certificate)). |
-| Administrative authority on the proxy | `egress` can't be combined with `admin`, `management` or `keys`, `admin` doesn't imply it, and the bootstrap token is refused. |
+| Administrative authority on the proxy | `egress` can't be combined with `admin`, `management`, `keys` or `budget`, `admin` doesn't imply it, and the bootstrap token is refused. |
 | Reaching internal services | Destinations must resolve to public addresses only, and xolotl connects only to the address it checked. |
 | A certificate for another name | See [Certificates](#certificates): xolotl's request, SNI, the role and its parameter allowlist, and the intermediate's constraint. |
 | A leaked certificate key | It exists only in memory, and its certificate lasts at most 24 h. |
@@ -426,9 +426,9 @@ A host added to `capture_hosts` needs the same renewal, with the host added to `
 
 ## CLI and web UI
 
-- **Policy files:** those that `xolotl policies put` reads take `egress` in `scopes`, and `xolotl policies list` and `xolotl policies get` print it. A file that lists `egress` beside `admin`, `management` or `keys` is refused with the existing validation error. No command or option changes, so the command tree that `tests/cli_parity.rs` checks stays the same.
+- **Policy files:** those that `xolotl policies put` reads take `egress` in `scopes`, and `xolotl policies list` and `xolotl policies get` print it. A file that lists `egress` beside `admin`, `management`, `keys` or `budget` is refused with the existing validation error. No command or option changes, so the command tree that `tests/cli_parity.rs` checks stays the same.
 - **The Policies editor** lists `egress (forward proxy)` with the other scopes:
-  - while it is checked, `admin`, `management` and `keys` are disabled;
+  - while it is checked, `admin`, `management`, `keys` and `budget` are disabled;
   - while one of those is checked, `egress` is disabled;
   - a policy with `egress` alone saves with no provider or MCP server;
   - its key-policies hint names `proxy`, `mcp` and `egress`.
@@ -451,7 +451,7 @@ The tests need neither the Homelab OpenBao nor Google.
   - A dedicated key and a shared key both work.
   - A shared key keeps working on the LLM endpoints.
   - An unknown key gets `407` with the challenge; a key without `egress`, and the bootstrap token, get `403`.
-  - `egress` beside `admin`, `management` or `keys` can't be saved.
+  - `egress` beside `admin`, `management`, `keys` or `budget` can't be saved.
   - A revoked key's open tunnel and intercepted connection close within the sweep interval.
 - **Tunnels:** a host off the capture list is reached through an encrypted tunnel, and no row is exported. Private, loopback and link-local destinations, and `64:ff9b::a00:1`, are refused.
 - **Interception:** a capture host is served a certificate from the test PKI.

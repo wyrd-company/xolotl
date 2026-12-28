@@ -29,11 +29,12 @@ use crate::context::{RequestSession, reason};
 use crate::db::Db;
 use crate::export::Capture;
 use crate::gateway::Gateway;
+use crate::holds::{Holds, Refusal};
 use crate::keys::{KeyManager, Principal, Scope};
 use crate::limits::{Charge, Exceeded, Limiter, Meter};
 use crate::mcp::McpHub;
 use crate::policy::{Names, Refused, Target};
-use crate::proxy::{self, forward_request_headers};
+use crate::proxy::{self, Accounting, forward_request_headers};
 use crate::secrets::Secrets;
 use crate::subscription::{SubProvider, Subscriptions};
 use crate::vault::VaultClient;
@@ -51,6 +52,8 @@ pub struct AppState {
     pub sessions: Arc<session::Sessions>,
     pub mcp: Arc<McpHub>,
     pub limiter: Arc<Limiter>,
+    /// The conversations a budget service has on hold.
+    pub holds: Arc<Holds>,
     /// Session exchanges exported for analysis, when configured.
     pub export: Option<Arc<crate::export::Exporter>>,
 }
@@ -218,6 +221,7 @@ pub fn spawn_background(state: AppState) {
                 tracing::warn!(error = %e, "MCP server reload failed");
             }
             s.limiter.prune(crate::db::now());
+            s.holds.prune();
         }
     });
     let s = state.clone();
@@ -406,7 +410,12 @@ async fn route_json(
         Err((status, msg)) => return err(status, status_kind(status), msg),
     };
 
-    let session = session_for(state, &principal, path, &headers, &json, &model).await;
+    let mut session = session_for(state, &principal, path, &headers, &json, &model).await;
+    if let Some(s) = session.as_mut()
+        && let Err(refusal) = s.admit(&state.holds, &headers)
+    {
+        return on_hold(state, &target, path, &model, s, &refusal, anthropic);
+    }
     let capture = match capture_for(state, &principal, path, Some(&body)).await {
         Ok(c) => c,
         Err(msg) => return err(StatusCode::SERVICE_UNAVAILABLE, "api_error", msg),
@@ -461,6 +470,26 @@ async fn route_json(
         Some(s) => s.uses(target, resp),
         None => resp,
     }
+}
+
+/// Refuse a request whose conversation a budget service has on hold, and log
+/// it with the hold, so that the service learns of it. It counts against no
+/// limit and reaches no account.
+fn on_hold(
+    state: &AppState,
+    target: &Target,
+    path: &str,
+    model: &str,
+    session: &RequestSession,
+    refusal: &Refusal,
+    anthropic: bool,
+) -> Response {
+    let mut accounting = Accounting::new(state.db.clone(), &target.provider, path, Some(session.client()), Some(model))
+        .with_session(Some(session.track(&target.model, None)));
+    accounting.record.hold_id = Some(refusal.hold_id.clone());
+    accounting.record.own_finished_ms = Some(crate::holds::now_ms());
+    accounting.finish(StatusCode::TOO_MANY_REQUESTS.as_u16(), Default::default());
+    refusal.response(anthropic, crate::db::now())
 }
 
 async fn normalize_messages_error(resp: Response) -> Response {

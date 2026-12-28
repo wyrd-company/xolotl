@@ -133,6 +133,93 @@ components:
         client_id:
           type: [string, 'null']
           description: The client key ID, or null if `status` is `unknown`.
+    Hold:
+      type: object
+      required: [client_id, session_key, reason, reopens_at]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: The caller's ID for the hold, which renews it. Required in a set. On `/admin/holds/{id}` it can be left out.
+        client_id:
+          type: string
+          description: Client key ID of the conversation.
+        session_key:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: Session digest of the conversation, as the usage intervals give it.
+        reason:
+          type: string
+          description: Why the conversation has to wait. Claude Code shows it.
+        reopens_at:
+          type: integer
+          description: When the conversation may go on, as Unix seconds. The client is told. The hold does not end by itself then.
+        quiet_since_ms:
+          type: [integer, 'null']
+          description: Since when the caller believes the conversation is quiet, in Unix milliseconds. If a request of the conversation finished later, the hold is not taken up.
+        wait_until_ms:
+          type: [integer, 'null']
+          description: When the hook that asks for the hold stops waiting, in Unix milliseconds. The hold is not taken up later. Without `quiet_since_ms`, xolotl waits until then for a request in flight to end.
+    HoldSet:
+      type: object
+      required: [holds]
+      additionalProperties: false
+      properties:
+        holds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Hold'
+          description: Every Hold there is to be, one for each conversation. An empty list ends all holds.
+    HoldsAnswer:
+      type: object
+      required: [holds, refusals]
+      properties:
+        holds:
+          type: array
+          items:
+            $ref: '#/components/schemas/HoldStatus'
+          description: HoldStatus objects, one for each hold sent, in the same order.
+        refusals:
+          type: array
+          items:
+            $ref: '#/components/schemas/HoldRefusal'
+          description: HoldRefusal objects logged after `refusals_after`, oldest first, at most 500.
+    HoldStatus:
+      type: object
+      required: [id, status]
+      properties:
+        id:
+          type: string
+          description: The hold's ID.
+        status:
+          type: string
+          enum: [held, busy, late]
+          description: '`held` - the conversation is refused. `busy` - a request is in flight or finished after `quiet_since_ms`, so the hold is forgotten. `late` - `wait_until_ms` has passed, so the hold is forgotten.'
+    HoldRefusal:
+      type: object
+      required: [id, hold_id, client_id, session_key, provider, model, refused_at_ms]
+      properties:
+        id:
+          type: integer
+          description: Grows with each refusal and is never used twice. Pass the last one as `refusals_after`.
+        hold_id:
+          type: string
+          description: The hold the request was refused for.
+        client_id:
+          type: string
+          description: Client key ID.
+        session_key:
+          type: string
+          description: Session digest.
+        provider:
+          type: string
+          description: The provider the request was for.
+        model:
+          type: [string, 'null']
+          description: The model the request named.
+        refused_at_ms:
+          type: integer
+          description: When the request was refused, in Unix milliseconds.
     IntervalUsageTotal:
       type: object
       required: [client_id, session_key, provider, account_id, model, requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, api_equivalent_cost, priced_requests, unpriced_requests]
@@ -810,7 +897,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: All accounts cooling down, or policy rate limit exceeded (`Retry-After` set).
+          description: All accounts cooling down, conversation on hold for a budget service, or policy rate limit exceeded (`Retry-After` set).
           content:
             application/json:
               schema:
@@ -903,7 +990,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: Pool cooling down, or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools).
+          description: Pool cooling down, conversation on hold for a budget service, or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools).
           content:
             application/json:
               schema:
@@ -978,7 +1065,7 @@ paths:
               schema:
                 type: string
         '429':
-          description: Pool cooling down, or rate limit exceeded.
+          description: Pool cooling down, conversation on hold for a budget service, or rate limit exceeded.
           content:
             application/json:
               schema:
@@ -1058,7 +1145,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: Pool cooling down, or policy rate limit exceeded.
+          description: Pool cooling down, conversation on hold for a budget service, or policy rate limit exceeded.
           content:
             application/json:
               schema:
@@ -1218,7 +1305,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: All accounts cooling down, or policy rate limit exceeded (`Retry-After` set).
+          description: All accounts cooling down, conversation on hold for a budget service, or policy rate limit exceeded (`Retry-After` set).
           content:
             application/json:
               schema:
@@ -2388,6 +2475,143 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the budget scope. The message names the key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /admin/holds:
+    put:
+      tags: [Admin API]
+      summary: Replace the conversations on hold
+      description: Puts the listed conversations on hold and ends every hold that is not listed. A hold that is sent again under its ID is renewed. Holds end 15 seconds after they were last sent. The answer comes when every hold is settled, which takes until a hold's `wait_until_ms` when a request is in flight. Send one change of holds at a time.
+      x-scope: admin or budget
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: refusals_after
+          in: query
+          required: false
+          description: The `id` of the last refusal the caller has. The answer lists those after it.
+          schema:
+            type: integer
+            default: 0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HoldSet'
+      responses:
+        '200':
+          description: What became of each hold, and the requests refused since `refusals_after`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HoldsAnswer'
+        '400':
+          description: A hold has no ID, its `session_key` is not a digest, or two holds have one ID or conversation. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the budget scope. The message names the key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /admin/holds/{id}:
+    put:
+      tags: [Admin API]
+      summary: Put one conversation on hold or renew its hold
+      description: Takes one hold up, or renews it, and leaves the others as they are. Otherwise the same as `PUT /admin/holds`.
+      x-scope: admin or budget
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The hold's ID.
+          schema:
+            type: string
+        - name: refusals_after
+          in: query
+          required: false
+          description: The `id` of the last refusal the caller has. The answer lists those after it.
+          schema:
+            type: integer
+            default: 0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Hold'
+      responses:
+        '200':
+          description: What became of the hold, and the requests refused since `refusals_after`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HoldsAnswer'
+        '400':
+          description: The `id` differs from the URL's, or `session_key` is not a digest. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the budget scope. The message names the key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+    delete:
+      tags: [Admin API]
+      summary: End one hold
+      description: Lets the conversation go on. A hold that is already gone is no error.
+      x-scope: admin or budget
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The hold's ID.
+          schema:
+            type: string
+        - name: refusals_after
+          in: query
+          required: false
+          description: The `id` of the last refusal the caller has. The answer lists those after it.
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: An empty list of holds, and the requests refused since `refusals_after`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HoldsAnswer'
         '401':
           description: Missing or invalid credentials.
           content:

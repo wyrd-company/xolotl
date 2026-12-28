@@ -1,0 +1,373 @@
+use std::time::Duration;
+
+use super::budget::Gateway;
+use super::*;
+use crate::holds::{Holds, now_ms};
+
+const CLAUDE: &str = "/claude/v1/messages";
+const CODEX: &str = "/codex/v1/responses";
+const LLAMA: &str = "/llama/v1/chat/completions";
+
+/// The digest a budget service works out for a conversation's ID.
+fn digest(header: &str, id: &str) -> String {
+    let mut headers = HeaderMap::new();
+    headers.insert(axum::http::HeaderName::from_bytes(header.as_bytes()).unwrap(), id.parse().unwrap());
+    crate::context::resolve(&headers, &json!({})).unwrap().key
+}
+
+fn claude(id: &str) -> String {
+    digest("x-claude-code-session-id", id)
+}
+
+fn codex(id: &str) -> String {
+    digest("session-id", id)
+}
+
+fn hold(id: &str, session: &str) -> Value {
+    json!({"id": id, "client_id": "dev/client", "session_key": session, "reason": "This epic has used its share", "reopens_at": now() + 3723})
+}
+
+fn with(mut hold: Value, field: &str, value: i64) -> Value {
+    hold[field] = json!(value);
+    hold
+}
+
+impl Gateway {
+    /// Send one hold; returns what became of it.
+    async fn put(&self, hold: Value) -> String {
+        let uri = format!("/admin/holds/{}", hold["id"].as_str().unwrap());
+        self.ask("PUT", &uri, Some(hold)).await["holds"][0]["status"].as_str().unwrap().to_string()
+    }
+
+    /// A model request with the headers a coding agent sends.
+    async fn turn(&self, uri: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+        turn(&self.h.state, &self.agent, uri, headers).await
+    }
+
+    async fn upstream_requests(&self) -> usize {
+        self.h.upstream.received_requests().await.unwrap().len()
+    }
+
+    async fn upstream_has(&self, n: usize) {
+        until(async || self.upstream_requests().await >= n).await;
+    }
+
+    async fn refusals(&self, n: usize) -> Vec<Value> {
+        until(async || self.h.state.db.refusals_after(0).await.unwrap().len() >= n).await;
+        self.ask("PUT", "/admin/holds", Some(json!({"holds": []}))).await["refusals"].as_array().unwrap().clone()
+    }
+
+    /// Rows of the request log, which is written after the answer.
+    async fn logged(&self, n: i64) {
+        until(async || {
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_log").fetch_one(&self.h.state.db.pool).await.unwrap();
+            rows >= n
+        })
+        .await;
+    }
+
+    /// The gateway after a restart: only the database is left.
+    async fn restart(&mut self) {
+        self.h.state.holds = Arc::new(Holds::default());
+        self.h.state.holds.seed(&self.h.state.db).await.unwrap();
+    }
+}
+
+async fn turn(state: &AppState, key: &str, uri: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+    let model = match uri {
+        CODEX => "gpt-6-codex",
+        LLAMA => "qwen3",
+        _ => "claude-opus-5",
+    };
+    let mut req = Request::builder().method("POST").uri(uri).header("authorization", format!("Bearer {key}"));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let body = json!({"model": model, "input": [], "messages": [{"role": "user", "content": "hello"}]});
+    let resp = router(state.clone()).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let mut answer = json!({"retry-after": resp.headers().get("retry-after").map(|v| v.to_str().unwrap())});
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    answer["body"] = serde_json::from_slice(&bytes).unwrap_or_default();
+    (status, answer)
+}
+
+async fn until(mut done: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("within ten seconds");
+}
+
+#[tokio::test]
+async fn only_the_budget_scope_changes_holds() {
+    let g = Gateway::new(Duration::ZERO).await;
+    g.needs_budget_scope("PUT", "/admin/holds", Some(json!({"holds": []}))).await;
+    g.needs_budget_scope("PUT", "/admin/holds/a", Some(hold("a", &codex("conversation")))).await;
+    g.needs_budget_scope("DELETE", "/admin/holds/a", None).await;
+}
+
+#[tokio::test]
+async fn a_held_conversation_is_refused_and_the_others_on_the_key_are_served() {
+    let g = Gateway::new(Duration::ZERO).await;
+    for (uri, header, session, error) in [
+        (CLAUDE, "x-claude-code-session-id", claude("conversation"), "rate_limit_error"),
+        (CODEX, "session-id", codex("conversation"), "usage_limit_reached"),
+    ] {
+        let hold = hold(uri, &session);
+        assert_eq!(g.ask("PUT", "/admin/holds", Some(json!({"holds": [hold]}))).await["holds"], json!([{"id": uri, "status": "held"}]));
+        let before = g.upstream_requests().await;
+        let (status, refused) = g.turn(uri, &[(header, "conversation")]).await;
+        assert_eq!((status, refused["body"]["error"]["type"].as_str()), (429, Some(error)), "{refused}");
+        assert!(refused["body"]["error"]["message"].as_str().unwrap().starts_with("This epic has used its share"));
+        if uri == CLAUDE {
+            let wait: i64 = refused["retry-after"].as_str().unwrap().parse().unwrap();
+            assert!((3700..=3723).contains(&wait), "{refused}");
+        } else {
+            assert_eq!(refused["retry-after"], Value::Null, "Codex would wait in silence");
+            assert_eq!(refused["body"]["error"]["resets_at"], hold["reopens_at"]);
+        }
+        assert_eq!(g.upstream_requests().await, before, "nothing was sent on");
+        assert_eq!(g.turn(uri, &[(header, "another")]).await.0, 200);
+        assert_eq!(g.upstream_requests().await, before + 1);
+    }
+    g.ask("DELETE", "/admin/holds/none", None).await;
+    assert_eq!(g.turn(CODEX, &[("session-id", "conversation")]).await.0, 429, "removing another hold changes nothing");
+    g.ask("PUT", "/admin/holds", Some(json!({"holds": []}))).await;
+    assert_eq!(g.turn(CODEX, &[("session-id", "conversation")]).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_hold_that_crosses_a_request_in_flight_leaves_the_turn_alone() {
+    let g = Gateway::new(Duration::from_millis(400)).await;
+    let session = codex("conversation");
+    let quiet = now_ms();
+    let (state, key) = (g.h.state.clone(), g.agent.clone());
+    let first =
+        tokio::spawn(async move { turn(&state, &key, CODEX, &[("session-id", "conversation"), ("thread-id", "conversation")]).await });
+    g.upstream_has(1).await;
+    assert_eq!(g.put(with(hold("a", &session), "quiet_since_ms", quiet)).await, "busy", "a request is in flight");
+    assert_eq!(g.put(hold("a", &session)).await, "busy", "also without a quiet time");
+    assert_eq!(first.await.unwrap().0, 200);
+    assert_eq!(g.put(with(hold("a", &session), "quiet_since_ms", quiet)).await, "busy", "one finished after the quiet time");
+    assert_eq!(g.turn(CODEX, &[("session-id", "conversation")]).await.0, 200, "the turn's second request");
+    assert_eq!(g.put(with(hold("b", &session), "quiet_since_ms", now_ms())).await, "held", "the turn is over");
+    assert_eq!(g.turn(CODEX, &[("session-id", "conversation")]).await.0, 429);
+}
+
+#[tokio::test]
+async fn a_request_is_in_flight_until_its_answer_has_been_read() {
+    let g = Gateway::new(Duration::ZERO).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(CODEX)
+        .header("authorization", format!("Bearer {}", g.agent))
+        .header("session-id", "conversation")
+        .body(Body::from(json!({"model": "gpt-6-codex", "input": []}).to_string()))
+        .unwrap();
+    let resp = router(g.h.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(g.put(hold("a", &codex("conversation"))).await, "busy", "the headers are there and the answer is not");
+    drop(resp);
+    assert_eq!(g.put(hold("a", &codex("conversation"))).await, "held", "the client left");
+}
+
+#[tokio::test]
+async fn subagents_keep_working_while_their_conversation_is_held() {
+    let g = Gateway::new(Duration::from_millis(300)).await;
+    let claude_child = [("x-claude-code-session-id", "conversation"), ("x-claude-code-agent-id", "child")];
+    let codex_child = [("session-id", "conversation"), ("thread-id", "child"), ("x-codex-parent-thread-id", "conversation")];
+    for (uri, session, child, own) in [
+        (CLAUDE, claude("conversation"), &claude_child[..], &[("x-claude-code-session-id", "conversation")][..]),
+        (CODEX, codex("conversation"), &codex_child[..], &[("session-id", "conversation"), ("thread-id", "conversation")][..]),
+    ] {
+        let quiet = now_ms();
+        let (state, key) = (g.h.state.clone(), g.agent.clone());
+        let before = g.upstream_requests().await;
+        let child_headers: Vec<(&'static str, &'static str)> = child.to_vec();
+        let running = tokio::spawn(async move { turn(&state, &key, uri, &child_headers).await });
+        g.upstream_has(before + 1).await;
+        assert_eq!(
+            g.put(with(hold(uri.trim_start_matches('/').split('/').next().unwrap(), &session), "quiet_since_ms", quiet)).await,
+            "held"
+        );
+        assert_eq!(running.await.unwrap().0, 200, "a child's request in flight neither counts nor stops");
+        assert_eq!(g.turn(uri, child).await.0, 200, "a child's next request");
+        assert_eq!(g.turn(uri, own).await.0, 429, "the conversation's own");
+    }
+}
+
+/// Grok sends a session too, and doesn't tell its subagents from itself.
+#[tokio::test]
+async fn sessions_of_other_clients_are_not_held() {
+    let g = Gateway::new(Duration::ZERO).await;
+    let headers = [("x-grok-session-id", "conversation")];
+    assert_eq!(g.put(hold("a", &digest("x-grok-session-id", "conversation"))).await, "held");
+    assert_eq!(g.turn(CODEX, &headers).await.0, 200);
+    g.logged(1).await;
+    let ended: Option<i64> = sqlx::query_scalar("SELECT own_finished_ms FROM request_log").fetch_one(&g.h.state.db.pool).await.unwrap();
+    assert_eq!(ended, None, "nor followed");
+}
+
+#[tokio::test]
+async fn counting_tokens_is_not_a_turn() {
+    let g = Gateway::new(Duration::ZERO).await;
+    assert_eq!(g.put(hold("a", &claude("conversation"))).await, "held");
+    assert_eq!(g.turn("/claude/v1/messages/count_tokens", &[("x-claude-code-session-id", "conversation")]).await.0, 200);
+}
+
+/// Claude Code drops the request that suggests a next message, and runs its
+/// hook at once. Here the hook's hold reaches xolotl first.
+#[tokio::test]
+async fn a_hook_s_hold_is_taken_up_when_the_dropped_suggestion_is_seen_late() {
+    let g = Gateway::new(Duration::from_secs(20)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(g.h.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let request = reqwest::Client::new()
+        .post(format!("{base}{CLAUDE}"))
+        .bearer_auth(&g.agent)
+        .header("x-claude-code-session-id", "conversation")
+        .json(&json!({"model": "claude-opus-5", "messages": [{"role": "user", "content": "suggest"}]}));
+    let suggestion = tokio::spawn(request.send());
+    g.upstream_has(1).await;
+
+    let hook_waits_until = now_ms() + 5_000;
+    let from_hook = with(hold("a", &claude("conversation")), "wait_until_ms", hook_waits_until);
+    let drop_it = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Dropping the request closes its connection.
+        suggestion.abort();
+    };
+    let (status, ()) = tokio::join!(g.put(from_hook), drop_it);
+    assert_eq!(status, "held");
+    assert!(now_ms() < hook_waits_until, "taken up before the hook stops waiting");
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "conversation")]).await.0, 429, "the turn's first request");
+}
+
+#[tokio::test]
+async fn a_hook_s_hold_is_rejected_once_the_hook_stops_waiting_and_renewed_once_it_is_held() {
+    let g = Gateway::new(Duration::ZERO).await;
+    let session = codex("conversation");
+    let own = [("session-id", "conversation")];
+    assert_eq!(g.put(with(hold("late", &session), "wait_until_ms", now_ms() - 1)).await, "late");
+    assert_eq!(g.turn(CODEX, &own).await.0, 200, "the turn has gone ahead");
+    let held = with(with(hold("a", &session), "quiet_since_ms", now_ms()), "wait_until_ms", now_ms() + 100);
+    assert_eq!(g.put(held.clone()).await, "held");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let set = json!({"holds": [held]});
+    assert_eq!(g.ask("PUT", "/admin/holds", Some(set)).await["holds"], json!([{"id": "a", "status": "held"}]));
+    assert_eq!(g.turn(CODEX, &own).await.0, 429);
+}
+
+#[tokio::test]
+async fn each_refusal_is_reported_once_also_after_a_restart() {
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let own = [("x-claude-code-session-id", "conversation")];
+    let session = claude("conversation");
+    let from = now_ms();
+    assert_eq!(g.put(hold("a", &session)).await, "held");
+    for _ in 0..2 {
+        assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
+    }
+    let refusals = g.refusals(2).await;
+    assert_eq!(refusals.len(), 2);
+    let id = refusals[1]["id"].as_i64().unwrap();
+    assert!(refusals[0]["id"].as_i64().unwrap() < id, "oldest first");
+    let at = refusals[1]["refused_at_ms"].as_i64().unwrap();
+    assert!((from..=now_ms()).contains(&at));
+    assert_eq!(
+        refusals[1],
+        json!({
+            "id": id, "hold_id": "a", "client_id": "dev/client", "session_key": session,
+            "provider": "claude", "model": "claude-opus-5", "refused_at_ms": at
+        })
+    );
+    for uri in [format!("/admin/holds?refusals_after={id}"), "/admin/holds?refusals_after=0".into()] {
+        let expected = if uri.ends_with("=0") { 2 } else { 0 };
+        assert_eq!(g.ask("PUT", &uri, Some(json!({"holds": []}))).await["refusals"].as_array().unwrap().len(), expected);
+    }
+
+    // The service names the last one it has. What was refused since, it learns from either side of a restart.
+    assert_eq!(g.put(hold("b", &session)).await, "held");
+    assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
+    g.logged(3).await;
+    g.restart().await;
+    assert_eq!(g.turn(CLAUDE, &own).await.0, 200, "a restart lets everything go");
+    let answer = g.ask("DELETE", &format!("/admin/holds/b?refusals_after={id}"), None).await;
+    assert_eq!((answer["holds"].clone(), answer["refusals"].as_array().unwrap().len()), (json!([]), 1));
+    assert_eq!(answer["refusals"][0]["hold_id"], "b");
+}
+
+#[tokio::test]
+async fn a_restart_does_not_forget_which_conversations_have_begun_a_turn() {
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let quiet = now_ms() - 1;
+    assert_eq!(g.turn(CODEX, &[("session-id", "active")]).await.0, 200);
+    assert_eq!(g.turn(CODEX, &[("session-id", "idle"), ("thread-id", "child")]).await.0, 200);
+    assert_eq!(g.put(hold("a", &codex("refused"))).await, "held");
+    assert_eq!(g.turn(CODEX, &[("session-id", "refused")]).await.0, 429);
+    g.logged(3).await;
+    g.restart().await;
+    let since = |id: &str, session: &str| with(hold(id, &codex(session)), "quiet_since_ms", quiet);
+    assert_eq!(g.put(since("a", "active")).await, "busy");
+    assert_eq!(g.put(since("b", "idle")).await, "held", "a subagent's request does not count");
+    assert_eq!(g.put(since("c", "refused")).await, "held", "nor does a refused one");
+    assert_eq!(g.put(with(hold("d", &codex("active")), "quiet_since_ms", now_ms())).await, "held");
+}
+
+/// On a provider account, where a logged request counts without an account of a pool.
+#[tokio::test]
+async fn a_refusal_counts_in_reports_and_against_no_limit() {
+    let mut g = Gateway::new(Duration::ZERO).await;
+    Mock::given(path(LLAMA)).respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices": []}))).mount(&g.h.upstream).await;
+    g.h.save(Policy { limits: Limits { requests_per_day: Some(1), ..Default::default() }, ..policy("dev") }).await;
+    let own = [("session-id", "conversation")];
+    assert_eq!(g.put(hold("a", &codex("conversation"))).await, "held");
+    for _ in 0..2 {
+        assert_eq!(g.turn(LLAMA, &own).await.1["body"]["error"]["type"], "usage_limit_reached", "the hold, and not the limit");
+    }
+    g.logged(2).await;
+    assert_eq!(g.h.state.limiter.consumption("dev/client", now()).requests_per_day, 0);
+    let replayed = Limiter::default();
+    replayed.seed(&g.h.state.db, now()).await.unwrap();
+    assert_eq!(replayed.consumption("dev/client", now()).requests_per_day, 0, "nor after a restart");
+    g.h.state.limiter = Arc::new(replayed);
+    g.ask("DELETE", "/admin/holds/a", None).await;
+    assert_eq!(g.turn(LLAMA, &own).await.0, 200);
+    g.logged(3).await;
+    let replayed = Limiter::default();
+    replayed.seed(&g.h.state.db, now()).await.unwrap();
+    assert_eq!(replayed.consumption("dev/client", now()).requests_per_day, 1, "the one that was served does");
+
+    let errors = g.h.state.db.recent_errors(5).await.unwrap();
+    assert_eq!(errors.iter().map(|e| e.hold_id.as_deref()).collect::<Vec<_>>(), [Some("a"), Some("a")]);
+}
+
+#[tokio::test]
+async fn holds_that_cannot_be_right_are_refused_and_change_nothing() {
+    let g = Gateway::new(Duration::ZERO).await;
+    let session = codex("conversation");
+    assert_eq!(g.put(hold("a", &session)).await, "held");
+    let twice = json!({"holds": [hold("b", &session), hold("c", &session)]});
+    for (uri, body) in [
+        ("/admin/holds", twice),
+        ("/admin/holds", json!({"holds": [hold("b", "conversation")]})),
+        ("/admin/holds/b", hold("c", &codex("other"))),
+    ] {
+        let (status, answer) = g.h.call("PUT", uri, Some(&g.budget), Some(body)).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(answer["error"]["message"].is_string());
+    }
+    let mut unknown = hold("b", &codex("other"));
+    unknown["quiet_since"] = json!(1);
+    assert_eq!(g.h.call("PUT", "/admin/holds/b", Some(&g.budget), Some(unknown)).await.0, 422, "a misspelled field is not ignored");
+    assert_eq!(g.turn(CODEX, &[("session-id", "conversation")]).await.0, 429, "the hold there was still stands");
+    let mut from_url = hold("b", &codex("other"));
+    from_url.as_object_mut().unwrap().remove("id");
+    assert_eq!(g.ask("PUT", "/admin/holds/b", Some(from_url)).await["holds"], json!([{"id": "b", "status": "held"}]));
+}

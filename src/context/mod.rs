@@ -11,6 +11,8 @@ pub mod tools;
 
 pub use store::{SessionRow, ToolUsageRow, Turn};
 
+use std::sync::Arc;
+
 use axum::http::HeaderMap;
 use opentelemetry::KeyValue;
 use parking_lot::Mutex;
@@ -19,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::db::Db;
+use crate::holds::{Holds, InFlight, Refusal};
 use crate::subscription::{claude, codex, grok, opencode_go};
 use crate::telemetry::metrics;
 
@@ -102,6 +105,21 @@ pub fn resolve(headers: &HeaderMap, body: &Value) -> Option<SessionId> {
     Some(SessionId::new("content", &[&bytes(system), &bytes(first_user)]))
 }
 
+/// Whether the request is one of its conversation's own, which a hold can
+/// refuse. A subagent's is not: Claude Code names the subagent in a header, and
+/// a Codex subagent has a thread of its own in its parent's session. Other
+/// clients don't tell, so their conversations can't be held.
+fn holdable(headers: &HeaderMap, source: &str) -> bool {
+    match source {
+        "claude-code" => !headers.contains_key(claude::AGENT_HEADER),
+        "codex" => {
+            let session = codex::SESSION_HEADERS.iter().find_map(|h| headers.get(*h).filter(|v| !v.is_empty()));
+            headers.get(codex::THREAD_HEADER).is_none_or(|thread| session == Some(thread))
+        }
+        _ => false,
+    }
+}
+
 /// The account and target a session is pinned to. A gateway target has no account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lock {
@@ -133,6 +151,8 @@ pub struct RequestSession {
     lock_tokens: u64,
     max_failures: i64,
     lock: Mutex<Option<Lock>>,
+    /// Set once a request of the conversation's own is let through ([`Self::admit`]).
+    in_flight: Option<Arc<InFlight>>,
 }
 
 impl RequestSession {
@@ -158,7 +178,22 @@ impl RequestSession {
             lock_tokens,
             max_failures: cfg.subscription.max_attempts as i64,
             lock: Mutex::new(lock),
+            in_flight: None,
         })
+    }
+
+    /// Refuse the request while its conversation is on hold, or count it as in
+    /// flight there. A request that is not [`holdable`] goes on and doesn't count.
+    pub fn admit(&mut self, holds: &Arc<Holds>, headers: &HeaderMap) -> Result<(), Refusal> {
+        if holdable(headers, self.id.source) {
+            self.in_flight = Some(Arc::new(holds.admit(&self.client, &self.id.key)?));
+        }
+        Ok(())
+    }
+
+    /// The client key that sent the request.
+    pub fn client(&self) -> &str {
+        &self.client
     }
 
     /// The lock as the request sees it now.
@@ -231,6 +266,7 @@ impl RequestSession {
             window: window.map(|w| w as i64),
             estimate: self.estimate,
             lock_tokens: self.lock_tokens as i64,
+            in_flight: self.in_flight.clone(),
             side: self.lock.lock().as_ref().is_some_and(|l| l.name != self.requested),
         }
     }
@@ -246,6 +282,7 @@ pub struct SessionTrack {
     window: Option<i64>,
     estimate: i64,
     lock_tokens: i64,
+    in_flight: Option<Arc<InFlight>>,
     side: bool,
 }
 
@@ -261,6 +298,12 @@ impl SessionTrack {
 
     pub fn window(&self) -> Option<i64> {
         self.window
+    }
+
+    /// The request is over. For one of the conversation's own that was let
+    /// through, returns when, in Unix milliseconds.
+    pub fn end(&self) -> Option<i64> {
+        self.in_flight.as_ref().map(|r| r.end())
     }
 
     /// The prompt's size: what the upstream reported, else the estimate.

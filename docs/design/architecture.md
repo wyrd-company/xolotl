@@ -34,7 +34,7 @@ Every upstream credential is an account of one kind ([Accounts and account kinds
 | ClickHouse (`export.clickhouse`, optional) | a row for each request of a client key to an account, of any kind: request log fields, the account kind, request and response bodies, the assembled output | Analysis of conversations. Off by default; see [Exchange export](export.md). |
 | NATS JetStream (`export.nats`, optional) | the same rows, one message each or in parts, until ClickHouse loads them and the stream's age limit removes them | Rows survive ClickHouse maintenance, and other readers can consume them. Off by default; see [Exchange export](export.md). |
 | Export spool (`export.spool_dir`, with an export) | each exchange, whole, from its first byte until every destination has stored it | The export's acceptance boundary: nothing passes xolotl that is not on disk. See [Exchange export](export.md#the-spool). |
-| SQLite (`database.path`) | accounts index, cooldowns, usage snapshots, request log and MCP call log, sessions, tool counts and quota-window history (pruned after `retention_days`, default 90). An older quota reading can carry forward into retained intervals. | Cheap, frequently changing state. Holds no secrets and is rebuilt from OpenBao if lost. Rate limit counters are rebuilt from the request log at startup. |
+| SQLite (`database.path`) | accounts index, cooldowns, usage snapshots, request log and MCP call log, sessions, tool counts and quota-window history (pruned after `retention_days`, default 90). An older quota reading can carry forward into retained intervals. | Cheap, frequently changing state. Holds no secrets and is rebuilt from OpenBao if lost. Rate limit counters and the end of each conversation's last request are rebuilt from the request log at startup. |
 
 `src/vault.rs` is the OpenBao client: AppRole login, re-login on 403, KV v2 get/put/list/delete, versioned reads, check-and-set writes and version destroy. It implements the `SecretStore` trait (`src/secrets.rs`); tests use the in-memory `MemoryStore`.
 
@@ -43,8 +43,8 @@ Every upstream credential is an account of one kind ([Accounts and account kinds
 One router on one listener (`server.listen`) serves every route: the provider paths, `/mcp`, `/v0/management`, `/admin` and the web UI. Access is split by key scope, not by port.
 
 1. `authorize` takes the key from `Authorization` (Bearer or bare), `x-api-key` or `x-management-key`, and resolves it to a principal: client id plus policy. The bootstrap admin token resolves to an unrestricted policy. Without a key, an `/admin` route also accepts a web UI session.
-2. The route checks the scope it needs (`proxy`, `mcp`, `management`, `keys` or `admin`).
-3. A [provider path](routing.md#provider-paths) checks the provider and resolves `model` through the policy, counts the request against the policy's [rate limits](limits.md) (429 when one is reached) and sends it to the pool or the provider account. Anything but an LLM request is passed through after the same checks (of `model` when the body is JSON).
+2. The route checks the scope it needs (`proxy`, `mcp`, `management`, `keys`, `budget` or `admin`).
+3. A [provider path](routing.md#provider-paths) checks the provider and resolves `model` through the policy, refuses it while its conversation is on [hold](holds.md), counts the request against the policy's [rate limits](limits.md) (429 when one is reached) and sends it to the pool or the provider account. Anything but an LLM request is passed through after the same checks (of `model` when the body is JSON).
 4. Responses are relayed as they arrive. `TapStream` (`src/proxy.rs`) reads token usage from the upstream JSON or SSE body on the way through, and `Accounting` writes the request log row and metrics, counts the tokens against the rate limits, and updates the request's session and its key's tool counts, when the response finishes.
 
 ## Background tasks
@@ -53,7 +53,7 @@ Started by `server::spawn_background`:
 
 | Every | Task |
 |---|---|
-| 60 s | Reload client keys, policies, provider accounts and MCP servers from OpenBao; sync accounts (picks up added and removed accounts; keeps the in-memory credentials of accounts it already holds); drop idle rate limit counters |
+| 60 s | Reload client keys, policies, provider accounts and MCP servers from OpenBao; sync accounts (picks up added and removed accounts; keeps the in-memory credentials of accounts it already holds); drop idle rate limit counters, ended holds and conversations quiet for a day |
 | `catalog.refresh_secs` (600 s) | Re-discover models from every provider |
 | `mcp.tools_refresh_secs` (300 s) | Re-read upstream MCP tool lists (only when MCP servers are configured) |
 | 15 s | Retry OpenBao writes of refreshed OAuth credentials that failed: subscription accounts ([details](subscriptions.md#when-the-vault-write-fails)) and MCP server logins |
@@ -78,6 +78,7 @@ On graceful shutdown the server makes one last attempt to save unsaved credentia
 | `ui/` | Web UI source (Vite, React, Tailwind, shadcn/ui) |
 | `src/server/management.rs` | T3Code hubs endpoints (`/v0/management/*`) |
 | `src/policy.rs` | Policies and model-name resolution |
+| `src/holds.rs`, `src/server/budget.rs` | Conversations on hold, and the endpoints of the `budget` scope ([Budget holds](holds.md)) |
 | `src/limits.rs` | Rate limits on policies and the consumption counters |
 | `src/context/` | Session identity, context accounting, the context lock and tool counts ([Sessions and context](sessions.md)) |
 | `src/catalog.rs` | Model catalog and the wire formats models speak |

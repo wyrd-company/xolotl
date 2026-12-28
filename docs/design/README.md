@@ -14,6 +14,7 @@ These pages describe how xolotl is built and why. For installing, configuring an
 | [Client keys](client-keys.md) | Key records in OpenBao, authentication, rotation and revocation |
 | [Exchange export](export.md) | Copying requests to accounts and their responses to ClickHouse, directly or through NATS JetStream: the lossless guarantee, capture points, the on-disk spool, assembly, destinations and their retries, upgrading |
 | [Forward proxy](forward-proxy.md) | The opt-in HTTPS forward-proxy listener: proxy authentication, tunnels, interception of capture hosts, certificates from the OpenBao PKI, capture of model requests into the exchange export, the OpenBao setup, threats |
+| [Budget holds](holds.md) | The `budget` scope: usage and account readings for a budget service, whose key a digest is, and the conversations it puts on hold |
 | [Rate limits](limits.md) | Request and token limits on policies: windows, per-key or per-policy counting, 429 responses, consumption |
 | [Releases](releases.md) | Intentional, CI, and the release workflow's tag guard |
 | [Known limitations](../user/limitations.md) | What isn't done yet, with the issues that track it |

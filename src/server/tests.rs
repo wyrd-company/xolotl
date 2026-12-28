@@ -24,6 +24,7 @@ use crate::subscription::{Credential, SubProvider, auth_index};
 mod api_accounts;
 mod budget;
 mod context;
+mod holds;
 mod provider_paths;
 mod usage_intervals;
 
@@ -105,6 +106,7 @@ async fn harness_with_secrets(tweak: impl FnOnce(&mut Config), secrets: Secrets)
         sessions: Default::default(),
         mcp,
         limiter,
+        holds: Default::default(),
         export: None,
     };
     Harness { state, admin: "boot".into(), upstream }

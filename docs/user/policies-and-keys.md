@@ -95,7 +95,7 @@ A model's switch in the editor writes `models`.
 | `mcp` | The MCP gateway at `/mcp` |
 | `egress` | HTTPS CONNECT on the [forward proxy](forward-proxy.md) |
 | `management` | The T3 Code hubs endpoints (`/v0/management/...`) |
-| `budget` | Read usage intervals, account windows and held resets, and ask whose key a SHA-256 is. Download [budget-policy.toml](examples/budget-policy.toml) |
+| `budget` | Read usage intervals, account windows and held resets, ask whose key a SHA-256 is, and hold conversations. See [Connect a budget service](budget-service.md) |
 | `keys` | Issue, revoke, disable and list client keys under the policies in `key_policies` |
 | `admin` | The admin API, the same as the bootstrap admin token |
 

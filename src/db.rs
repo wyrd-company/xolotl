@@ -107,6 +107,10 @@ pub struct RequestRecord {
     pub context_window: Option<i64>,
     /// Forward-proxy traffic is logged for usage but exempt from LLM policy limits.
     pub forward_proxy: bool,
+    /// The hold the request was refused for ([`crate::holds`]).
+    pub hold_id: Option<String>,
+    /// When a conversation's own request finished or was refused (Unix milliseconds).
+    pub own_finished_ms: Option<i64>,
 }
 
 /// Requests admitted or tokens finished by one client in one second, for
@@ -214,6 +218,8 @@ pub struct LoggedRequest {
     pub session_key: Option<String>,
     pub context_tokens: Option<i64>,
     pub context_window: Option<i64>,
+    /// The hold a budget service refused the request for.
+    pub hold_id: Option<String>,
 }
 
 impl Db {
@@ -423,9 +429,9 @@ impl Db {
         sqlx::query(
             "INSERT INTO request_log (ts, started_at, client_id, provider, account_id, model, endpoint, status,
                input_tokens, output_tokens, cached_tokens, latency_ms, trace_id, api_equivalent_cost,
-               session_key, context_tokens, context_window, cache_write_tokens, forward_proxy)
+               session_key, context_tokens, context_window, cache_write_tokens, forward_proxy, hold_id, own_finished_ms)
              VALUES (unixepoch(), ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                     ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                     ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         )
         .bind(r.started_at)
         .bind(&r.client_id)
@@ -445,6 +451,8 @@ impl Db {
         .bind(r.context_window)
         .bind(r.cache_write_tokens)
         .bind(r.forward_proxy)
+        .bind(&r.hold_id)
+        .bind(r.own_finished_ms)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -454,7 +462,7 @@ impl Db {
     pub async fn recent_errors(&self, limit: i64) -> Result<Vec<LoggedRequest>> {
         Ok(sqlx::query_as(
             "SELECT ts, client_id, provider, account_id, model, endpoint, status, latency_ms, trace_id,
-               session_key, context_tokens, context_window
+               session_key, context_tokens, context_window, hold_id
              FROM request_log WHERE status >= 400 ORDER BY ts DESC, id DESC LIMIT ?",
         )
         .bind(limit)
@@ -502,11 +510,11 @@ impl Db {
     /// Requests per client and second of admission, and tokens (input plus
     /// output) per client and second of completion, after `since`. Rows
     /// without an admission time count the request at completion. Forward-proxy
-    /// requests do not count against policy limits.
+    /// requests and those refused for a hold do not count against policy limits.
     pub async fn request_counts_since(&self, since: i64) -> Result<Vec<RequestCount>> {
         Ok(sqlx::query_as(
             "SELECT client_id, provider, account_id, COALESCE(started_at, ts) AS ts, COUNT(*) AS requests, 0 AS tokens
-             FROM request_log WHERE COALESCE(started_at, ts) > ? AND client_id IS NOT NULL AND forward_proxy = 0
+             FROM request_log WHERE COALESCE(started_at, ts) > ? AND client_id IS NOT NULL AND forward_proxy = 0 AND hold_id IS NULL
              GROUP BY client_id, provider, account_id, COALESCE(started_at, ts)
              UNION ALL
              SELECT client_id, provider, account_id, ts, 0 AS requests,

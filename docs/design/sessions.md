@@ -37,7 +37,7 @@ Metrics carry provider and model, never the session key, so that their cardinali
 
 Rows group by client key ID, session digest, provider, account and model. The report adds the logged token counts and the list price computed at request time. Cache reads and writes are parts of the input total. `priced_requests` counts the rows that contribute to the price sum, and `unpriced_requests` counts successful requests with reported token counts and no price. Older rows are used as stored, including missing session digests, cache write counts or prices. The response has totals and identifiers only.
 
-The retention task advances the earliest reportable boundary past any interval whose request rows can be partially pruned. Clients can start at `since=0` to read from that boundary, then reuse `next_since` to continue or poll for new closures. The report also includes [account window readings](subscriptions.md#usage) as of each boundary. It uses the same admin access as the existing usage summary.
+The retention task advances the earliest reportable boundary past any interval whose request rows can be partially pruned. Clients can start at `since=0` to read from that boundary, then reuse `next_since` to continue or poll for new closures. The report also includes [account window readings](subscriptions.md#usage) as of each boundary. A key with the [`budget` scope](holds.md#the-budget-scope) can read it, as well as `admin`. A request refused for a [hold](holds.md#reporting-refusals) is one request with no tokens.
 
 ## Context lock
 

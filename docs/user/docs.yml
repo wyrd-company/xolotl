@@ -102,7 +102,7 @@ products:
           - group: Tutorials
             pages: [developer-quickstart]
           - group: How-to guides
-            pages: [integrate-sdks, automate-keys]
+            pages: [integrate-sdks, automate-keys, budget-service]
           - group: Explanation
             pages: [wire-formats-and-translation]
           - group: References

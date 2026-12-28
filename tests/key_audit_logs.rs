@@ -72,6 +72,7 @@ async fn state(secrets: Secrets) -> AppState {
         sessions: Default::default(),
         mcp,
         limiter,
+        holds: Default::default(),
         export: None,
     }
 }

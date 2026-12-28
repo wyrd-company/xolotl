@@ -458,6 +458,9 @@ async fn serve(config: Option<PathBuf>) -> Result<()> {
     let n = limiter.seed(&db, crate::db::now()).await.context("loading rate limit counters from the request log")?;
     tracing::debug!(rows = n, "loaded rate limit counters");
     limiter.register_metrics();
+    let holds = Arc::new(crate::holds::Holds::default());
+    let n = holds.seed(&db).await.context("loading the latest requests of conversations from the request log")?;
+    tracing::debug!(conversations = n, "loaded conversation activity");
     let gateway = Gateway::new(&cfg.gateway, secrets.clone(), http.clone(), db.clone()).with_limiter(limiter.clone());
     let n = gateway.reload().await.context("loading provider accounts from the vault")?;
     tracing::info!(config = cfg.gateway.providers.len(), vault = n, "loaded provider accounts");
@@ -510,6 +513,7 @@ async fn serve(config: Option<PathBuf>) -> Result<()> {
         sessions: Default::default(),
         mcp,
         limiter,
+        holds,
         export: export.clone(),
     };
     server::spawn_background(state.clone());

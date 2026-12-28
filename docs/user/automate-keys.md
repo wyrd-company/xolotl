@@ -24,7 +24,7 @@ xolotl policies put provisioner.toml
 xolotl keys issue --policy provisioner --name robot
 ```
 
-Target policies listed in `key_policies` must restrict their scopes to `proxy`, `mcp`, and `egress`. Attempting to manage keys for a policy with broader scopes (such as `admin`, `management`, or `keys`) or an unloaded policy returns HTTP `403`.
+Target policies listed in `key_policies` must restrict their scopes to `proxy`, `mcp`, and `egress`. Attempting to manage keys for a policy with broader scopes (such as `admin`, `management`, `keys`, or `budget`) or an unloaded policy returns HTTP `403`.
 
 The provisioner reads its key from OpenBao (`secret/xolotl/keys/provisioner/robot`) and sends it as `Authorization: Bearer <provisioner-key>`.
 

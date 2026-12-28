@@ -132,9 +132,9 @@ Each Codex usage poll also reads `/wham/rate-limit-reset-credits` with the accou
 
 Claude's usage response includes an opt-in `cedar_ember` block. Eligible offers count usable, unpaused grants with valid future expiries (or no expiry), provided `next_grant_id` identifies a usable grant. Omitted `grants` is an empty list and produces zero; an absent or ineligible offer and malformed offer data produce unknown.
 
-Each provider's count is stored as `raw.reset_credits` in the account's usage snapshot. Response-header updates preserve it. If the credit lookup fails or has an invalid response, the count is `null` (unknown); quota windows still update. The next successful poll replaces it, including with zero.
+Each provider's count is stored as `raw.reset_credits` in the account's usage snapshot, and the same resets by expiry as `raw.held_resets`. Response-header updates preserve both. If the credit lookup fails or has an invalid response, both are `null` (unknown); quota windows still update. The next successful poll replaces it, including with zero.
 
-The overview shows a total for each Claude and Codex pool across all its accounts, including disabled and cooling accounts. When some counts are unknown, it labels the total as partial. The account list and details show per-account counts. These are snapshots from the last poll; credits can expire or be redeemed elsewhere between polls. Xolotl does not redeem credits; Codex redemption is available through T3Code hubs.
+The overview shows a total for each Claude and Codex pool across all its accounts, including disabled and cooling accounts. When some counts are unknown, it labels the total as partial. The account list and details show per-account counts. These are snapshots from the last poll; credits can expire or be redeemed elsewhere between polls. `GET /admin/usage/accounts` gives a [budget service](holds.md#the-budget-scope) each expiry, without those that have passed since the poll. Xolotl does not redeem credits; Codex redemption is available through T3Code hubs.
 
 ## T3Code hubs
 
