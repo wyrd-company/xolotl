@@ -24,7 +24,17 @@ fn codex(id: &str) -> String {
 }
 
 fn hold(id: &str, session: &str) -> Value {
-    json!({"id": id, "client_id": "dev/client", "session_key": session, "reason": "This epic has used its share", "reopens_at": now() + 3723})
+    json!({
+        "id": id, "client_id": "dev/client", "session_key": session, "reason": "This epic has used its share",
+        "reopens_at": now() + 3723, "quiet_since_ms": now_ms()
+    })
+}
+
+/// A hold that a hook asks for before its turn has sent anything.
+fn from_hook(id: &str, session: &str, until_ms: i64) -> Value {
+    let mut hold = with(hold(id, session), "wait_until_ms", until_ms);
+    hold.as_object_mut().unwrap().remove("quiet_since_ms");
+    hold
 }
 
 fn with(mut hold: Value, field: &str, value: i64) -> Value {
@@ -150,12 +160,27 @@ async fn a_hold_that_crosses_a_request_in_flight_leaves_the_turn_alone() {
         tokio::spawn(async move { turn(&state, &key, CODEX, &[("session-id", "conversation"), ("thread-id", "conversation")]).await });
     g.upstream_has(1).await;
     assert_eq!(g.put(with(hold("a", &session), "quiet_since_ms", quiet)).await, "busy", "a request is in flight");
-    assert_eq!(g.put(hold("a", &session)).await, "busy", "also without a quiet time");
     assert_eq!(first.await.unwrap().0, 200);
     assert_eq!(g.put(with(hold("a", &session), "quiet_since_ms", quiet)).await, "busy", "one finished after the quiet time");
     assert_eq!(g.turn(CODEX, &[("session-id", "conversation")]).await.0, 200, "the turn's second request");
     assert_eq!(g.put(with(hold("b", &session), "quiet_since_ms", now_ms())).await, "held", "the turn is over");
     assert_eq!(g.turn(CODEX, &[("session-id", "conversation")]).await.0, 429);
+}
+
+/// A Codex turn between two of its requests has nothing in flight.
+#[tokio::test]
+async fn a_hold_that_does_not_say_when_the_turn_began_is_refused() {
+    let g = Gateway::new(Duration::ZERO).await;
+    let own = [("session-id", "conversation")];
+    assert_eq!(g.turn(CODEX, &own).await.0, 200);
+    let mut neither = hold("a", &codex("conversation"));
+    neither.as_object_mut().unwrap().remove("quiet_since_ms");
+    for (uri, body) in [("/admin/holds/a", neither.clone()), ("/admin/holds", json!({"holds": [neither]}))] {
+        let (status, answer) = g.h.call("PUT", uri, Some(&g.budget), Some(body)).await;
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(status == 400 && message.contains("quiet_since_ms") && message.contains("wait_until_ms"), "{status} {answer}");
+    }
+    assert_eq!(g.turn(CODEX, &own).await.0, 200, "the turn's second request");
 }
 
 #[tokio::test]
@@ -237,7 +262,7 @@ async fn a_hook_s_hold_is_taken_up_when_the_dropped_suggestion_is_seen_late() {
     g.upstream_has(1).await;
 
     let hook_waits_until = now_ms() + 5_000;
-    let from_hook = with(hold("a", &claude("conversation")), "wait_until_ms", hook_waits_until);
+    let from_hook = from_hook("a", &claude("conversation"), hook_waits_until);
     let drop_it = async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         // Dropping the request closes its connection.
@@ -250,11 +275,33 @@ async fn a_hook_s_hold_is_taken_up_when_the_dropped_suggestion_is_seen_late() {
 }
 
 #[tokio::test]
+async fn a_hook_s_hold_that_still_waits_is_late_once_a_later_change_clears_it() {
+    let g = Gateway::new(Duration::from_secs(20)).await;
+    let session = claude("conversation");
+    for (nth, clear) in ["DELETE", "PUT"].into_iter().enumerate() {
+        let (state, key) = (g.h.state.clone(), g.agent.clone());
+        let running = tokio::spawn(async move { turn(&state, &key, CLAUDE, &[("x-claude-code-session-id", "conversation")]).await });
+        g.upstream_has(nth + 1).await;
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match clear {
+                "DELETE" => g.ask("DELETE", "/admin/holds/a", None).await,
+                _ => g.ask("PUT", "/admin/holds", Some(json!({"holds": []}))).await,
+            };
+            running.abort();
+        };
+        let (status, ()) = tokio::join!(g.put(from_hook("a", &session, now_ms() + 5_000)), later);
+        assert_eq!(status, "late", "cleared with {clear}");
+        assert!(g.h.state.holds.admit("dev/client", &session).is_ok(), "the conversation goes on after {clear}");
+    }
+}
+
+#[tokio::test]
 async fn a_hook_s_hold_is_rejected_once_the_hook_stops_waiting_and_renewed_once_it_is_held() {
     let g = Gateway::new(Duration::ZERO).await;
     let session = codex("conversation");
     let own = [("session-id", "conversation")];
-    assert_eq!(g.put(with(hold("late", &session), "wait_until_ms", now_ms() - 1)).await, "late");
+    assert_eq!(g.put(from_hook("late", &session, now_ms() - 1)).await, "late");
     assert_eq!(g.turn(CODEX, &own).await.0, 200, "the turn has gone ahead");
     let held = with(with(hold("a", &session), "quiet_since_ms", now_ms()), "wait_until_ms", now_ms() + 100);
     assert_eq!(g.put(held.clone()).await, "held");
@@ -346,6 +393,20 @@ async fn a_refusal_counts_in_reports_and_against_no_limit() {
 
     let errors = g.h.state.db.recent_errors(5).await.unwrap();
     assert_eq!(errors.iter().map(|e| e.hold_id.as_deref()).collect::<Vec<_>>(), [Some("a"), Some("a")]);
+}
+
+#[tokio::test]
+async fn an_id_that_holds_another_conversation_is_a_conflict() {
+    let g = Gateway::new(Duration::ZERO).await;
+    let (first, second) = (hold("same", &codex("first")), hold("same", &codex("second")));
+    assert_eq!(g.put(first).await, "held");
+    for (uri, body) in [("/admin/holds/same", second.clone()), ("/admin/holds", json!({"holds": [second]}))] {
+        let (status, answer) = g.h.call("PUT", uri, Some(&g.budget), Some(body)).await;
+        assert_eq!(status, 409, "{uri}: {answer}");
+        assert!(answer["error"]["message"].as_str().unwrap().contains("another conversation"), "{answer}");
+        assert_eq!(g.turn(CODEX, &[("session-id", "first")]).await.0, 429, "its hold stands");
+        assert_eq!(g.turn(CODEX, &[("session-id", "second")]).await.0, 200);
+    }
 }
 
 #[tokio::test]

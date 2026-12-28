@@ -87,8 +87,9 @@ pub enum Status {
     /// A request of the conversation is in flight or finished after
     /// `quiet_since_ms`. The turn goes on, and the hold is forgotten.
     Busy,
-    /// The hook had stopped waiting before the hold could be taken up. The
-    /// turn goes ahead, and the hold is forgotten.
+    /// Before the hold could be taken up, the hook stopped waiting, the lease
+    /// ran out or a later change cleared the hold. The turn goes ahead, and the
+    /// hold is forgotten.
     Late,
 }
 
@@ -106,6 +107,12 @@ struct Held {
     expires: Instant,
 }
 
+impl Held {
+    fn new(hold: &Hold, expires: Instant) -> Self {
+        Self { id: hold.id.clone(), reason: hold.reason.clone(), reopens_at: hold.reopens_at, expires }
+    }
+}
+
 /// What a conversation's own requests have done.
 #[derive(Default)]
 struct Activity {
@@ -114,17 +121,46 @@ struct Activity {
     finished_ms: i64,
 }
 
+/// A hold whose hook waits for a request in flight to end.
+struct Waiting {
+    /// The request that sent it ([`Sent`]).
+    request: u64,
+    conversation: Conversation,
+    id: String,
+}
+
 #[derive(Default)]
 struct State {
     held: HashMap<Conversation, Held>,
+    waiting: Vec<Waiting>,
     activity: HashMap<Conversation, Activity>,
+    /// How many requests have sent holds.
+    requests: u64,
 }
 
 #[derive(Default)]
 pub struct Holds {
     state: Mutex<State>,
-    /// Notified whenever a conversation's own request ends.
-    ended: Notify,
+    /// Notified whenever a conversation's own request ends, and whenever holds
+    /// that may be waiting are cleared.
+    changed: Notify,
+}
+
+/// A hold was sent for one conversation while its ID holds another, or waits to.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("hold {0:?} is for another conversation until it ends; give this one an id of its own")]
+pub struct Conflict(String);
+
+/// A request that sent holds. Those that still wait go with it.
+struct Sent<'a> {
+    holds: &'a Holds,
+    request: u64,
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        self.holds.state.lock().waiting.retain(|w| w.request != self.request);
+    }
 }
 
 impl std::fmt::Debug for Holds {
@@ -189,30 +225,43 @@ pub fn now_ms() -> i64 {
 }
 
 impl State {
-    /// Take a hold up, renew it, or say why not. `None`: a request is in
-    /// flight, and the hook that asked is still waiting for it to end.
-    fn decide(&mut self, hold: &Hold, now_ms: i64) -> Option<Status> {
+    /// Take a hold up until `expires`, renew it, or say why not. `None`: a
+    /// request is in flight, and the hook that asked is still waiting for it
+    /// to end.
+    fn decide(&mut self, hold: &Hold, now_ms: i64, expires: Instant) -> Option<Status> {
         let conversation = hold.conversation();
         let now = Instant::now();
-        let renews = self.held.get(&conversation).is_some_and(|h| h.id == hold.id && h.expires > now);
-        if !renews {
-            if hold.wait_until_ms.is_some_and(|until| until <= now_ms) {
-                return Some(Status::Late);
+        if let Some(held) = self.held.get_mut(&conversation).filter(|h| h.id == hold.id && h.expires > now) {
+            // A request that waited leaves what a later one has renewed.
+            if expires >= held.expires {
+                *held = Held::new(hold, expires);
             }
-            if let Some(activity) = self.activity.get(&conversation) {
-                if activity.in_flight > 0 {
-                    let waits = hold.quiet_since_ms.is_none() && hold.wait_until_ms.is_some();
-                    return if waits { None } else { Some(Status::Busy) };
-                }
-                if hold.quiet_since_ms.is_some_and(|quiet| activity.finished_ms > quiet) {
-                    return Some(Status::Busy);
-                }
-            }
-            tracing::info!(hold = %hold.id, client = %hold.client_id, session = %hold.session_key, "conversation on hold");
+            return Some(Status::Held);
         }
-        let held = Held { id: hold.id.clone(), reason: hold.reason.clone(), reopens_at: hold.reopens_at, expires: now + LEASE };
-        self.held.insert(conversation, held);
+        if expires <= now || hold.wait_until_ms.is_some_and(|until| until <= now_ms) {
+            return Some(Status::Late);
+        }
+        if let Some(activity) = self.activity.get(&conversation) {
+            if activity.in_flight > 0 {
+                return if hold.quiet_since_ms.is_none() { None } else { Some(Status::Busy) };
+            }
+            if hold.quiet_since_ms.is_some_and(|quiet| activity.finished_ms > quiet) {
+                return Some(Status::Busy);
+            }
+        }
+        tracing::info!(hold = %hold.id, client = %hold.client_id, session = %hold.session_key, "conversation on hold");
+        self.held.insert(conversation, Held::new(hold, expires));
         Some(Status::Held)
+    }
+
+    /// The first hold whose ID holds another conversation, or waits to.
+    fn conflict(&self, sent: &[Hold]) -> Option<Conflict> {
+        let now = Instant::now();
+        let held = self.held.iter().filter(|(_, h)| h.expires > now).map(|(c, h)| (h.id.as_str(), c));
+        let waiting = self.waiting.iter().map(|w| (w.id.as_str(), &w.conversation));
+        let taken: HashMap<&str, &Conversation> = held.chain(waiting).collect();
+        let elsewhere = |hold: &&Hold| taken.get(hold.id.as_str()).is_some_and(|c| **c != hold.conversation());
+        sent.iter().find(elsewhere).map(|hold| Conflict(hold.id.clone()))
     }
 }
 
@@ -249,49 +298,86 @@ impl Holds {
             activity.in_flight -= 1;
             activity.finished_ms = activity.finished_ms.max(at);
         }
-        self.ended.notify_waiters();
+        self.changed.notify_waiters();
         at
     }
 
     /// Put `sent` on hold: as the whole set, or beside the holds there are.
     /// The answers come once each hold is settled. One from a hook waits for
     /// a request in flight to end, for as long as the hook waits.
-    pub async fn put(&self, sent: &[Hold], whole_set: bool) -> Vec<Answer> {
+    pub async fn put(&self, sent: &[Hold], whole_set: bool) -> Result<Vec<Answer>, Conflict> {
+        // From here on, however long a hold waits to be taken up.
+        let expires = Instant::now() + LEASE;
         let mut statuses = vec![None; sent.len()];
-        self.settle(sent, &mut statuses, whole_set);
-        while let Some(until_ms) = waiting(sent, &statuses).filter_map(|h| h.wait_until_ms).min() {
-            // Listen before looking again, so that an end in between is not missed.
-            let ended = self.ended.notified();
-            tokio::pin!(ended);
-            ended.as_mut().enable();
-            self.settle(sent, &mut statuses, false);
+        let request = self.start(sent, &mut statuses, whole_set, expires)?;
+        while waiting(sent, &statuses).next().is_some() {
+            // Listen before looking again, so that a change in between is not missed.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            self.settle(&request, sent, &mut statuses, expires);
             if waiting(sent, &statuses).next().is_some() {
-                let left = Duration::from_millis(until_ms.saturating_sub(now_ms()).max(0) as u64);
-                let _ = tokio::time::timeout(left, ended).await;
+                let hook = waiting(sent, &statuses).filter_map(|h| h.wait_until_ms).min();
+                let hook = hook.map_or(LEASE, |until| Duration::from_millis(until.saturating_sub(now_ms()).max(0) as u64));
+                let _ = tokio::time::timeout(hook.min(expires.saturating_duration_since(Instant::now())), changed).await;
             }
         }
         let answer = |(hold, status): (&Hold, Option<Status>)| Answer { id: hold.id.clone(), status: status.expect("settled above") };
-        sent.iter().zip(statuses).map(answer).collect()
+        Ok(sent.iter().zip(statuses).map(answer).collect())
     }
 
-    /// Decide the holds that are not settled yet. As a whole set, they also
-    /// end every hold that is not among them.
-    fn settle(&self, sent: &[Hold], statuses: &mut [Option<Status>], whole_set: bool) {
+    /// Clear what the holds replace, and decide those that need not wait.
+    fn start(&self, sent: &[Hold], statuses: &mut [Option<Status>], whole_set: bool, expires: Instant) -> Result<Sent<'_>, Conflict> {
+        let mut st = self.state.lock();
+        if let Some(conflict) = st.conflict(sent) {
+            return Err(conflict);
+        }
+        let ids: HashMap<Conversation, &str> = sent.iter().map(|h| (h.conversation(), h.id.as_str())).collect();
+        // A hold that still waits is cleared like one that was taken up, and
+        // also by a later one for its conversation.
+        st.waiting.retain(|w| ids.get(&w.conversation).map_or(!whole_set, |id| *id == w.id));
+        if whole_set {
+            st.held.retain(|c, h| ids.get(c).is_some_and(|id| *id == h.id));
+        }
+        st.requests += 1;
+        let request = st.requests;
+        let now_ms = now_ms();
+        for (hold, status) in sent.iter().zip(statuses) {
+            *status = st.decide(hold, now_ms, expires);
+            if status.is_none() {
+                st.waiting.push(Waiting { request, conversation: hold.conversation(), id: hold.id.clone() });
+            }
+        }
+        drop(st);
+        self.changed.notify_waiters();
+        Ok(Sent { holds: self, request })
+    }
+
+    /// Decide the holds of a request that still wait. One that a later change
+    /// has cleared is late.
+    fn settle(&self, request: &Sent, sent: &[Hold], statuses: &mut [Option<Status>], expires: Instant) {
         let mut st = self.state.lock();
         let now_ms = now_ms();
         for (hold, status) in sent.iter().zip(statuses).filter(|(_, status)| status.is_none()) {
-            *status = st.decide(hold, now_ms);
-        }
-        if whole_set {
-            let kept: HashSet<(&str, &str, &str)> =
-                sent.iter().map(|h| (h.client_id.as_str(), h.session_key.as_str(), h.id.as_str())).collect();
-            st.held.retain(|c, h| kept.contains(&(c.client.as_str(), c.session.as_str(), h.id.as_str())));
+            let Some(place) = st.waiting.iter().position(|w| w.request == request.request && w.id == hold.id) else {
+                *status = Some(Status::Late);
+                continue;
+            };
+            *status = st.decide(hold, now_ms, expires);
+            if status.is_some() {
+                st.waiting.swap_remove(place);
+            }
         }
     }
 
-    /// Let a conversation go on. A hold that is not there is already gone.
+    /// Let a conversation go on, also from a hold that still waits. A hold that
+    /// is not there is already gone.
     pub fn remove(&self, id: &str) {
-        self.state.lock().held.retain(|_, h| h.id != id);
+        let mut st = self.state.lock();
+        st.held.retain(|_, h| h.id != id);
+        st.waiting.retain(|w| w.id != id);
+        drop(st);
+        self.changed.notify_waiters();
     }
 
     /// Forget holds that ended and conversations that have been quiet for long.
@@ -300,6 +386,10 @@ impl Holds {
         let mut st = self.state.lock();
         st.held.retain(|_, h| h.expires > now);
         st.activity.retain(|_, a| a.in_flight > 0 || a.finished_ms > oldest);
+        // Give the memory of a busy day back, and not at every small drop.
+        if st.activity.len() < st.activity.capacity() / 4 {
+            st.activity.shrink_to_fit();
+        }
     }
 }
 
@@ -308,13 +398,19 @@ fn waiting<'a>(sent: &'a [Hold], statuses: &'a [Option<Status>]) -> impl Iterato
 }
 
 /// Whether the holds can be sent together: each has an ID, names a session
-/// digest, and is the only one with its ID and for its conversation.
+/// digest, says when a turn has not begun, and is the only one with its ID and
+/// for its conversation.
 pub fn validate(holds: &[Hold]) -> Result<()> {
     let (mut ids, mut conversations) = (HashSet::new(), HashSet::new());
     for hold in holds {
         ensure!(!hold.id.is_empty(), "a hold needs an id");
         let digest = hold.session_key.len() == 32 && hold.session_key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         ensure!(digest, "hold {:?}: session_key must be a session digest, 32 lowercase hexadecimal characters", hold.id);
+        ensure!(
+            hold.quiet_since_ms.is_some() || hold.wait_until_ms.is_some(),
+            "hold {:?} needs quiet_since_ms, or wait_until_ms from a hook: without either it could stop a turn between two of its requests",
+            hold.id
+        );
         ensure!(ids.insert(&hold.id), "two holds have the id {:?}", hold.id);
         ensure!(
             conversations.insert((&hold.client_id, &hold.session_key)),
@@ -378,9 +474,27 @@ mod tests {
             session_key: SESSION.into(),
             reason: "This epic has used its share".into(),
             reopens_at: 2_000_000_000,
-            quiet_since_ms: None,
+            quiet_since_ms: Some(now_ms()),
             wait_until_ms: None,
         }
+    }
+
+    fn from_hook(id: &str, waits_ms: i64) -> Hold {
+        Hold { quiet_since_ms: None, wait_until_ms: Some(now_ms() + waits_ms), ..hold(id) }
+    }
+
+    /// Send a hook's hold while a request of its conversation is in flight.
+    async fn waits(holds: &Arc<Holds>, hold: Hold) -> tokio::task::JoinHandle<Status> {
+        let holds = holds.clone();
+        let answer = tokio::spawn(async move { status(&holds, hold).await });
+        tokio::task::yield_now().await;
+        assert!(!answer.is_finished(), "it waits");
+        answer
+    }
+
+    /// What became of it, which has to be known at once.
+    async fn at_once(answer: tokio::task::JoinHandle<Status>) -> Status {
+        tokio::time::timeout(Duration::from_secs(2), answer).await.expect("answered at once").unwrap()
     }
 
     fn on(session: &str, id: &str) -> Hold {
@@ -388,7 +502,7 @@ mod tests {
     }
 
     async fn status(holds: &Holds, hold: Hold) -> Status {
-        holds.put(&[hold], false).await[0].status
+        holds.put(&[hold], false).await.unwrap()[0].status
     }
 
     fn passes(holds: &Arc<Holds>, session: &str) -> bool {
@@ -406,17 +520,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_hold_is_not_taken_up_while_a_request_is_in_flight() {
-        for quiet in [None, Some(now_ms() + 60_000)] {
-            let holds = Arc::new(Holds::default());
-            let (first, second) = (holds.admit("dev/laptop", SESSION).unwrap(), holds.admit("dev/laptop", SESSION).unwrap());
-            let sent = || Hold { quiet_since_ms: quiet, ..hold("a") };
-            assert_eq!(status(&holds, sent()).await, Status::Busy);
-            drop(first);
-            assert_eq!(status(&holds, sent()).await, Status::Busy, "one of two has ended");
-            assert!(passes(&holds, SESSION), "a busy hold refuses nothing");
-            drop(second);
-            assert_eq!(status(&holds, sent()).await, Status::Held, "nothing is in flight now");
-        }
+        let holds = Arc::new(Holds::default());
+        let (first, second) = (holds.admit("dev/laptop", SESSION).unwrap(), holds.admit("dev/laptop", SESSION).unwrap());
+        // A quiet time to come, so that only the requests in flight decide.
+        let sent = || Hold { quiet_since_ms: Some(now_ms() + 60_000), ..hold("a") };
+        assert_eq!(status(&holds, sent()).await, Status::Busy);
+        drop(first);
+        assert_eq!(status(&holds, sent()).await, Status::Busy, "one of two has ended");
+        assert!(passes(&holds, SESSION), "a busy hold refuses nothing");
+        drop(second);
+        assert_eq!(status(&holds, sent()).await, Status::Held, "nothing is in flight now");
     }
 
     #[tokio::test]
@@ -445,11 +558,7 @@ mod tests {
         let holds = Arc::new(Holds::default());
         let suggestion = holds.admit("dev/laptop", SESSION).unwrap();
         let asked = Instant::now();
-        let from_hook = Hold { wait_until_ms: Some(now_ms() + 5_000), ..hold("a") };
-        let answer = tokio::spawn({
-            let holds = holds.clone();
-            async move { status(&holds, from_hook).await }
-        });
+        let answer = waits(&holds, from_hook("a", 5_000)).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!answer.is_finished(), "it waits while the request is in flight");
         drop(suggestion);
@@ -461,12 +570,12 @@ mod tests {
     #[tokio::test]
     async fn a_hold_from_a_hook_is_rejected_once_the_hook_stops_waiting() {
         let holds = Arc::new(Holds::default());
-        assert_eq!(status(&holds, Hold { wait_until_ms: Some(now_ms() - 1), ..hold("a") }).await, Status::Late);
+        assert_eq!(status(&holds, from_hook("a", -1)).await, Status::Late);
         assert!(passes(&holds, SESSION), "the turn went ahead");
 
         let running = holds.admit("dev/laptop", SESSION).unwrap();
         let until = now_ms() + 100;
-        assert_eq!(status(&holds, Hold { wait_until_ms: Some(until), ..hold("a") }).await, Status::Late);
+        assert_eq!(status(&holds, from_hook("a", 100)).await, Status::Late);
         assert!(now_ms() >= until, "it waited as long as the hook did");
         drop(running);
         assert!(passes(&holds, SESSION), "a rejected hold is not taken up later");
@@ -492,29 +601,27 @@ mod tests {
         assert_eq!(status(&holds, later).await, Status::Held, "the hook has stopped waiting, but the hold stands");
         let refusal = holds.admit("dev/laptop", SESSION).unwrap_err();
         assert_eq!((refusal.reason.as_str(), refusal.reopens_at), ("The reserve is used", 2_100_000_000));
-        assert_eq!(status(&holds, Hold { id: "b".into(), ..sent.clone() }).await, Status::Late, "another ID is another hold");
-        assert_eq!(status(&holds, Hold { session_key: OTHER.into(), ..sent }).await, Status::Late, "as is one for another conversation");
+        assert_eq!(status(&holds, Hold { id: "b".into(), ..sent }).await, Status::Late, "another ID is another hold");
     }
 
     #[tokio::test]
     async fn the_set_is_replaced_whole_or_changed_one_at_a_time() {
         let holds = Arc::new(Holds::default());
-        holds.put(&[hold("a"), on(OTHER, "b")], true).await;
+        holds.put(&[hold("a"), on(OTHER, "b")], true).await.unwrap();
         assert!(!passes(&holds, SESSION) && !passes(&holds, OTHER));
-        holds.put(&[hold("a")], true).await;
+        holds.put(&[hold("a")], true).await.unwrap();
         assert!(!passes(&holds, SESSION) && passes(&holds, OTHER), "a set without the hold lets its conversation go");
         assert_eq!(status(&holds, on(OTHER, "c")).await, Status::Held);
         assert!(!passes(&holds, SESSION) && !passes(&holds, OTHER), "one more leaves the others");
         holds.remove("a");
         holds.remove("never");
         assert!(passes(&holds, SESSION) && !passes(&holds, OTHER), "one less as well");
-        holds.put(&[], true).await;
+        holds.put(&[], true).await.unwrap();
         assert!(passes(&holds, OTHER));
 
         // A set in which the conversation's hold has a new ID that is too late lets the conversation go.
-        holds.put(&[hold("a")], true).await;
-        let late = Hold { wait_until_ms: Some(now_ms() - 1), ..hold("d") };
-        assert_eq!(holds.put(&[late], true).await, [Answer { id: "d".into(), status: Status::Late }]);
+        holds.put(&[hold("a")], true).await.unwrap();
+        assert_eq!(holds.put(&[from_hook("d", -1)], true).await.unwrap(), [Answer { id: "d".into(), status: Status::Late }]);
         assert!(passes(&holds, SESSION));
     }
 
@@ -522,10 +629,10 @@ mod tests {
     async fn a_whole_set_waits_for_one_hold_without_delaying_the_others() {
         let holds = Arc::new(Holds::default());
         let running = holds.admit("dev/laptop", SESSION).unwrap();
-        let set = [Hold { wait_until_ms: Some(now_ms() + 10_000), ..hold("a") }, on(OTHER, "b")];
+        let set = [from_hook("a", 10_000), on(OTHER, "b")];
         let answer = tokio::spawn({
             let holds = holds.clone();
-            async move { holds.put(&set, true).await }
+            async move { holds.put(&set, true).await.unwrap() }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!passes(&holds, OTHER), "in force while the first one waits");
@@ -537,7 +644,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_hold_ends_fifteen_seconds_after_it_was_last_sent() {
         let holds = Arc::new(Holds::default());
-        holds.put(&[hold("a"), on(OTHER, "b")], true).await;
+        holds.put(&[hold("a"), on(OTHER, "b")], true).await.unwrap();
         tokio::time::advance(Duration::from_secs(10)).await;
         status(&holds, hold("a")).await;
         tokio::time::advance(Duration::from_millis(4_999)).await;
@@ -548,7 +655,126 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         assert!(passes(&holds, SESSION));
         // Once it has ended, its ID renews nothing.
-        assert_eq!(status(&holds, Hold { wait_until_ms: Some(now_ms() - 1), ..hold("a") }).await, Status::Late);
+        assert_eq!(status(&holds, from_hook("a", -1)).await, Status::Late);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_a_hook_waits_is_part_of_the_fifteen_seconds() {
+        let holds = Arc::new(Holds::default());
+        let running = holds.admit("dev/laptop", SESSION).unwrap();
+        let answer = waits(&holds, from_hook("a", 60_000)).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(running);
+        assert_eq!(answer.await.unwrap(), Status::Held);
+        tokio::time::advance(Duration::from_millis(13_999)).await;
+        assert!(!passes(&holds, SESSION), "14.999 s after it was sent");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(passes(&holds, SESSION), "15 s after it was sent, and 14 s after it was taken up");
+
+        // A hold still waiting then is over as well, although its hook goes on.
+        let _running = holds.admit("dev/laptop", SESSION).unwrap();
+        let sent = Instant::now();
+        assert_eq!(waits(&holds, from_hook("b", 60_000)).await.await.unwrap(), Status::Late);
+        assert_eq!(sent.elapsed().as_secs(), LEASE.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_waited_leaves_a_later_renewal_as_it_is() {
+        let holds = Arc::new(Holds::default());
+        let running = holds.admit("dev/laptop", SESSION).unwrap();
+        let first = waits(&holds, from_hook("a", 60_000)).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let set = [Hold { reason: "The reserve is used".into(), ..from_hook("a", 60_000) }];
+        let second = tokio::spawn({
+            let holds = holds.clone();
+            async move { holds.put(&set, true).await.unwrap()[0].status }
+        });
+        tokio::task::yield_now().await;
+        drop(running);
+        assert_eq!((first.await.unwrap(), second.await.unwrap()), (Status::Held, Status::Held), "a set that lists the hold clears nothing");
+        assert_eq!(holds.admit("dev/laptop", SESSION).unwrap_err().reason, "The reserve is used");
+        tokio::time::advance(Duration::from_millis(14_999)).await;
+        assert!(!passes(&holds, SESSION), "14.999 s after it was last sent");
+    }
+
+    #[tokio::test]
+    async fn a_later_change_ends_an_earlier_request_that_still_waits() {
+        let empty = async |holds: &Holds| holds.put(&[], true).await.unwrap().len();
+        let other = async |holds: &Holds| holds.put(&[on(OTHER, "b")], true).await.unwrap().len();
+        let delete = async |holds: &Holds| {
+            holds.remove("a");
+            0
+        };
+        for change in 0..3 {
+            let holds = Arc::new(Holds::default());
+            let running = holds.admit("dev/laptop", SESSION).unwrap();
+            let earlier = waits(&holds, from_hook("a", 60_000)).await;
+            match change {
+                0 => empty(&holds).await,
+                1 => other(&holds).await,
+                _ => delete(&holds).await,
+            };
+            assert_eq!(at_once(earlier).await, Status::Late, "change {change}");
+            drop(running);
+            assert!(passes(&holds, SESSION), "the conversation stays free after change {change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_hold_takes_the_place_of_one_that_waits_for_the_same_conversation() {
+        let holds = Arc::new(Holds::default());
+        let running = holds.admit("dev/laptop", SESSION).unwrap();
+        let earlier = waits(&holds, from_hook("a", 60_000)).await;
+        assert_eq!(status(&holds, on(OTHER, "b")).await, Status::Held);
+        holds.remove("b");
+        tokio::task::yield_now().await;
+        assert!(!earlier.is_finished(), "changes for other conversations leave it");
+        let later = waits(&holds, from_hook("c", 60_000)).await;
+        assert_eq!(at_once(earlier).await, Status::Late);
+        drop(running);
+        assert_eq!(at_once(later).await, Status::Held);
+        assert_eq!(holds.admit("dev/laptop", SESSION).unwrap_err().hold_id, "c");
+    }
+
+    #[tokio::test]
+    async fn an_id_belongs_to_one_conversation_while_its_hold_lives() {
+        let holds = Arc::new(Holds::default());
+        let elsewhere = || on(OTHER, "a");
+        let refused = Err(Conflict("a".into()));
+        status(&holds, hold("a")).await;
+        status(&holds, on(OTHER, "b")).await;
+        for (sent, whole_set) in [
+            (vec![elsewhere()], false),
+            (vec![elsewhere()], true),
+            (vec![on(OTHER, "c"), Hold { client_id: "dev/desktop".into(), ..hold("a") }], true),
+        ] {
+            assert_eq!(holds.put(&sent, whole_set).await, refused);
+            assert_eq!(holds.admit("dev/laptop", SESSION).unwrap_err().hold_id, "a");
+            assert_eq!(holds.admit("dev/laptop", OTHER).unwrap_err().hold_id, "b", "nothing changed");
+        }
+        holds.remove("a");
+        assert_eq!(status(&holds, elsewhere()).await, Status::Held, "its hold has ended");
+
+        // Nor can it be given away while its hold waits.
+        let holds = Arc::new(Holds::default());
+        let running = holds.admit("dev/laptop", SESSION).unwrap();
+        let waiting = waits(&holds, from_hook("a", 60_000)).await;
+        assert_eq!(holds.put(&[elsewhere()], false).await, refused);
+        assert_eq!(holds.put(&[elsewhere()], true).await, refused);
+        drop(running);
+        assert_eq!(at_once(waiting).await, Status::Held);
+    }
+
+    #[tokio::test]
+    async fn a_hold_goes_with_the_request_that_waits_for_it() {
+        let holds = Arc::new(Holds::default());
+        let running = holds.admit("dev/laptop", SESSION).unwrap();
+        let waiting = waits(&holds, from_hook("a", 60_000)).await;
+        waiting.abort();
+        let _ = waiting.await;
+        assert!(holds.state.lock().waiting.is_empty());
+        drop(running);
+        assert!(passes(&holds, SESSION));
     }
 
     #[tokio::test(start_paused = true)]
@@ -573,9 +799,28 @@ mod tests {
         drop(running);
     }
 
+    #[tokio::test]
+    async fn the_memory_of_forgotten_conversations_is_given_back() {
+        let holds = Arc::new(Holds::default());
+        for i in 0..10_000 {
+            holds.admit("dev/laptop", &format!("{i:032x}")).unwrap().end();
+        }
+        let room = || holds.state.lock().activity.capacity();
+        let full = room();
+        holds.prune();
+        assert_eq!(room(), full, "nothing to forget yet");
+        for (i, a) in holds.state.lock().activity.values_mut().enumerate() {
+            if i >= 100 {
+                a.finished_ms = now_ms() - REMEMBERED_MS - 1;
+            }
+        }
+        holds.prune();
+        assert!((100..400).contains(&room()), "room for {} after {full}, for the 100 that are left", room());
+    }
+
     #[test]
     fn a_set_has_one_hold_for_each_id_and_conversation() {
-        assert!(validate(&[hold("a"), on(OTHER, "b")]).is_ok());
+        assert!(validate(&[hold("a"), Hold { session_key: OTHER.into(), ..from_hook("b", 0) }]).is_ok());
         assert!(validate(&[]).is_ok());
         for (holds, message) in [
             (vec![hold("")], "needs an id"),
@@ -583,6 +828,7 @@ mod tests {
             (vec![hold("a"), hold("b")], "for the same conversation"),
             (vec![on("5d5ad6ee-0b2f-4a3b-8f5e-3f1f1b1f1b1f", "a")], "must be a session digest"),
             (vec![on(&SESSION.to_uppercase(), "a")], "must be a session digest"),
+            (vec![Hold { quiet_since_ms: None, ..hold("a") }], "needs quiet_since_ms, or wait_until_ms from a hook"),
         ] {
             let e = validate(&holds).unwrap_err().to_string();
             assert!(e.contains(message), "{e}");

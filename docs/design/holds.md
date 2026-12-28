@@ -35,30 +35,32 @@ A turn makes many requests, and a refusal between two of them loses work. Only x
 
 A request is in flight from the check until its answer has ended, or until the client has left (`InFlight`, which `Accounting::finish` ends).
 
-A hold can carry two times. `quiet_since_ms` is since when the service believes the conversation is quiet. `wait_until_ms` is when the hook that asks for the hold stops waiting, after which the coding agent sends its turn. The first line that applies decides:
+A hold can carry two times. `quiet_since_ms` is since when the service believes the conversation is quiet. `wait_until_ms` is when the hook that asks for the hold stops waiting, after which the coding agent sends its turn. A hold needs one of them, also to be renewed: with neither, it could stop a turn while a tool runs between two of its requests. The first line that applies decides:
 
 | The hold | Status |
 |---|---|
+| Has neither time | Refused as an invalid request |
+| Has an ID that holds another conversation, or waits to | Refused as a conflict |
 | Has the ID of the hold the conversation is under | `held`: renewed, with the reason and time it has now |
-| Comes from a hook that has stopped waiting | `late` |
+| Comes from a hook that has stopped waiting, or was sent 15 seconds ago | `late` |
 | Meets a request in flight, and comes from a hook with no quiet time | Waits for the request to end until `wait_until_ms`, and is then decided again |
 | Meets a request in flight | `busy` |
 | Has a quiet time, and a request finished after it | `busy` |
 | Anything else | `held` |
 
 - **`busy` and `late` holds are forgotten.** The turn that got there first runs to its end, and the rejected hold can't reach it later.
-- **A hold with neither time** is taken up whenever nothing is in flight, also while a tool runs between two requests of a turn. It is for a conversation that the service knows to be idle.
 - **Why a hook's hold waits.** Claude Code drops a request for a suggested next message before it runs its hook. Its connection can close here after the hook's hold has arrived.
 - **A refused request is no activity.** It starts no turn, so it makes no conversation busy.
-- **One hold for each conversation.** A set with two for one conversation, or with one ID twice, is refused whole and changes nothing.
+- **One hold for each conversation, and one conversation for each ID.** A set with two holds for one conversation, or with one ID twice, is refused whole. So is one with an ID that holds another conversation, or waits to, even when the set would end that hold. A refused set changes nothing.
+- **A later change ends an earlier wait.** A hold that still waits is cleared like one that was taken up: by a `DELETE` of its ID, by a set that doesn't list it, and by a later hold for its conversation with another ID. The request that waits is answered `late`. A set that lists the hold leaves it waiting.
 
-`PUT /admin/holds` replaces the whole set in one step, and the holds it no longer lists end. `PUT /admin/holds/{id}` adds or renews one, and `DELETE /admin/holds/{id}` ends one. Each answer comes when all its holds are settled. A set that was put together before another change was answered would undo that change, so a service sends its changes one after the other.
+`PUT /admin/holds` replaces the whole set in one step, and the holds it no longer lists end. `PUT /admin/holds/{id}` adds or renews one, and `DELETE /admin/holds/{id}` ends one. Each answer comes when all its holds are settled. A set that was put together before another change was answered would undo that change, so a service sends its changes one after the other, or lists a hold that still waits in the set it sends meanwhile.
 
 There is one set of holds, for one budget service. `quiet_since_ms` and `wait_until_ms` are compared with xolotl's clock.
 
 ## A lease
 
-A hold ends 15 seconds after it was last sent (`LEASE`). A service that renews every five seconds can miss two renewals, and when it stops, every conversation goes on 15 seconds later. A hold that has ended is renewed by nothing: sent again, it is decided as a new one.
+A hold ends 15 seconds after xolotl received it last (`LEASE`). The time it waits for a request in flight is part of them. A service that renews every five seconds can miss two renewals, and when it stops, every conversation goes on 15 seconds later. A hold that has ended is renewed by nothing: sent again, it is decided as a new one.
 
 Holds are in memory, so a restart of xolotl ends them all, and the service's next set brings them back. The end of each conversation's last request is read from the request log at startup (`Holds::seed`, from `own_finished_ms`), so a turn in progress across the restart still reads as busy. It is remembered for a day. A request that a crash cut off is in no log.
 
@@ -83,4 +85,4 @@ Each refused request is a row of the request log with status 429 and `hold_id`. 
 
 ## Cost
 
-Holds are looked up under one lock, in two short steps for each request of a Claude Code or Codex conversation: once at the check and once when the answer ends. Nothing is read from the database, and the request log's insert has two more columns. A subagent's request and one of another client take neither step.
+Holds are looked up under one lock, in two short steps for each request of a Claude Code or Codex conversation: once at the check and once when the answer ends. Nothing is read from the database, and the request log's insert has two more columns. The memory for conversations that were quiet for a day is given back when three quarters of it are free. A subagent's request and one of another client take neither step.

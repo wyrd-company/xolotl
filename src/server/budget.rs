@@ -8,12 +8,13 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::admin::{Res, bad, internal, ok};
 use super::{AppState, authorize, json_error};
-use crate::holds::{Answer, Hold, validate};
+use crate::holds::{Answer, Conflict, Hold, validate};
 use crate::keys::Scope;
 
 /// The latest reading of each account's windows, and the resets it holds.
@@ -46,6 +47,11 @@ pub(super) struct HoldSet {
     holds: Vec<Hold>,
 }
 
+/// The answer to a hold whose ID belongs to another conversation. Nothing changed.
+fn conflict(e: Conflict) -> Response {
+    json_error(StatusCode::CONFLICT, e.to_string())
+}
+
 /// What became of the holds sent, and the requests refused since the last
 /// refusal the caller has.
 async fn answer(s: &AppState, holds: Vec<Answer>, q: &RefusalsQuery) -> Res {
@@ -62,7 +68,7 @@ pub(super) async fn replace_holds(
 ) -> Res {
     authorize(&s, &h, Scope::Budget).await?;
     validate(&set.holds).map_err(bad)?;
-    answer(&s, s.holds.put(&set.holds, true).await, &q).await
+    answer(&s, s.holds.put(&set.holds, true).await.map_err(conflict)?, &q).await
 }
 
 /// Add or renew one hold and leave the others as they are.
@@ -82,7 +88,7 @@ pub(super) async fn put_hold(
     }
     let holds = [hold];
     validate(&holds).map_err(bad)?;
-    answer(&s, s.holds.put(&holds, false).await, &q).await
+    answer(&s, s.holds.put(&holds, false).await.map_err(conflict)?, &q).await
 }
 
 /// Let one conversation go on. A hold that is already gone is no error.

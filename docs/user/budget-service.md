@@ -63,8 +63,10 @@ A hold names one conversation of Claude Code or Codex under one client key. Sess
 | `session_key` | The session's digest, as the usage intervals give it |
 | `reason` | Why it has to wait. Claude Code shows it to the person |
 | `reopens_at` | When it may go on, in Unix seconds. The client tells the person. The hold doesn't end by itself then |
-| `quiet_since_ms` | Optional. Since when you believe the conversation is quiet, in Unix milliseconds. A request that finished later has begun a turn |
-| `wait_until_ms` | Optional, for a hold that a client's hook asks for. When the hook stops waiting, in Unix milliseconds. The turn goes ahead then |
+| `quiet_since_ms` | Since when you believe the conversation is quiet, in Unix milliseconds. A request that finished later has begun a turn |
+| `wait_until_ms` | For a hold that a client's hook asks for. When the hook stops waiting, in Unix milliseconds. The turn goes ahead then |
+
+Every hold needs `quiet_since_ms`, `wait_until_ms` or both, also when you renew it. Without either, it could stop a turn while a tool runs between two of its requests, so xolotl refuses it.
 
 Send the whole set every few seconds:
 
@@ -93,12 +95,18 @@ curl -fsS -X PUT "$XOLOTL_URL/admin/holds?refusals_after=0" \
 |---|---|
 | `held` | The conversation's requests are refused |
 | `busy` | A request is in flight, or one finished after `quiet_since_ms`. The turn goes on, and the hold is forgotten |
-| `late` | `wait_until_ms` had passed. The turn goes on, and the hold is forgotten |
+| `late` | `wait_until_ms` had passed, or a later change cleared the hold while it waited. The turn goes on, and the hold is forgotten |
 
-- **Send one of the two times,** unless you know that no turn is running. A hold with neither is taken up whenever no request is in flight, also while a tool runs in the middle of a turn.
+A request that is refused changes nothing:
+
+| Answer | Meaning |
+|---|---|
+| 400 | A hold has no `id`, neither time or a `session_key` that is not a digest, or two holds in the set share an ID or a conversation |
+| 409 | The ID holds another conversation. Give each hold an ID of its own, or end that hold first |
+
 - **Change one hold** with `PUT /admin/holds/<id>`, which takes the same fields, and end one with `DELETE /admin/holds/<id>`. The others stay as they are.
-- **Renew within 15 seconds.** A hold that isn't sent again ends by itself, so nothing stays refused when your service stops. A restart of xolotl ends every hold.
-- **Send one change at a time.** A set replaces everything that was there, also a hold that was added while you put the set together.
+- **Renew within 15 seconds.** They count from when xolotl received the hold, the time it waited included. A hold that isn't sent again ends by itself, so nothing stays refused when your service stops. A restart of xolotl ends every hold.
+- **Send one change at a time.** A set replaces everything that was there, also a hold that was added while you put the set together. A request that still waits for a hook's hold is answered `late` when a set doesn't list that hold, when you delete it, or when you send another hold for its conversation.
 - **Expect an answer to take as long as the hook waits.** With `wait_until_ms` and without `quiet_since_ms`, xolotl waits for a request in flight to end before it answers.
 - **Keep the clocks together.** The times in milliseconds are compared with xolotl's clock.
 
