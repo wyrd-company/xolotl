@@ -337,8 +337,8 @@ async fn a_match_outlives_the_name_it_was_found_by() {
     scores.fetch(AA, None).await.unwrap();
     let large = ("example".to_string(), "Example.Large".to_string());
     scores.rematch([large.clone(), ("example".to_string(), "other".to_string())]).await;
-    assert_eq!(scores.matched(AA, "example", "Example.Large").as_deref(), Some("1"));
-    assert_eq!(scores.matched(AA, "example", "other"), None);
+    assert_eq!(scores.snapshot().matched(AA, "example", "Example.Large").as_deref(), Some("1"));
+    assert_eq!(scores.snapshot().matched(AA, "example", "other"), None);
 
     b.source.reset().await;
     b.page(
@@ -349,7 +349,7 @@ async fn a_match_outlives_the_name_it_was_found_by() {
     .await;
     scores.fetch(AA, None).await.unwrap();
     scores.rematch([large.clone()]).await;
-    assert_eq!(scores.matched(AA, "example", "Example.Large").as_deref(), Some("1"), "renamed, and another took the name");
+    assert_eq!(scores.snapshot().matched(AA, "example", "Example.Large").as_deref(), Some("1"), "renamed, and another took the name");
     assert_eq!(scores.copy(AA).unwrap().scored("1").unwrap().slug, "example-large-one");
 
     b.source.reset().await;
@@ -357,7 +357,7 @@ async fn a_match_outlives_the_name_it_was_found_by() {
     scores.fetch(AA, None).await.unwrap();
     scores.rematch([large]).await;
     assert_eq!(
-        b.start().await.matched(AA, "example", "Example.Large").as_deref(),
+        b.start().await.snapshot().matched(AA, "example", "Example.Large").as_deref(),
         Some("9"),
         "the source dropped it, so the name decides again"
     );

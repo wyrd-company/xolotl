@@ -21,7 +21,7 @@ use super::{AppState, authorize, json_error, presented_key};
 use crate::db::now;
 use crate::keys::{Principal, Scope};
 use crate::policy::{Catalog, Policy};
-use crate::scores::{EffortScores, NotFetched, Source};
+use crate::scores::{EffortScores, NotFetched, Snapshot, Source};
 use crate::subscription::{AccountView, SubProvider};
 use crate::trust::{self, Choice, DEFAULT_EFFORT, Document, Free, Level, Question, Row, SaveError, split_key};
 
@@ -51,15 +51,29 @@ enum Reach {
     Outside,
 }
 
-/// Every model that the viewer may see, each with its efforts.
-async fn rows(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> anyhow::Result<Vec<Row>> {
+struct Listed {
+    provider: String,
+    model: String,
+    /// The provider is none of xolotl's.
+    outside: bool,
+}
+
+/// The models that a viewer may see, and what decides whether each can be
+/// reached. This is all of an answer that has to be waited for: the scores are
+/// read after it, once, so that they are of one moment.
+struct Seen {
+    catalog: Catalog,
+    models: Vec<Listed>,
+    reach: HashMap<String, Reach>,
+}
+
+async fn seen(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> anyhow::Result<Seen> {
     let catalog = state.catalog.models();
     let mut models: BTreeSet<(String, String)> =
         catalog.iter().flat_map(|(p, models)| models.iter().map(move |m| (p.clone(), m.clone()))).collect();
     models.extend(document.models.keys().filter_map(|k| split_key(k)).map(|(p, m)| (p.to_string(), m.to_string())));
 
     let mut reach: HashMap<String, Reach> = HashMap::new();
-    let mut names: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut out = Vec::new();
     for (provider, model) in models {
         let entry = document.models.get(&format!("{provider}/{model}"));
@@ -72,12 +86,23 @@ async fn rows(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> any
         if !reach.contains_key(&provider) {
             reach.insert(provider.clone(), reach_of(state, &provider, viewer).await?);
         }
-        let reach = &reach[&provider];
-        if let (Viewer::Key(_), Reach::Pool(accounts)) = (viewer, reach)
+        if let (Viewer::Key(_), Reach::Pool(accounts)) = (viewer, &reach[&provider])
             && accounts.is_empty()
         {
             continue;
         }
+        out.push(Listed { provider, model, outside });
+    }
+    Ok(Seen { catalog, models: out, reach })
+}
+
+/// Every model that was seen, each with its efforts.
+fn rows(state: &AppState, scores: &Snapshot, document: &Document, viewer: &Viewer<'_>, seen: Seen) -> Vec<Row> {
+    let Seen { catalog, models, reach } = seen;
+    let mut names: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut out = Vec::new();
+    for Listed { provider, model, outside } in models {
+        let entry = document.models.get(&format!("{provider}/{model}"));
         let listed = catalog.get(&provider).is_some_and(|m| m.contains(&model));
         let name = match viewer {
             // A rename can take another model's own name; `<provider>/` in front
@@ -88,7 +113,7 @@ async fn rows(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> any
             }
             _ => model.clone(),
         };
-        let (reachable, reachable_at) = if outside { (None, None) } else { reachable(reach, listed, &model) };
+        let (reachable, reachable_at) = if outside { (None, None) } else { reachable(&reach[&provider], listed, &model) };
 
         // Prices of a model outside are looked up as the forward proxy does for its traffic.
         let metadata =
@@ -96,12 +121,10 @@ async fn rows(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> any
         let identity = |source| match entry.and_then(|e| e.matches.of(source)) {
             Some(Choice::NoMatch) => None,
             Some(Choice::Identity(id)) => Some(id.clone()),
-            None => state.scores.matched(source, &provider, &model),
+            None => scores.matched(source, &provider, &model),
         };
-        let copies = Source::ALL.map(|s| (state.scores.copy(s), identity(s)));
-        let [(scored_copy, scored_id), (best_copy, best_id)] = &copies;
-        let scored = scored_copy.as_ref().zip(scored_id.as_ref()).and_then(|(c, id)| c.scored(id));
-        let best = best_copy.as_ref().zip(best_id.as_ref()).and_then(|(c, id)| c.best(id));
+        let scored = scores.copy(Source::ArtificialAnalysis).zip(identity(Source::ArtificialAnalysis)).and_then(|(c, id)| c.scored(&id));
+        let best = scores.copy(Source::Openrouter).zip(identity(Source::Openrouter)).and_then(|(c, id)| c.best(&id));
         let maker = crate::scores::maker_of_name(&model).or_else(|| scored.and_then(|s| s.maker.clone()));
 
         for effort in efforts(state, &provider, &model, entry, scored.map_or(&[], |s| s.efforts.as_slice())) {
@@ -126,7 +149,7 @@ async fn rows(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> any
             });
         }
     }
-    Ok(out)
+    out
 }
 
 /// The efforts of a model: configured or reported by its provider, else the
@@ -231,16 +254,15 @@ impl AppState {
         self.scores.fetch_due().await;
         self.rematch_scores().await;
     }
+}
 
-    /// Who published the figures, for an answer to a client.
-    fn sources(&self) -> Value {
-        let source = |s: Source| {
-            let copy = self.scores.copy(s)?;
-            let view = self.scores.view(s);
-            Some(json!({"name": s.name(), "url": s.url(), "index_version": copy.index_version, "fetched_at": view.fetched_at}))
-        };
-        json!({"artificial_analysis": source(Source::ArtificialAnalysis), "openrouter": source(Source::Openrouter)})
-    }
+/// Who published the figures, for an answer to a client.
+fn sources(scores: &Snapshot) -> Value {
+    let source = |s: Source| {
+        let copy = scores.copy(s)?;
+        Some(json!({"name": s.name(), "url": s.url(), "index_version": copy.index_version, "fetched_at": scores.view(s).fetched_at}))
+    };
+    json!({"artificial_analysis": source(Source::ArtificialAnalysis), "openrouter": source(Source::Openrouter)})
 }
 
 // ---- the question
@@ -279,9 +301,11 @@ pub(super) async fn models(State(s): State<AppState>, h: HeaderMap, asked: Resul
     let Query(asked) = asked.map_err(|e| json_error(StatusCode::BAD_REQUEST, e.body_text()))?;
     let document = s.trust.current();
     let viewer = if principal.client_id().is_some() { Viewer::Key(&principal) } else { Viewer::Owner };
-    let rows = rows(&s, &document, &viewer).await.map_err(internal)?;
+    let seen = seen(&s, &document, &viewer).await.map_err(internal)?;
+    let scores = s.scores.snapshot();
+    let rows = rows(&s, &scores, &document, &viewer, seen);
     let question = asked.question(&document, &rows).map_err(bad)?;
-    let body = json!({"models": trust::offered(&rows, &question), "work_types": document.work_types, "sources": s.sources()});
+    let body = json!({"models": trust::offered(&rows, &question), "work_types": document.work_types, "sources": sources(&scores)});
     Ok(([(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], Json(body)).into_response())
 }
 
@@ -307,29 +331,32 @@ async fn accounts(s: &AppState) -> anyhow::Result<Vec<Value>> {
     Ok(out)
 }
 
-fn choices(s: &AppState) -> Value {
-    let scored = s.scores.copy(Source::ArtificialAnalysis);
-    let scored = scored
-        .iter()
+fn choices(scores: &Snapshot) -> Value {
+    let scored = scores
+        .copy(Source::ArtificialAnalysis)
+        .into_iter()
         .flat_map(|c| &c.models)
         .filter_map(|m| Some(json!({"identity": m.efforts.first()?.id, "title": m.title, "slug": m.slug})));
-    let best = s.scores.copy(Source::Openrouter);
-    let best = best.iter().flat_map(|c| &c.best_effort).map(|m| json!({"identity": m.id, "title": m.title, "slug": m.id}));
+    let best = scores
+        .copy(Source::Openrouter)
+        .into_iter()
+        .flat_map(|c| &c.best_effort)
+        .map(|m| json!({"identity": m.id, "title": m.title, "slug": m.id}));
     json!({"artificial_analysis": scored.collect::<Vec<_>>(), "openrouter": best.collect::<Vec<_>>()})
 }
 
 /// What each model is at each source now, chosen or found by name.
-fn matches(s: &AppState, document: &Document, rows: &[Row]) -> BTreeMap<String, Value> {
+fn matches(scores: &Snapshot, document: &Document, rows: &[Row]) -> BTreeMap<String, Value> {
     rows.iter()
         .map(|r| {
             let key = format!("{}/{}", r.provider, r.model);
             let of = |source: Source| {
                 let chosen = document.models.get(&key).and_then(|e| e.matches.of(source));
-                let copy = s.scores.copy(source)?;
+                let copy = scores.copy(source)?;
                 let identity = match chosen {
                     Some(Choice::NoMatch) => return Some(json!({"identity": null, "chosen": true})),
                     Some(Choice::Identity(id)) => id.clone(),
-                    None => s.scores.matched(source, &r.provider, &r.model)?,
+                    None => scores.matched(source, &r.provider, &r.model)?,
                 };
                 // Every entry of a model stands for it. The page's list has the first.
                 let (listed, title) = match source {
@@ -354,21 +381,24 @@ fn by_name(mut rows: Vec<Row>) -> Vec<Row> {
 async fn view(s: &AppState) -> anyhow::Result<Value> {
     let (version, document) = s.trust.stored();
     let effective = s.trust.effective(&document);
-    let rows = by_name(rows(s, &effective, &Viewer::Owner).await?);
+    let seen = seen(s, &effective, &Viewer::Owner).await?;
+    let accounts = accounts(s).await?;
+    let scores = s.scores.snapshot();
+    let rows = by_name(rows(s, &scores, &effective, &Viewer::Owner, seen));
     Ok(json!({
         "version": version,
         "document": document,
         "configured": s.trust.configured(),
         "work_types": effective.work_types,
         "fetch_for": effective.fetch_for,
-        "matches": matches(s, &effective, &rows),
+        "matches": matches(&scores, &effective, &rows),
         "models": rows,
-        "accounts": accounts(s).await?,
+        "accounts": accounts,
         "sources": {
-            "artificial_analysis": s.scores.view(Source::ArtificialAnalysis),
-            "openrouter": s.scores.view(Source::Openrouter),
+            "artificial_analysis": scores.view(Source::ArtificialAnalysis),
+            "openrouter": scores.view(Source::Openrouter),
         },
-        "choices": choices(s),
+        "choices": choices(&scores),
     }))
 }
 
@@ -423,9 +453,13 @@ async fn preview(State(s): State<AppState>, h: HeaderMap, json: Result<Json<Prev
     admin(&s, &h).await?;
     let Preview { mut document, apart_from } = body(json)?;
     s.trust.check(&mut document, &s.provider_names()).map_err(bad)?;
+    let (draft, saved) = (s.trust.effective(&document), s.trust.current());
+    let seen_draft = seen(&s, &draft, &Viewer::Owner).await.map_err(internal)?;
+    let seen_saved = seen(&s, &saved, &Viewer::Owner).await.map_err(internal)?;
+    let scores = s.scores.snapshot();
     let mut out = serde_json::Map::new();
-    for (key, document) in [("draft", s.trust.effective(&document)), ("saved", s.trust.current())] {
-        let rows = rows(&s, &document, &Viewer::Owner).await.map_err(internal)?;
+    for (key, document, seen) in [("draft", draft, seen_draft), ("saved", saved, seen_saved)] {
+        let rows = rows(&s, &scores, &document, &Viewer::Owner, seen);
         let apart_from = apart_from.as_deref().map(|v| trust::maker_apart(v, &rows)).transpose().map_err(bad)?;
         let offers: BTreeMap<&str, BTreeMap<String, Vec<Row>>> = document
             .work_types
@@ -440,7 +474,7 @@ async fn preview(State(s): State<AppState>, h: HeaderMap, json: Result<Json<Prev
             .collect();
         out.insert(key.into(), json!(offers));
         if key == "draft" {
-            out.insert("matches".into(), json!(matches(&s, &document, &rows)));
+            out.insert("matches".into(), json!(matches(&scores, &document, &rows)));
             out.insert("models".into(), json!(by_name(rows)));
         }
     }

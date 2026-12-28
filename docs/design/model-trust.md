@@ -205,7 +205,9 @@ An effort that has trust is listed as well. Efforts are in lower case, and the s
 
 The two never fill in for each other: a score at a model's best effort is served and shown as `best_effort`, beside the efforts and not in one of them. `null` means not measured, and stays `null`.
 
-**A copy is replaced whole.** Every page has to arrive, with one index version on all of them, before a transaction replaces the copy in SQLite. When anything fails, the last good copy stays, with the error and the time of the attempt beside it. So scores of two versions are never compared.
+**A copy is replaced whole.** Every page has to arrive, with one index version on all of them, before a transaction replaces the copy in SQLite. When anything fails, the last good copy stays, with the error and the time of the attempt beside it.
+
+**The scores of an answer are of one moment.** The answer first finds out which models can be reached, which can mean waiting for SQLite and OpenBao. After that, it reads the copies, the matches and the state of both sources once, and waits for nothing more. So a fetch that ends meanwhile changes every figure of the answer or none, and a key that is removed meanwhile takes all its figures out of it. With whole copies, this is why scores of two versions are never compared.
 
 **When xolotl fetches.** Saving a key and pressing **Fetch now** fetch at once. By itself, xolotl fetches from a source when its key has not been tried since it was saved, which is so when no requests were left at the time. It also fetches when a day has passed since the last attempt, and one of these holds:
 

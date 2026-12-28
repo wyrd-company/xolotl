@@ -117,8 +117,58 @@ pub struct SourceView {
     pub fetching: bool,
 }
 
+impl Slot {
+    /// The copy, while there is a key.
+    fn copy(&self) -> Option<Arc<Copy>> {
+        self.copy.clone().filter(|_| self.key.is_some())
+    }
+
+    fn view(&self, source: Source) -> SourceView {
+        let key = self.key.is_some();
+        let row = if key { self.row.clone() } else { SourceRow::default() };
+        SourceView {
+            name: source.name(),
+            url: source.url(),
+            key,
+            index_version: self.copy().and_then(|c| c.index_version),
+            fetched_at: row.fetched_at,
+            attempted_at: row.attempted_at,
+            error: row.error,
+            requests_left: row.requests_left,
+            resets_at: row.resets_at,
+            reason: row.reason,
+            fetching: self.fetching,
+        }
+    }
+}
+
 /// (source, provider, model) -> the identity found by name.
 type Matches = HashMap<(Source, String, String), String>;
+
+/// What every source says at one moment. An answer is made from one of these,
+/// so a fetch or the removal of a key changes all of it or none.
+pub struct Snapshot {
+    sources: HashMap<Source, (SourceView, Option<Arc<Copy>>)>,
+    matches: Arc<Matches>,
+}
+
+impl Snapshot {
+    pub fn view(&self, source: Source) -> &SourceView {
+        &self.sources[&source].0
+    }
+
+    /// The copy of a source, while the source has a key.
+    pub fn copy(&self, source: Source) -> Option<&Copy> {
+        self.sources[&source].1.as_deref()
+    }
+
+    /// The identity that a model of the catalog has at a source, as found by name.
+    pub fn matched(&self, source: Source, provider: &str, model: &str) -> Option<String> {
+        let copy = self.copy(source)?;
+        let kept = self.matches.get(&(source, provider.to_string(), model.to_string()));
+        kept.filter(|id| copy.has(id)).cloned().or_else(|| copy.by_name(model))
+    }
+}
 
 pub struct Scores {
     cfg: ScoresConfig,
@@ -126,7 +176,7 @@ pub struct Scores {
     secrets: Secrets,
     http: reqwest::Client,
     slots: RwLock<HashMap<Source, Slot>>,
-    matches: RwLock<Matches>,
+    matches: RwLock<Arc<Matches>>,
     /// Held by whoever changes a source's key or stores its copy, so that a
     /// copy is never stored for a key that is gone.
     publish: HashMap<Source, tokio::sync::Mutex<()>>,
@@ -186,7 +236,7 @@ impl Scores {
         }
         for (source, provider, model, identity) in self.db.score_matches().await? {
             if let Some(source) = Source::ALL.into_iter().find(|s| s.as_str() == source) {
-                self.matches.write().insert((source, provider, model), identity);
+                Arc::make_mut(&mut self.matches.write()).insert((source, provider, model), identity);
             }
         }
         self.reload().await
@@ -224,7 +274,7 @@ impl Scores {
             slot.row = limit_only(source, &slot.row);
             slot.row.clone()
         };
-        self.matches.write().retain(|(s, _, _), _| *s != source);
+        Arc::make_mut(&mut self.matches.write()).retain(|(s, _, _), _| *s != source);
         self.db.reset_score_source(&row).await
     }
 
@@ -256,9 +306,20 @@ impl Scores {
         self.forget(source).await
     }
 
-    /// The copy of a source, while the source has a key.
-    pub fn copy(&self, source: Source) -> Option<Arc<Copy>> {
-        self.slots.read().get(&source).filter(|s| s.key.is_some()).and_then(|s| s.copy.clone())
+    pub fn snapshot(&self) -> Snapshot {
+        let slots = self.slots.read();
+        let empty = Slot::default();
+        let of = |source: Source| {
+            let slot = slots.get(&source).unwrap_or(&empty);
+            (source, (slot.view(source), slot.copy()))
+        };
+        // A key's removal takes its copy before its matches, so while the slots
+        // are held no copy is without the matches that belong to it.
+        Snapshot { sources: Source::ALL.map(of).into(), matches: self.matches.read().clone() }
+    }
+
+    fn copy(&self, source: Source) -> Option<Arc<Copy>> {
+        self.slots.read().get(&source).and_then(Slot::copy)
     }
 
     /// Whether no requests are left at a source for now.
@@ -267,24 +328,7 @@ impl Scores {
     }
 
     pub fn view(&self, source: Source) -> SourceView {
-        let slots = self.slots.read();
-        let slot = slots.get(&source);
-        let key = slot.is_some_and(|s| s.key.is_some());
-        let shown = slot.filter(|_| key);
-        let row = shown.map(|s| s.row.clone()).unwrap_or_default();
-        SourceView {
-            name: source.name(),
-            url: source.url(),
-            key,
-            index_version: shown.and_then(|s| s.copy.as_ref()).and_then(|c| c.index_version),
-            fetched_at: row.fetched_at,
-            attempted_at: row.attempted_at,
-            error: row.error,
-            requests_left: row.requests_left,
-            resets_at: row.resets_at,
-            reason: row.reason,
-            fetching: slot.is_some_and(|s| s.fetching),
-        }
+        self.slots.read().get(&source).unwrap_or(&Slot::default()).view(source)
     }
 
     /// Fetch what is due. xolotl calls this by itself, and nobody's question does.
@@ -459,15 +503,8 @@ impl Scores {
             if let Err(e) = self.db.save_score_matches(source.as_str(), &found).await {
                 tracing::warn!(source = source.as_str(), error = %format!("{e:#}"), "could not save the matches of models");
             }
-            self.matches.write().extend(found.into_iter().map(|(p, m, id)| ((source, p, m), id)));
+            Arc::make_mut(&mut self.matches.write()).extend(found.into_iter().map(|(p, m, id)| ((source, p, m), id)));
         }
-    }
-
-    /// The identity that a model of the catalog has at a source, as found by name.
-    pub fn matched(&self, source: Source, provider: &str, model: &str) -> Option<String> {
-        let copy = self.copy(source)?;
-        let kept = self.matches.read().get(&(source, provider.to_string(), model.to_string())).cloned();
-        kept.filter(|id| copy.has(id)).or_else(|| copy.by_name(model))
     }
 
     /// Note what a chosen account lists now.

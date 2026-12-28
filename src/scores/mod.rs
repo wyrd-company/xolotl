@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use fetch::{Copy, NotFetched, Scores, SourceView};
+pub use fetch::{Copy, NotFetched, Scores, Snapshot, SourceView};
 
 mod artificial_analysis;
 mod fetch;

@@ -145,6 +145,61 @@ async fn an_agent_gets_the_trusted_models_cheapest_first() {
 }
 
 #[tokio::test]
+async fn an_answer_is_of_one_moment_whatever_happens_to_a_source_meanwhile() {
+    let asked =
+        [("GET", "/models", None), ("GET", "/admin/trust", None), ("POST", "/admin/trust/preview", Some(json!({"document": document()})))];
+    for (method, uri, body) in asked {
+        for removed in [false, true] {
+            let store = Arc::new(crate::secrets::testing::GatedStore::default());
+            let t = Trusted { h: harness_with_secrets(|_| {}, store.clone()).await };
+            let scores = &t.h.state.scores;
+            let aa = crate::scores::Source::ArtificialAnalysis;
+            let entry = |id: &str, name: &str, slug: &str, maker: &str, index: f64| aa_entry(id, name, slug, maker, index, 1.0);
+            let list = |more: f64| {
+                let opus = entry("o-high", "Claude Opus 5 (High)", "claude-opus-5", "Anthropic", 80.0 + more);
+                aa_page(vec![opus, entry("q", "Qwen3", "qwen3", "Alibaba", 40.0 + more)], 1, false, 7.0 + more)
+            };
+            let answer = |more: f64| ResponseTemplate::new(200).set_body_json(list(more));
+            Mock::given(path(LIST)).respond_with(answer(1.0)).up_to_n_times(1).mount(&t.h.upstream).await;
+            Mock::given(path(LIST)).respond_with(answer(2.0)).mount(&t.h.upstream).await;
+            scores.set_key(aa, "secret-1").await.unwrap();
+            scores.fetch(aa, None).await.unwrap();
+            let rated = serde_json::from_value(document()).unwrap();
+            t.h.state.trust.save(0, rated, &["claude", "codex", "llama"].map(str::to_string).into()).await.unwrap();
+
+            // The answer has been through Claude's models, and waits for the key of llama.
+            store.arm("get", "providers/llama");
+            let ((status, answer), ()) = tokio::join!(t.h.call(method, uri, Some(&t.h.admin), body.clone()), async {
+                store.reached.notified().await;
+                if removed {
+                    scores.remove_key(aa).await.unwrap();
+                } else {
+                    scores.fetch(aa, None).await.unwrap();
+                }
+                store.release.notify_one();
+            });
+            assert_eq!(status, 200, "{uri}: {answer}");
+
+            let of = |rows: &Value, model: &str| {
+                let row = rows.as_array().unwrap().iter().find(|r| r["model"] == model && r["effort"] != "low").unwrap();
+                row["scores"]["intelligence_index"].as_f64()
+            };
+            let (opus, qwen, version) = if removed { (None, None, None) } else { (Some(82.0), Some(42.0), Some(9.0)) };
+            let lists = match uri {
+                "/admin/trust/preview" => vec![&answer["models"], &answer["draft"]["execute"]["low"], &answer["saved"]["execute"]["low"]],
+                _ => vec![&answer["models"]],
+            };
+            for rows in lists {
+                assert_eq!((of(rows, "claude-opus-5"), of(rows, "qwen3")), (opus, qwen), "{uri}, removed: {removed}");
+            }
+            if uri != "/admin/trust/preview" {
+                assert_eq!(answer["sources"]["artificial_analysis"]["index_version"].as_f64(), version, "{uri}, removed: {removed}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn without_a_key_for_a_source_the_order_is_by_price() {
     let t = Trusted::new().await;
     let prices = json!({
