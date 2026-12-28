@@ -52,10 +52,11 @@ const SCOPES: [Scope, string][] = [
   ["management", "management (T3Code hubs)"],
   ["mcp", "mcp (MCP gateway)"],
   ["egress", "egress (forward proxy)"],
+  ["budget", "budget (read usage, hold conversations)"],
   ["keys", "keys (issue client keys)"],
   ["admin", "admin"],
 ];
-const ADMINISTRATIVE_SCOPES: Scope[] = ["management", "keys", "admin"];
+const ADMINISTRATIVE_SCOPES: Scope[] = ["management", "budget", "keys", "admin"];
 
 export function PoliciesPage() {
   const { name } = useParams();

@@ -169,3 +169,23 @@ test("does not warn when the policy's keys call no provider", () => {
   const html = render("/policies/sample", false, [], { ...policy, providers: ["claude"], scopes: ["mcp"] });
   expect(html).not.toContain(warning("claude"));
 });
+
+const budget: Policy = { name: "sample", providers: [], scopes: ["budget"] };
+const scope = (html: string, label: string) => {
+  const end = html.indexOf(label);
+  expect(end).toBeGreaterThan(0);
+  return html.slice(html.lastIndexOf("<button", end), end);
+};
+
+test("a policy for a budget service shows its scope and needs no provider", () => {
+  const html = render("/policies/sample", false, [], budget);
+  expect(scope(html, "budget (read usage, hold conversations)")).toContain('aria-checked="true"');
+  expect(toPolicy(toDraft(budget))).toMatchObject({ scopes: ["budget"], providers: [] });
+});
+
+test("budget and egress exclude each other, as the server requires", () => {
+  expect(scope(render("/policies/sample", false, [], budget), "egress (forward proxy)")).toContain('disabled=""');
+  const egress = render("/policies/sample", false, [], { ...budget, scopes: ["egress"] });
+  expect(scope(egress, "budget (read usage, hold conversations)")).toContain('disabled=""');
+  expect(scope(render("/policies/sample"), "budget (read usage, hold conversations)")).not.toContain('disabled=""');
+});

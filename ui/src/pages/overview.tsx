@@ -441,6 +441,7 @@ export function OverviewPage() {
                       variant={e.status >= 500 ? "destructive" : "warning"}
                     >
                       {e.status}
+                      {e.hold_id ? " on hold" : ""}
                     </Badge>
                   </TableCell>
                   <TableCell className="font-mono text-xs">

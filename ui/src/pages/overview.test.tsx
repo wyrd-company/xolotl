@@ -96,6 +96,23 @@ test("names a stored policy that did not load as needing action", () => {
   expect(html).not.toContain("Nothing needs action");
 });
 
+test("tells a request refused for a hold from a provider's own limit", () => {
+  const error = {
+    ts: 0,
+    client_id: "sample/laptop",
+    provider: "claude",
+    account_id: null,
+    model: "claude-opus-5",
+    endpoint: "/v1/messages",
+    status: 429,
+    latency_ms: 1,
+    trace_id: null,
+  };
+  const refused = render([], [], { ...status, recent_errors: [{ ...error, hold_id: "a" }] });
+  expect(refused).toMatch(/429(<!-- -->)? on hold/);
+  expect(render([], [], { ...status, recent_errors: [{ ...error, hold_id: null }] })).not.toContain("on hold");
+});
+
 function render(
   accounts: Account[],
   providers: ProviderAccount[] = [],

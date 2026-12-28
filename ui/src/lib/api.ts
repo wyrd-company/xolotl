@@ -94,6 +94,8 @@ export interface LoggedRequest {
   status: number;
   latency_ms: number;
   trace_id: string | null;
+  /** The hold a budget service refused the request for. */
+  hold_id?: string | null;
 }
 
 export interface UnloadedPolicy {
@@ -168,7 +170,7 @@ export type FlowStatus =
   | { status: "complete"; account_id: string; email: string | null }
   | { status: "failed"; error: string };
 
-export type Scope = "proxy" | "management" | "mcp" | "egress" | "keys" | "admin";
+export type Scope = "proxy" | "management" | "mcp" | "egress" | "budget" | "keys" | "admin";
 
 export interface Policy {
   name: string;
