@@ -8,7 +8,8 @@ import { Link } from "react-router";
 import { CatalogRefresh } from "@/components/catalog-refresh";
 
 import { Endpoints } from "@/components/endpoints";
-import { Empty, PageHeader, QueryError } from "@/components/layout";
+import { Empty, QueryError } from "@/components/layout";
+import { ModelsHeader } from "@/components/models-header";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -21,8 +22,7 @@ export function ModelsPage() {
 
   return (
     <>
-      <PageHeader
-        title="Models"
+      <ModelsHeader
         description={
           <>
             The models every account serves. Add providers and their keys on <Link to="/accounts">Accounts</Link>.

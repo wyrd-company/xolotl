@@ -49,7 +49,8 @@ jobs:
               export NODE_PATH=/runner/node_modules &&
               node /ui/test/key-layout.browser.cjs &&
               node /ui/test/mcp-usage.browser.cjs &&
-              node /ui/test/account-login.browser.cjs'
+              node /ui/test/account-login.browser.cjs &&
+              node /ui/test/model-trust.browser.cjs'
 
   published-copies:
     runs-on: ubuntu-latest

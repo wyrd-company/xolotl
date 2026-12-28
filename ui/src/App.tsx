@@ -13,6 +13,7 @@ import { McpPage } from "@/pages/mcp";
 import { OverviewPage } from "@/pages/overview";
 import { PoliciesPage } from "@/pages/policies";
 import { ModelsPage } from "@/pages/models";
+import { TrustPage } from "@/pages/trust";
 import { UsagePage } from "@/pages/usage";
 
 const queryClient = new QueryClient({
@@ -30,8 +31,9 @@ const router = createHashRouter([
       { path: "policies", element: <PoliciesPage /> },
       { path: "policies/:name", element: <PoliciesPage /> },
       { path: "keys", element: <KeysPage /> },
-      { path: "models", element: <ModelsPage /> },
-      { path: "providers", element: <Navigate to="/models" replace /> },
+      { path: "models", element: <TrustPage /> },
+      { path: "models/catalog", element: <ModelsPage /> },
+      { path: "providers", element: <Navigate to="/models/catalog" replace /> },
       { path: "mcp", element: <McpPage /> },
       { path: "usage", element: <UsagePage /> },
       { path: "*", element: <Navigate to="/" replace /> },
