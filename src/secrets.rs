@@ -12,6 +12,8 @@
 //! - `mcp/<server>`                 values for an MCP server's `{field}` header placeholders
 //! - `mcp/<server>/oauth`           an MCP server's OAuth client registration and tokens
 //! - `mcp-servers/<server>`         MCP servers added through the admin API
+//! - `scores/<source>`              `{ api_key }` of a source of models' scores
+//! - `trust`                        what an owner trusts each model with
 //! - `policies/<name>`               client key policies
 //! - `keys/<policy>/<client>`       client key records (readable by that client)
 

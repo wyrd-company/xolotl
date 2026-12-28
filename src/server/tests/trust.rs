@@ -381,6 +381,7 @@ async fn a_source_s_key_is_saved_tried_and_removed_and_never_served() {
     let t = Trusted::with_scores().await;
     let v = t.read().await;
     assert!(!v.to_string().contains("secret-1"));
+    assert_eq!(v["accounts"], json!([{"id": "llama", "provider": "llama", "label": null}]), "only accounts that are set up can be chosen");
     assert_eq!(
         (&v["sources"]["artificial_analysis"]["key"], &v["sources"]["artificial_analysis"]["requests_left"]),
         (&json!(true), &json!(95))

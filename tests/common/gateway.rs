@@ -59,6 +59,8 @@ pub async fn state(cfg: Config, secrets: Secrets, db: Db) -> AppState {
             .with_catalog(catalog.clone()),
     );
     let mcp = Arc::new(McpHub::new(&cfg, secrets.clone(), db.clone()));
+    let trust = Arc::new(xolotl::trust::Trust::new(&cfg, secrets.clone()));
+    let scores = Arc::new(xolotl::scores::Scores::new(cfg.scores.clone(), db.clone(), secrets.clone(), http.clone()));
     AppState {
         cfg: Arc::new(cfg),
         db,
@@ -73,5 +75,7 @@ pub async fn state(cfg: Config, secrets: Secrets, db: Db) -> AppState {
         limiter,
         holds: Default::default(),
         export: None,
+        scores,
+        trust,
     }
 }

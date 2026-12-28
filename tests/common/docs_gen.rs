@@ -461,6 +461,7 @@ fn render_configuration_reference(schema_raw: &str) -> String {
         "sessions",
         "gateway",
         "catalog",
+        "scores",
         "mcp",
     ];
     let props = schema["properties"].as_object().expect("schema properties");
@@ -481,7 +482,7 @@ fn render_configuration_reference(schema_raw: &str) -> String {
             clean_inline(row["written_by"].as_str().unwrap_or("")),
         );
     }
-    md.push_str("\nXolotl reloads policies, client keys, accounts, and MCP servers from OpenBao every 60 seconds, or immediately on `xolotl reload`.\n");
+    md.push_str("\nXolotl reloads policies, client keys, accounts, MCP servers, what models are trusted with, and the keys of the sources of scores from OpenBao every 60 seconds, or immediately on `xolotl reload`.\n");
 
     md
 }
@@ -557,11 +558,24 @@ fn render_config_section(md: &mut String, name: &str, spec: &Value) {
             render_properties_table(md, endpoints, "");
         }
         "catalog" => {
-            render_scalar_properties_table(md, spec, &["metadata"]);
+            render_scalar_properties_table(md, spec, &["metadata", "trust"]);
             let meta = &spec["properties"]["metadata"]["additionalProperties"];
             md.push_str("### Model metadata\n\n");
             md.push_str("Per-model overrides live under `[catalog.metadata.\"<provider>/<model>\"]`.\n\n");
             render_properties_table(md, meta, "");
+            let trust = &spec["properties"]["trust"]["additionalProperties"];
+            md.push_str("### Model trust\n\n");
+            md.push_str("What a model is trusted with lives under `[catalog.trust.\"<provider>/<model>\"]`, and replaces what is set in the web UI for that model. See [Choose models for agents](choose-models.md).\n\n");
+            render_properties_table(md, trust, "");
+        }
+        "scores" => {
+            render_scalar_properties_table(md, spec, &["endpoints"]);
+            let endpoints = &spec["properties"]["endpoints"];
+            md.push_str("### `[scores.endpoints]`\n\n");
+            if let Some(desc) = endpoints["description"].as_str() {
+                let _ = writeln!(md, "{}\n", clean_inline(desc));
+            }
+            render_properties_table(md, endpoints, "");
         }
         "mcp" => {
             render_scalar_properties_table(md, spec, &["oauth", "servers"]);

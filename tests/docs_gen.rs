@@ -59,6 +59,8 @@ fn configuration_schema_covers_rust_config_and_env_vars() {
         },
     );
     cfg.catalog.metadata.insert("sample/model".into(), xolotl::metadata::Override::default());
+    let entry = serde_json::json!({"note": "x", "match": {"artificial_analysis": "x", "openrouter": false}, "outside": true, "efforts": {"high": {"execute": "low"}}});
+    cfg.catalog.trust.insert("sample/model".into(), serde_json::from_value(entry).unwrap());
     cfg.mcp.servers.insert("sample".into(), xolotl::config::McpServerConfig::default());
 
     let serialized = serde_json::to_value(&cfg).unwrap();
@@ -130,6 +132,7 @@ fn openapi_spec_covers_every_server_http_route() {
         ("src/server/mod.rs", ""),
         ("src/server/admin.rs", "/admin"),
         ("src/server/session.rs", "/admin"),
+        ("src/server/trust.rs", "/admin"),
         ("src/server/management.rs", "/v0/management"),
     ] {
         let src = std::fs::read_to_string(Path::new(ROOT).join(file)).unwrap();
