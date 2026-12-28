@@ -143,7 +143,7 @@ function Folded({ model, open }: { model: Model; open: () => void }) {
           <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
           <span className="min-w-0 flex-1">
             <ModelName model={model} />
-            {note && <span className="text-muted-foreground block pt-0.5 text-sm">{note}</span>}
+            {note && <span className="text-muted-foreground block pt-0.5 text-sm wrap-anywhere">{note}</span>}
           </span>
           <span className="text-muted-foreground text-sm tabular-nums max-md:w-full max-md:pl-7">{figures}</span>
         </button>

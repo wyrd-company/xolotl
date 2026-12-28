@@ -195,7 +195,8 @@ async function main() {
     await page.keyboard.press("Enter");
     await level("UI design, up to: example-pro").getByRole("radio", { name: "high" }).check();
     await page.getByRole("button", { name: "Careful." }).click();
-    await page.keyboard.type(" And slow.");
+    const link = `https://example.com/${"x".repeat(80)}`;
+    await page.keyboard.type(` And slow. ${link}`);
     await page.keyboard.press("Enter");
     await page.getByRole("checkbox", { name: "codex Second" }).click();
     // The page asks again shortly before, and is answered after the save with what was there then.
@@ -215,7 +216,7 @@ async function main() {
         work_types: [{ id: "ui-design", name: "UI design" }],
         fetch_for: ["codex-2"],
         models: {
-          "codex/example-large": { note: "Careful. And slow.", efforts: { high: { execute: "high", review: "high" } } },
+          "codex/example-large": { note: `Careful. And slow. ${link}`, efforts: { high: { execute: "high", review: "high" } } },
           "codex/example-swift": { efforts: { high: { execute: "normal" }, low: { review: "low", execute: "low" } } },
           "elsewhere/example-pro": { outside: true, efforts: { default: { "ui-design": "high" } } },
         },

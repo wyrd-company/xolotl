@@ -123,7 +123,7 @@ export function Note({ model }: { model: Model }) {
     area.current.focus();
     area.current.setSelectionRange(area.current.value.length, area.current.value.length);
   }, [open]);
-  if (isConfigured(model.key)) return model.rows[0].note ? <p className="text-sm">{model.rows[0].note}</p> : null;
+  if (isConfigured(model.key)) return model.rows[0].note ? <p className="text-sm wrap-anywhere">{model.rows[0].note}</p> : null;
   if (open)
     return (
       <Textarea
@@ -148,7 +148,7 @@ export function Note({ model }: { model: Model }) {
       type="button"
       onClick={() => setOpen(true)}
       className={cn(
-        "hover:bg-accent focus-visible:ring-ring/50 -mx-1.5 min-h-6 max-w-[75ch] rounded px-1.5 py-0.5 text-left text-sm whitespace-pre-line outline-none focus-visible:ring-[3px]",
+        "hover:bg-accent focus-visible:ring-ring/50 -mx-1.5 min-h-6 max-w-[75ch] rounded px-1.5 py-0.5 text-left text-sm wrap-anywhere whitespace-pre-line outline-none focus-visible:ring-[3px]",
         !note && "text-muted-foreground",
       )}
     >
