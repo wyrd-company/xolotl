@@ -159,6 +159,38 @@ fn openapi_spec_covers_every_server_http_route() {
     );
 }
 
+/// A hold refuses a request on every endpoint that has a conversation, and on
+/// no other. Its answer has other fields and headers than a pool cooling down.
+#[test]
+fn the_reference_names_the_refusals_of_held_conversations() {
+    let openapi_raw = std::fs::read_to_string(Path::new(ROOT).join("docs/specifications/http-api.openapi.yml")).unwrap();
+    let doc = &YamlLoader::load_from_str(&openapi_raw).unwrap()[0];
+    let mut named = BTreeSet::new();
+    for (path, item) in doc["paths"].as_hash().unwrap() {
+        let path = path.as_str().unwrap();
+        let limited = item["post"]["responses"]["429"]["description"].as_str().unwrap_or_default();
+        if !limited.contains("on hold for a budget service") {
+            continue;
+        }
+        named.insert(path);
+        let form: &[&str] = if path.contains("/messages") {
+            &["`rate_limit_error`", "at least 120"]
+        } else {
+            &["`usage_limit_reached` with `resets_at`", "no `Retry-After` or usage headers"]
+        };
+        assert!(form.iter().all(|f| limited.contains(f)), "{path}: {limited}");
+    }
+    let conversations = [
+        "/codex/backend-api/codex/responses",
+        "/codex/backend-api/codex/responses/compact",
+        "/{provider}/v1/chat/completions",
+        "/{provider}/v1/messages",
+        "/{provider}/v1/responses",
+        "/{provider}/v1/responses/compact",
+    ];
+    assert_eq!(named, BTreeSet::from(conversations));
+}
+
 fn extract_axum_routes(source: &str) -> Vec<String> {
     let mut routes = Vec::new();
     let mut rest = source;

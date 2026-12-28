@@ -156,10 +156,10 @@ components:
           description: When the conversation may go on, as Unix seconds. The client is told. The hold does not end by itself then.
         quiet_since_ms:
           type: [integer, 'null']
-          description: Since when the caller believes the conversation is quiet, in Unix milliseconds. If a request of the conversation finished later, the hold is not taken up.
+          description: Since when the caller believes the conversation is quiet, in Unix milliseconds. Required without `wait_until_ms`. If a request of the conversation finished later, the hold is not taken up.
         wait_until_ms:
           type: [integer, 'null']
-          description: When the hook that asks for the hold stops waiting, in Unix milliseconds. The hold is not taken up later. Without `quiet_since_ms`, xolotl waits until then for a request in flight to end.
+          description: When the hook that asks for the hold stops waiting, in Unix milliseconds. Required without `quiet_since_ms`. The hold is not taken up later. Without `quiet_since_ms`, xolotl waits until then for a request in flight to end.
     HoldSet:
       type: object
       required: [holds]
@@ -194,7 +194,7 @@ components:
         status:
           type: string
           enum: [held, busy, late]
-          description: '`held` - the conversation is refused. `busy` - a request is in flight or finished after `quiet_since_ms`, so the hold is forgotten. `late` - `wait_until_ms` has passed, so the hold is forgotten.'
+          description: '`held` - the conversation is refused. `busy` - a request is in flight or finished after `quiet_since_ms`, so the hold is forgotten. `late` - `wait_until_ms` has passed or a later change cleared the hold, so it is forgotten.'
     HoldRefusal:
       type: object
       required: [id, hold_id, client_id, session_key, provider, model, refused_at_ms]
@@ -897,7 +897,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: All accounts cooling down, conversation on hold for a budget service, or policy rate limit exceeded (`Retry-After` set).
+          description: '`rate_limit_error` with `Retry-After`: all accounts are cooling down, a policy rate limit is exceeded, or the conversation is on hold for a budget service. For a hold, `Retry-After` is at least 120 and the message has the reopening time.'
           content:
             application/json:
               schema:
@@ -990,7 +990,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: Pool cooling down, conversation on hold for a budget service, or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools).
+          description: 'The conversation is on hold for a budget service: `usage_limit_reached` with `resets_at` and `resets_in_seconds`, and no `Retry-After` or usage headers. Or the pool is cooling down or a policy rate limit is exceeded, with `Retry-After`, and with `x-codex-*` usage headers when the Codex pool is cooling down.'
           content:
             application/json:
               schema:
@@ -1024,6 +1024,12 @@ paths:
                 $ref: '#/components/schemas/JsonObject'
         '404':
           description: The provider does not serve compaction, or the model belongs to another provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '429':
+          description: 'The conversation is on hold for a budget service: `usage_limit_reached` with `resets_at` and `resets_in_seconds`, and no `Retry-After` or usage headers. Or the pool is cooling down or a policy rate limit is exceeded, with `Retry-After`, and with `x-codex-*` usage headers when the Codex pool is cooling down.'
           content:
             application/json:
               schema:
@@ -1065,7 +1071,7 @@ paths:
               schema:
                 type: string
         '429':
-          description: Pool cooling down, conversation on hold for a budget service, or rate limit exceeded.
+          description: 'The conversation is on hold for a budget service: `usage_limit_reached` with `resets_at` and `resets_in_seconds`, and no `Retry-After` or usage headers. Or the pool is cooling down or a policy rate limit is exceeded, with `Retry-After`, and with `x-codex-*` usage headers when the Codex pool is cooling down.'
           content:
             application/json:
               schema:
@@ -1102,6 +1108,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonObject'
+        '429':
+          description: 'The conversation is on hold for a budget service: `usage_limit_reached` with `resets_at` and `resets_in_seconds`, and no `Retry-After` or usage headers. Or the pool is cooling down or a policy rate limit is exceeded, with `Retry-After`, and with `x-codex-*` usage headers when the Codex pool is cooling down.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /{provider}/v1/chat/completions:
     post:
       tags: [LLM Proxy]
@@ -1145,7 +1157,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: Pool cooling down, conversation on hold for a budget service, or policy rate limit exceeded.
+          description: 'The conversation is on hold for a budget service: `usage_limit_reached` with `resets_at` and `resets_in_seconds`, and no `Retry-After` or usage headers. Or the pool is cooling down or a policy rate limit is exceeded, with `Retry-After`.'
           content:
             application/json:
               schema:
@@ -1305,7 +1317,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: All accounts cooling down, conversation on hold for a budget service, or policy rate limit exceeded (`Retry-After` set).
+          description: All accounts cooling down or policy rate limit exceeded (`Retry-After` set).
           content:
             application/json:
               schema:
@@ -2491,7 +2503,7 @@ paths:
     put:
       tags: [Admin API]
       summary: Replace the conversations on hold
-      description: Puts the listed conversations on hold and ends every hold that is not listed. A hold that is sent again under its ID is renewed. Holds end 15 seconds after they were last sent. The answer comes when every hold is settled, which takes until a hold's `wait_until_ms` when a request is in flight. Send one change of holds at a time.
+      description: Puts the listed conversations on hold and ends every hold that is not listed. A hold that is sent again under its ID is renewed. Holds end 15 seconds after they were last received. The answer comes when every hold is settled, which takes until a hold's `wait_until_ms` when a request is in flight. An earlier request that still waits for a hold which is not listed is answered `late`. Send one change of holds at a time.
       x-scope: admin or budget
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
       parameters:
@@ -2516,7 +2528,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/HoldsAnswer'
         '400':
-          description: A hold has no ID, its `session_key` is not a digest, or two holds have one ID or conversation. Nothing changed.
+          description: A hold has no ID, neither `quiet_since_ms` nor `wait_until_ms`, or a `session_key` that is not a digest, or two holds have one ID or conversation. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '409':
+          description: A hold's ID holds another conversation, or waits to. Nothing changed.
           content:
             application/json:
               schema:
@@ -2568,7 +2586,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/HoldsAnswer'
         '400':
-          description: The `id` differs from the URL's, or `session_key` is not a digest. Nothing changed.
+          description: The `id` differs from the URL's, `session_key` is not a digest, or both `quiet_since_ms` and `wait_until_ms` are missing. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '409':
+          description: A hold's ID holds another conversation, or waits to. Nothing changed.
           content:
             application/json:
               schema:
@@ -2588,7 +2612,7 @@ paths:
     delete:
       tags: [Admin API]
       summary: End one hold
-      description: Lets the conversation go on. A hold that is already gone is no error.
+      description: Lets the conversation go on. A request that still waits for the hold is answered `late`. A hold that is already gone is no error.
       x-scope: admin or budget
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
       parameters:

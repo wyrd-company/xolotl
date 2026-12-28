@@ -676,7 +676,7 @@ fn render_api_reference(openapi_raw: &str) -> String {
     md.push_str("| `403` | Key lacks the required scope, or passthrough provider/model is disallowed |\n");
     md.push_str("| `404` | Model name, policy, or resource is not found |\n");
     md.push_str(
-        "| `429` | Every pool account is cooling down or a policy rate limit was exceeded (`Retry-After` gives seconds to wait) |\n",
+        "| `429` | Every pool account is cooling down or a policy rate limit was exceeded (`Retry-After` gives seconds to wait), or the conversation is on hold for a [budget service](budget-service.md#what-the-client-sees) |\n",
     );
     md.push_str("| `503` | Export spool is full or readiness check failed |\n\n");
 
