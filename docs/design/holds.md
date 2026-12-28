@@ -82,7 +82,7 @@ The check comes before the rate limits, the context lock and the export: a refus
 
 ## Reporting refusals
 
-Each refused request is a row of the request log with status 429 and `hold_id`. Usage reports count it as a request that failed, with no tokens and no price. Every answer to a change of holds lists the refusals logged after the one that `refusals_after` names, oldest first and at most 500. Their IDs grow and are never used twice, so a service that keeps the last one learns of each refusal once, whichever side restarted in between. The row is committed before the answer goes out, so the service finds it as soon as the client can react. When the log doesn't take it within a second (`REFUSAL_SAVED_WITHIN`), the client gets its answer anyway, because a held conversation has to stop, and xolotl logs an error with the hold. A write that is only slow still finishes.
+Each refused request is a row of the request log with status 429 and `hold_id`. Usage reports count it as a request that failed, with no tokens and no price. Every answer to a change of holds lists the refusals logged after the one that `refusals_after` names, oldest first and at most 500. Their IDs grow and are never used twice, so a service that keeps the last one learns of each refusal once, whichever side restarted in between. The row is committed before the answer goes out, so the service finds it as soon as the client can react. When the log doesn't take it within a second (`REFUSAL_SAVED_WITHIN`), the client gets its answer anyway, because a held conversation has to stop, and xolotl logs an error with the hold. A write that is only slow still finishes, and its row is in a later answer.
 
 ## Cost
 

@@ -183,7 +183,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/HoldRefusal'
-          description: HoldRefusal objects logged after `refusals_after`, oldest first, at most 500.
+          description: HoldRefusal objects logged after `refusals_after`, oldest first, at most 500. A refusal is saved before its client gets the answer. If that takes more than a second, the client gets the answer first, and the refusal is in a later list. One that can't be saved is in none, and xolotl logs an error with the hold.
     HoldStatus:
       type: object
       required: [id, status]

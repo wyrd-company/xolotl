@@ -189,6 +189,10 @@ fn the_reference_names_the_refusals_of_held_conversations() {
         "/{provider}/v1/responses/compact",
     ];
     assert_eq!(named, BTreeSet::from(conversations));
+
+    // A client can have its answer before the refusal is saved, so the list promises no more.
+    let refusals = doc["components"]["schemas"]["HoldsAnswer"]["properties"]["refusals"]["description"].as_str().unwrap();
+    assert!(refusals.contains("in a later list") && refusals.contains("can't be saved is in none"), "{refusals}");
 }
 
 fn extract_axum_routes(source: &str) -> Vec<String> {

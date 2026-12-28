@@ -245,7 +245,7 @@ AccountReadings objects, one for each subscription account.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `holds` | `array` | yes | HoldStatus objects, one for each hold sent, in the same order. |
-| `refusals` | `array` | yes | HoldRefusal objects logged after `refusals_after`, oldest first, at most 500. |
+| `refusals` | `array` | yes | HoldRefusal objects logged after `refusals_after`, oldest first, at most 500. A refusal is saved before its client gets the answer. If that takes more than a second, the client gets the answer first, and the refusal is in a later list. One that can't be saved is in none, and xolotl logs an error with the hold. |
 
 ### `HoldStatus`
 
