@@ -127,6 +127,10 @@ struct Waiting {
     request: u64,
     conversation: Conversation,
     id: String,
+    /// When it has waited long enough: its hook stops waiting, or the lease
+    /// runs out. From then on it is late, whatever happened meanwhile and
+    /// whenever its request notices, and its ID is free.
+    until: Instant,
 }
 
 #[derive(Default)]
@@ -238,7 +242,7 @@ impl State {
             }
             return Some(Status::Held);
         }
-        if expires <= now || hold.wait_until_ms.is_some_and(|until| until <= now_ms) {
+        if hold.wait_until_ms.is_some_and(|until| until <= now_ms) {
             return Some(Status::Late);
         }
         if let Some(activity) = self.activity.get(&conversation) {
@@ -258,7 +262,7 @@ impl State {
     fn conflict(&self, sent: &[Hold]) -> Option<Conflict> {
         let now = Instant::now();
         let held = self.held.iter().filter(|(_, h)| h.expires > now).map(|(c, h)| (h.id.as_str(), c));
-        let waiting = self.waiting.iter().map(|w| (w.id.as_str(), &w.conversation));
+        let waiting = self.waiting.iter().filter(|w| w.until > now).map(|w| (w.id.as_str(), &w.conversation));
         let taken: HashMap<&str, &Conversation> = held.chain(waiting).collect();
         let elsewhere = |hold: &&Hold| taken.get(hold.id.as_str()).is_some_and(|c| **c != hold.conversation());
         sent.iter().find(elsewhere).map(|hold| Conflict(hold.id.clone()))
@@ -310,16 +314,13 @@ impl Holds {
         let expires = Instant::now() + LEASE;
         let mut statuses = vec![None; sent.len()];
         let request = self.start(sent, &mut statuses, whole_set, expires)?;
-        while waiting(sent, &statuses).next().is_some() {
+        while statuses.contains(&None) {
             // Listen before looking again, so that a change in between is not missed.
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            self.settle(&request, sent, &mut statuses, expires);
-            if waiting(sent, &statuses).next().is_some() {
-                let hook = waiting(sent, &statuses).filter_map(|h| h.wait_until_ms).min();
-                let hook = hook.map_or(LEASE, |until| Duration::from_millis(until.saturating_sub(now_ms()).max(0) as u64));
-                let _ = tokio::time::timeout(hook.min(expires.saturating_duration_since(Instant::now())), changed).await;
+            if let Some(until) = self.settle(&request, sent, &mut statuses, expires) {
+                let _ = tokio::time::timeout_at(until, changed).await;
             }
         }
         let answer = |(hold, status): (&Hold, Option<Status>)| Answer { id: hold.id.clone(), status: status.expect("settled above") };
@@ -345,7 +346,9 @@ impl Holds {
         for (hold, status) in sent.iter().zip(statuses) {
             *status = st.decide(hold, now_ms, expires);
             if status.is_none() {
-                st.waiting.push(Waiting { request, conversation: hold.conversation(), id: hold.id.clone() });
+                let hook = hold.wait_until_ms.map(|until| Duration::from_millis(until.saturating_sub(now_ms).max(0) as u64));
+                let until = hook.map_or(expires, |left| expires.min(Instant::now() + left.min(LEASE)));
+                st.waiting.push(Waiting { request, conversation: hold.conversation(), id: hold.id.clone(), until });
             }
         }
         drop(st);
@@ -353,21 +356,27 @@ impl Holds {
         Ok(Sent { holds: self, request })
     }
 
-    /// Decide the holds of a request that still wait. One that a later change
-    /// has cleared is late.
-    fn settle(&self, request: &Sent, sent: &[Hold], statuses: &mut [Option<Status>], expires: Instant) {
+    /// Decide the holds of a request that still wait. One that has waited long
+    /// enough or that a later change has cleared is late. Returns when the next
+    /// of the others will have waited long enough.
+    fn settle(&self, request: &Sent, sent: &[Hold], statuses: &mut [Option<Status>], expires: Instant) -> Option<Instant> {
         let mut st = self.state.lock();
-        let now_ms = now_ms();
+        let (now, now_ms) = (Instant::now(), now_ms());
+        let mut next: Option<Instant> = None;
         for (hold, status) in sent.iter().zip(statuses).filter(|(_, status)| status.is_none()) {
-            let Some(place) = st.waiting.iter().position(|w| w.request == request.request && w.id == hold.id) else {
+            let waits = |w: &&Waiting| w.request == request.request && w.id == hold.id && w.until > now;
+            let Some(until) = st.waiting.iter().find(waits).map(|w| w.until) else {
                 *status = Some(Status::Late);
                 continue;
             };
             *status = st.decide(hold, now_ms, expires);
-            if status.is_some() {
-                st.waiting.swap_remove(place);
+            if status.is_none() {
+                next = Some(next.map_or(until, |next| next.min(until)));
+            } else {
+                st.waiting.retain(|w| w.request != request.request || w.id != hold.id);
             }
         }
+        next
     }
 
     /// Let a conversation go on, also from a hold that still waits. A hold that
@@ -391,10 +400,6 @@ impl Holds {
             st.activity.shrink_to_fit();
         }
     }
-}
-
-fn waiting<'a>(sent: &'a [Hold], statuses: &'a [Option<Status>]) -> impl Iterator<Item = &'a Hold> {
-    sent.iter().zip(statuses).filter(|(_, status)| status.is_none()).map(|(hold, _)| hold)
 }
 
 /// Whether the holds can be sent together: each has an ID, names a session
@@ -462,6 +467,8 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
+    use futures::poll;
+
     use super::*;
 
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -676,6 +683,46 @@ mod tests {
         let sent = Instant::now();
         assert_eq!(waits(&holds, from_hook("b", 60_000)).await.await.unwrap(), Status::Late);
         assert_eq!(sent.elapsed().as_secs(), LEASE.as_secs());
+    }
+
+    /// Polled by hand, so that a request can notice its end after others do.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_waited_long_enough_is_late_whatever_a_later_one_took_up() {
+        let holds = Arc::new(Holds::default());
+        let running = holds.admit("dev/laptop", SESSION).unwrap();
+        let sent = [from_hook("a", 60_000)];
+        let mut requests = vec![Box::pin(holds.put(&sent, false))];
+        assert!(poll!(requests[0].as_mut()).is_pending());
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            requests.push(Box::pin(holds.put(&sent, true)));
+            assert!(poll!(requests.last_mut().unwrap().as_mut()).is_pending());
+        }
+        drop(running);
+        let mut answers = Vec::new();
+        for request in requests.iter_mut().rev() {
+            answers.push(request.await.unwrap()[0].status);
+        }
+        assert_eq!(answers, [Status::Held, Status::Held, Status::Held, Status::Late], "newest first: sent 0, 5, 10 and 15 s ago");
+        tokio::time::advance(Duration::from_millis(14_999)).await;
+        assert!(!passes(&holds, SESSION), "the newest set's 15 s count");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_id_of_a_request_that_waited_long_enough_is_free() {
+        for (hook_waits_ms, whole_set) in [(2_000, false), (2_000, true), (60_000, false), (60_000, true)] {
+            let holds = Arc::new(Holds::default());
+            let _running = holds.admit("dev/laptop", SESSION).unwrap();
+            let (sent, elsewhere) = ([from_hook("a", hook_waits_ms)], [on(OTHER, "a")]);
+            let mut waiting = Box::pin(holds.put(&sent, false));
+            assert!(poll!(waiting.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(hook_waits_ms as u64).min(LEASE) - Duration::from_millis(1)).await;
+            assert_eq!(holds.put(&elsewhere, whole_set).await, Err(Conflict("a".into())), "it still waits");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(holds.put(&elsewhere, whole_set).await.unwrap()[0].status, Status::Held, "before the request has noticed its end");
+            assert_eq!(waiting.await.unwrap()[0].status, Status::Late);
+            assert!(!passes(&holds, OTHER), "and it takes nothing with it");
+        }
     }
 
     #[tokio::test(start_paused = true)]

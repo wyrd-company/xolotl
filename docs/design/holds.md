@@ -42,7 +42,7 @@ A hold can carry two times. `quiet_since_ms` is since when the service believes 
 | Has neither time | Refused as an invalid request |
 | Has an ID that holds another conversation, or waits to | Refused as a conflict |
 | Has the ID of the hold the conversation is under | `held`: renewed, with the reason and time it has now |
-| Comes from a hook that has stopped waiting, or was sent 15 seconds ago | `late` |
+| Comes from a hook that has stopped waiting | `late` |
 | Meets a request in flight, and comes from a hook with no quiet time | Waits for the request to end until `wait_until_ms`, and is then decided again |
 | Meets a request in flight | `busy` |
 | Has a quiet time, and a request finished after it | `busy` |
@@ -52,6 +52,7 @@ A hold can carry two times. `quiet_since_ms` is since when the service believes 
 - **Why a hook's hold waits.** Claude Code drops a request for a suggested next message before it runs its hook. Its connection can close here after the hook's hold has arrived.
 - **A refused request is no activity.** It starts no turn, so it makes no conversation busy.
 - **One hold for each conversation, and one conversation for each ID.** A set with two holds for one conversation, or with one ID twice, is refused whole. So is one with an ID that holds another conversation, or waits to, even when the set would end that hold. A refused set changes nothing.
+- **A wait has one end:** when the hook stops waiting, or 15 seconds after the hold was received, whichever comes first. From then on the hold is `late` and takes nothing up, and its ID is free, also when a later request took the same ID up and before the waiting request has noticed.
 - **A later change ends an earlier wait.** A hold that still waits is cleared like one that was taken up: by a `DELETE` of its ID, by a set that doesn't list it, and by a later hold for its conversation with another ID. The request that waits is answered `late`. A set that lists the hold leaves it waiting.
 
 `PUT /admin/holds` replaces the whole set in one step, and the holds it no longer lists end. `PUT /admin/holds/{id}` adds or renews one, and `DELETE /admin/holds/{id}` ends one. Each answer comes when all its holds are settled. A set that was put together before another change was answered would undo that change, so a service sends its changes one after the other, or lists a hold that still waits in the set it sends meanwhile.
