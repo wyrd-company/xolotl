@@ -414,7 +414,7 @@ async fn route_json(
     if let Some(s) = session.as_mut()
         && let Err(refusal) = s.admit(&state.holds, &headers)
     {
-        return on_hold(state, &target, path, &model, s, &refusal, anthropic);
+        return on_hold(state, &target, path, &model, s, &refusal, anthropic).await;
     }
     let capture = match capture_for(state, &principal, path, Some(&body)).await {
         Ok(c) => c,
@@ -472,10 +472,15 @@ async fn route_json(
     }
 }
 
-/// Refuse a request whose conversation a budget service has on hold, and log
-/// it with the hold, so that the service learns of it. It counts against no
-/// limit and reaches no account.
-fn on_hold(
+/// How long the answer to a refused request waits for the request log.
+const REFUSAL_SAVED_WITHIN: Duration = Duration::from_secs(1);
+
+/// Refuse a request whose conversation a budget service has on hold. It counts
+/// against no limit and reaches no account. The answer goes out once the log
+/// has the request with its hold, because the service recognizes the turn that
+/// ends on it by that row. When the log can't take it, the conversation still
+/// has to stop.
+async fn on_hold(
     state: &AppState,
     target: &Target,
     path: &str,
@@ -488,7 +493,14 @@ fn on_hold(
         .with_session(Some(session.track(&target.model, None)));
     accounting.record.hold_id = Some(refusal.hold_id.clone());
     accounting.record.own_finished_ms = Some(crate::holds::now_ms());
-    accounting.finish(StatusCode::TOO_MANY_REQUESTS.as_u16(), Default::default());
+    let saved = accounting.finish(StatusCode::TOO_MANY_REQUESTS.as_u16(), Default::default());
+    if !matches!(tokio::time::timeout(REFUSAL_SAVED_WITHIN, saved).await, Ok(Ok(true))) {
+        tracing::error!(
+            hold = %refusal.hold_id,
+            client = %session.client(),
+            "answered a request on hold before it was saved; the budget service may not learn of it"
+        );
+    }
     refusal.response(anthropic, crate::db::now())
 }
 

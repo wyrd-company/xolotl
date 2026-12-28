@@ -2,7 +2,10 @@
 //! process with one test, so that its global subscriber sees every event; see
 //! `policy_logs.rs`.
 
-use std::sync::{Arc, Mutex};
+#[path = "common/gateway.rs"]
+mod gateway;
+
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::Request;
@@ -10,72 +13,10 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use xolotl::config::Config;
 use xolotl::db::Db;
-use xolotl::gateway::Gateway;
-use xolotl::keys::{KeyManager, Scope};
-use xolotl::limits::Limiter;
-use xolotl::mcp::McpHub;
+use xolotl::keys::Scope;
 use xolotl::policy::Policy;
 use xolotl::secrets::{MemoryStore, Secrets};
 use xolotl::server::{AppState, router};
-use xolotl::subscription::Subscriptions;
-
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl Logs {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-    /// The one log line that holds a message.
-    fn line(&self, message: &str) -> String {
-        let text = self.text();
-        let found: Vec<&str> = text.lines().filter(|l| l.contains(message)).collect();
-        assert_eq!(found.len(), 1, "{message}: {text}");
-        found[0].to_string()
-    }
-}
-
-impl std::io::Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-async fn state(secrets: Secrets) -> AppState {
-    let cfg = Config::default();
-    let db = Db::in_memory().await.unwrap();
-    let http = xolotl::proxy::upstream_client(std::time::Duration::from_secs(5)).unwrap();
-    let keys = Arc::new(KeyManager::new(secrets.clone()));
-    let limiter = Arc::new(Limiter::default());
-    let gateway = Gateway::new(&cfg.gateway, secrets.clone(), http.clone(), db.clone()).with_limiter(limiter.clone());
-    let catalog = Arc::new(xolotl::catalog::ModelCatalog::new(cfg.catalog.clone(), gateway.kinds()).with_db(db.clone()).await);
-    let gateway = Arc::new(gateway.with_catalog(catalog.clone()));
-    let subs = Arc::new(
-        Subscriptions::new(cfg.subscription.clone(), db.clone(), secrets.clone(), http.clone())
-            .with_limiter(limiter.clone())
-            .with_catalog(catalog.clone()),
-    );
-    let mcp = Arc::new(McpHub::new(&cfg, secrets.clone(), db.clone()));
-    AppState {
-        cfg: Arc::new(cfg),
-        db,
-        secrets,
-        keys,
-        subs,
-        gateway,
-        catalog,
-        vault: None,
-        sessions: Default::default(),
-        mcp,
-        limiter,
-        holds: Default::default(),
-        export: None,
-    }
-}
 
 async fn call(state: &AppState, method: &str, uri: &str, key: &str, body: Option<Value>) -> u16 {
     let req = Request::builder()
@@ -89,13 +30,11 @@ async fn call(state: &AppState, method: &str, uri: &str, key: &str, body: Option
 
 #[tokio::test]
 async fn the_log_names_the_key_that_acted() {
-    let logs = Logs::default();
-    let writer = logs.clone();
-    tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).init();
+    let logs = gateway::Logs::capture();
 
     let secrets: Secrets = Arc::new(MemoryStore::default());
     secrets.put("admin", json!({"token": "boot"}).as_object().unwrap().clone()).await.unwrap();
-    let s = state(secrets.clone()).await;
+    let s = gateway::state(Config::default(), secrets.clone(), Db::in_memory().await.unwrap()).await;
     s.keys.reload().await.unwrap();
     let known = s.catalog.known_providers();
     let none = Default::default();

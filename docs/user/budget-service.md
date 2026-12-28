@@ -132,6 +132,6 @@ Each answer to a change of holds lists the requests that were refused since the 
 }
 ```
 
-Store the last `id` with what you did about it, and send it as `refusals_after` with your next change. You then learn of each refusal once, also after a restart of either side. An answer has at most 500, oldest first, and the next one continues from there.
+Store the last `id` with what you did about it, and send it as `refusals_after` with your next change. A refusal is in the list as soon as the client has its answer. You then learn of each one once, also after a restart of either side. An answer has at most 500, oldest first, and the next one continues from there.
 
 A refused request counts against no [rate limit](policies-and-keys.md#rate-limits). In usage reports it is a request without tokens.

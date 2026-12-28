@@ -239,7 +239,9 @@ impl Accounting {
         self.capture.as_ref().filter(|(c, _)| c.bodies()).cloned()
     }
 
-    pub fn finish(mut self, status: u16, usage: TokenUsage) {
+    /// Settle the request. Its row is written after this returns: the handle
+    /// says whether the request log took it.
+    pub fn finish(mut self, status: u16, usage: TokenUsage) -> tokio::task::JoinHandle<bool> {
         self.record.api_equivalent_cost = self.prices.as_ref().and_then(|p| p.values.cost(usage));
         self.record.status = status;
         self.record.input_tokens = usage.input;
@@ -330,7 +332,8 @@ impl Accounting {
                     })
                     .await;
             }
-            if let Err(e) = db.log_request(&record).await {
+            let logged = db.log_request(&record).await;
+            if let Err(e) = &logged {
                 tracing::warn!(error = %e, "failed to write request log");
             }
             if let Some(session) = session {
@@ -341,7 +344,8 @@ impl Accounting {
             {
                 tracing::warn!(error = %e, "failed to count tool calls");
             }
-        });
+            logged.is_ok()
+        })
     }
 }
 

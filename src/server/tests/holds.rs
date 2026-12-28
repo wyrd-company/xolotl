@@ -62,9 +62,14 @@ impl Gateway {
         until(async || self.upstream_requests().await >= n).await;
     }
 
-    async fn refusals(&self, n: usize) -> Vec<Value> {
-        until(async || self.h.state.db.refusals_after(0).await.unwrap().len() >= n).await;
-        self.ask("PUT", "/admin/holds", Some(json!({"holds": []}))).await["refusals"].as_array().unwrap().clone()
+    /// Keep the state in a file, where a writer blocks others and no reader.
+    async fn on_disk(&mut self, dir: &std::path::Path) -> crate::db::Db {
+        self.h.state.db = Db::open(&dir.join("state.db")).await.unwrap();
+        self.h.state.db.clone()
+    }
+
+    async fn saved(&self) -> usize {
+        self.h.state.db.refusals_after(0).await.unwrap().len()
     }
 
     /// Rows of the request log, which is written after the answer.
@@ -321,8 +326,8 @@ async fn each_refusal_is_reported_once_also_after_a_restart() {
     for _ in 0..2 {
         assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
     }
-    let refusals = g.refusals(2).await;
-    assert_eq!(refusals.len(), 2);
+    let refusals = g.ask("PUT", "/admin/holds", Some(json!({"holds": []}))).await["refusals"].as_array().unwrap().clone();
+    assert_eq!(refusals.len(), 2, "both were saved before their answers");
     let id = refusals[1]["id"].as_i64().unwrap();
     assert!(refusals[0]["id"].as_i64().unwrap() < id, "oldest first");
     let at = refusals[1]["refused_at_ms"].as_i64().unwrap();
@@ -342,12 +347,52 @@ async fn each_refusal_is_reported_once_also_after_a_restart() {
     // The service names the last one it has. What was refused since, it learns from either side of a restart.
     assert_eq!(g.put(hold("b", &session)).await, "held");
     assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
-    g.logged(3).await;
     g.restart().await;
     assert_eq!(g.turn(CLAUDE, &own).await.0, 200, "a restart lets everything go");
     let answer = g.ask("DELETE", &format!("/admin/holds/b?refusals_after={id}"), None).await;
     assert_eq!((answer["holds"].clone(), answer["refusals"].as_array().unwrap().len()), (json!([]), 1));
     assert_eq!(answer["refusals"][0]["hold_id"], "b");
+}
+
+#[tokio::test]
+async fn a_refusal_is_saved_before_the_client_has_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let db = g.on_disk(dir.path()).await;
+    assert_eq!(g.put(hold("a", &codex("conversation"))).await, "held");
+    let writer = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let (state, key) = (g.h.state.clone(), g.agent.clone());
+    let refused = tokio::spawn(async move { turn(&state, &key, CODEX, &[("session-id", "conversation")]).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!refused.is_finished(), "no answer while the refusal can't be saved");
+    assert_eq!(g.saved().await, 0);
+    writer.commit().await.unwrap();
+    assert_eq!(refused.await.unwrap().0, 429);
+    g.restart().await;
+    let answer = g.ask("PUT", "/admin/holds?refusals_after=0", Some(json!({"holds": []}))).await;
+    assert_eq!(answer["refusals"][0]["hold_id"], "a", "there as soon as the client has the answer, also after a restart");
+}
+
+#[tokio::test]
+async fn a_held_conversation_stops_when_its_refusal_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let db = g.on_disk(dir.path()).await;
+    let own = [("session-id", "conversation")];
+    assert_eq!(g.put(hold("a", &codex("conversation"))).await, "held");
+
+    let writer = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let asked = std::time::Instant::now();
+    assert_eq!(g.turn(CODEX, &own).await.0, 429);
+    assert!((1.0..3.0).contains(&asked.elapsed().as_secs_f64()), "it waited {:?} for the blocked log", asked.elapsed());
+    assert_eq!(g.saved().await, 0);
+    writer.commit().await.unwrap();
+    until(async || g.saved().await == 1).await;
+
+    let full = "CREATE TRIGGER full BEFORE INSERT ON request_log BEGIN SELECT RAISE(ABORT, 'the disk is full'); END";
+    sqlx::query(full).execute(&db.pool).await.unwrap();
+    assert_eq!(g.turn(CODEX, &own).await.0, 429);
+    assert_eq!(g.saved().await, 1);
 }
 
 #[tokio::test]
