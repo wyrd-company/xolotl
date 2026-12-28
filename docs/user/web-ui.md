@@ -60,7 +60,7 @@ server log has the details.
 | [Policies](policies-and-keys.md#write-a-policy) | Providers and the accounts of each subscription provider, scopes (with `key_policies` under the `keys` scope), MCP access, rate limits (in total, per provider and per account) with the policy's consumption, and the model list (below). Each section folds away |
 | [Client keys](policies-and-keys.md#issue-a-client-key) | Issue with custom expiry, rotate with custom grace, enable or disable, revoke by row or client ID. Creation/rotation timestamps and all current usage counters, with limits where set. Shows the OpenBao path and retrieval instructions when deployment status is available. Never shows the key |
 | [MCP servers](mcp-gateway.md#in-the-web-ui) | Upstream servers: add, edit and remove runtime servers, set header secrets, OAuth sign-in, tools, recent tool calls |
-| [Models](#models) | The model catalog with each model's endpoints |
+| [Models](#models) | **Trust**: what each model is trusted with, what that offers agents, and the sources of scores ([Choose models for agents](choose-models.md)). **Catalog**: the model catalog with each model's endpoints |
 | Usage | The request log grouped by client, account, provider or model, sessions, the tools each key called, and a link to `telemetry.dashboard_url` |
 
 Every member of the admin group has full access.
@@ -194,6 +194,8 @@ client filter. Tool names are as the upstream sent them.
 
 ## Models
 
+**Models** opens on **Trust**, which [Choose models for agents](choose-models.md) describes. **Catalog** lists every model with its endpoints and prices.
+
 Every screen that lists models has a **Refresh models** control. It shows how
 old the catalog is, and each provider's model count or discovery error.
 
@@ -210,7 +212,7 @@ Model catalog rows show context, maximum output, input/output and cache prices p
 
 ![Models lists the catalog with provider discovery, pricing status and model endpoints](assets/models-catalog.png)
 
-On **Models**, choose **Refresh models** to refresh provider discovery and registry prices. **Provider discovery** reports each provider's model count and discovery errors. **Pricing** reports its own result: the latest completed attempt, the last good registry fetch and the age of cached prices. A successful discovery does not mean pricing succeeded. While the refresh runs, the button is disabled and the pricing summary says **Refreshing prices…**.
+On **Catalog**, choose **Refresh models** to refresh provider discovery and registry prices. **Provider discovery** reports each provider's model count and discovery errors. **Pricing** reports its own result: the latest completed attempt, the last good registry fetch and the age of cached prices. A successful discovery does not mean pricing succeeded. While the refresh runs, the button is disabled and the pricing summary says **Refreshing prices…**.
 
 When pricing fails, the summary shows the underlying reason and retains any cached prices. Correct the registry or connection problem, then choose **Refresh models** again. The same summary appears when you return after a scheduled refresh; it also works when the catalog is empty. If prices have never been fetched, the page says no cached registry prices are available. Configuration overrides still apply. The latest attempt and error are kept until the server restarts; the last good registry cache survives restarts.
 

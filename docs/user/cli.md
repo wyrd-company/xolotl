@@ -33,6 +33,7 @@ These options apply to every command except `xolotl serve` and `xolotl check-con
 | [`xolotl keys`](#xolotl-keys) | Manage downstream client keys |
 | [`xolotl policies`](#xolotl-policies) | Manage client key policies (provider/model access, names, limits) |
 | [`xolotl models`](#xolotl-models) | Show the model catalog discovered from all providers |
+| [`xolotl scores`](#xolotl-scores) | Show and manage the sources of models' published scores |
 | [`xolotl accounts`](#xolotl-accounts) | Manage subscription accounts |
 | [`xolotl auth`](#xolotl-auth) | Log in subscription accounts |
 | [`xolotl providers`](#xolotl-providers) | Manage gateway provider credentials |
@@ -201,13 +202,133 @@ xolotl policies view [CONNECTION OPTIONS] <name>
 Show the model catalog discovered from all providers
 
 ```sh
-xolotl models [CONNECTION OPTIONS] [--refresh] [--metadata]
+xolotl models [CONNECTION OPTIONS] [--refresh] [--metadata] <SUBCOMMAND>
 ```
 
 | Argument / Option | Values | Default | Environment | Description |
 |---|---|---|---|---|
 | `--refresh` | flag (boolean) | `false` | — | Re-discover before printing |
 | `--metadata` | flag (boolean) | `false` | — | Include metadata in JSON output (default JSON stays provider -> model names) |
+
+### `xolotl models trust`
+
+Show what each model is trusted with, or change it for one model
+
+```sh
+xolotl models trust [CONNECTION OPTIONS] [--effort <effort>] [--note <note>] [--match-artificial-analysis <match_artificial_analysis>] [--match-openrouter <match_openrouter>] [--outside] [model] [trust]
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `[model]` | `<model>` | none | — | `<provider>/<model>`. Without it, every model is listed |
+| `[trust]` | repeatable | none | — | Trust up to a level: `<work type>=<low\|normal\|high>`, or `<work type>=none` |
+| `--effort` | `<effort>` | none | — | The effort that the trust is for. Leave it out for a model without efforts |
+| `--note` | `<note>` | none | — | A note for whoever chooses a model. An empty one removes it |
+| `--match-artificial-analysis` | `<id>` | none | — | The model's ID on Artificial Analysis, `none` for no match, or `auto` to match by name |
+| `--match-openrouter` | `<id>` | none | — | The model's ID on OpenRouter, `none` for no match, or `auto` to match by name |
+| `--outside` | flag (boolean) | `false` | — | The model is one that xolotl doesn't route |
+
+### `xolotl models work-types`
+
+List the work types that models are trusted with, or add and remove one
+
+```sh
+xolotl models work-types [CONNECTION OPTIONS] <SUBCOMMAND>
+```
+
+#### `xolotl models work-types add`
+
+Add a work type
+
+```sh
+xolotl models work-types add [CONNECTION OPTIONS] <name>
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `<name>` | `<name>` | required | — | — |
+
+#### `xolotl models work-types remove`
+
+Remove a work type and what models are trusted with for it
+
+```sh
+xolotl models work-types remove [CONNECTION OPTIONS] <id>
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `<id>` | `<id>` | required | — | — |
+
+### `xolotl models offered`
+
+Show which models are offered for a piece of work, cheapest first
+
+```sh
+xolotl models offered [CONNECTION OPTIONS] [--apart-from <apart_from>] <work> <level>
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `<work>` | `<work>` | required | — | The work type, such as execute or review |
+| `<level>` | `<level>` | required | — | low, normal or high |
+| `--apart-from` | `<apart_from>` | none | — | Leave out one maker's models: of a provider, of a model, or by the maker's ID |
+
+## `xolotl scores`
+
+Show and manage the sources of models' published scores
+
+```sh
+xolotl scores [CONNECTION OPTIONS] <SUBCOMMAND>
+```
+
+### `xolotl scores set-key`
+
+Save a source's API key and fetch its scores. Prompts for the key, or reads it from stdin
+
+```sh
+xolotl scores set-key [CONNECTION OPTIONS] <source>
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `<source>` | `artificial-analysis`, `openrouter` | required | — | — |
+
+### `xolotl scores remove-key`
+
+Remove a source's API key and all its figures
+
+```sh
+xolotl scores remove-key [CONNECTION OPTIONS] <source>
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `<source>` | `artificial-analysis`, `openrouter` | required | — | — |
+
+### `xolotl scores fetch`
+
+Fetch a source's scores now
+
+```sh
+xolotl scores fetch [CONNECTION OPTIONS] <source>
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `<source>` | `artificial-analysis`, `openrouter` | required | — | — |
+
+### `xolotl scores fetch-for`
+
+Choose the accounts whose new models are a reason to fetch. No account turns it off
+
+```sh
+xolotl scores fetch-for [CONNECTION OPTIONS] [accounts]
+```
+
+| Argument / Option | Values | Default | Environment | Description |
+|---|---|---|---|---|
+| `[accounts]` | repeatable | none | — | — |
 
 ## `xolotl accounts`
 

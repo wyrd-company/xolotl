@@ -109,6 +109,10 @@ usage_poll_secs = 0
 
 [subscription.endpoints]
 codex_backend = "$fixture_url"
+
+[scores.endpoints]
+artificial_analysis = "$fixture_url"
+openrouter = "$fixture_url"
 TOML
 # The runtime container runs as nonroot. The containing directory stays private.
 chmod 644 "$demo_dir/config.toml"

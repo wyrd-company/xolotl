@@ -53,6 +53,14 @@ Inference, token counting, and compaction on a provider's path, `/<provider>/v1/
 | `POST` | `/codex/backend-api/codex/responses/compact` | `proxy` | `application/json`: [`JsonObject`](#jsonobject) | Codex backend Responses compaction alias — Equivalent to `POST /codex/v1/responses/compact`. | `200`: Compacted response JSON. (`application/json`: [`JsonObject`](#jsonobject)); `429`: The conversation is on hold for a budget service: `usage_limit_reached` with `resets_at` and `resets_in_seconds`, and no `Retry-After` or usage headers. Or the pool is cooling down or a policy rate limit is exceeded, with `Retry-After`, and with `x-codex-*` usage headers when the Codex pool is cooling down. (`application/json`: [`AdminError`](#adminerror)) |
 | `POST` | `/{provider}/v1/chat/completions` | `proxy` | `application/json`: [`ChatCompletionRequest`](#chatcompletionrequest) | OpenAI Chat Completions inference — Sends an OpenAI Chat Completions request to the provider, such as Vercel, Mistral, an OpenAI-compatible server or an OpenCode Go model that speaks it. | `200`: Upstream JSON or SSE response. (`application/json`: [`JsonObject`](#jsonobject), `text/event-stream`: `string`); `400`: Invalid payload. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown provider, or a model that belongs to another provider. (`application/json`: [`AdminError`](#adminerror)); `429`: The conversation is on hold for a budget service: `usage_limit_reached` with `resets_at` and `resets_in_seconds`, and no `Retry-After` or usage headers. Or the pool is cooling down or a policy rate limit is exceeded, with `Retry-After`. (`application/json`: [`AdminError`](#adminerror)) |
 
+## Model Choice
+
+Which models can do a piece of work, by what an owner trusts them with and what they cost.
+
+| Method | Path | Scope | Request | Summary | Responses |
+|---|---|---|---|---|---|
+| `GET` | `/models` | `proxy or egress` | — | Find the models that can do a piece of work — Lists the efforts of models that the owner trusts with a work type at a level, cheapest first, with those that can't be reached now. Without `work` and `level`, it lists every model the key may see, trusted or not. A key sees the models its policy allows. With the `egress` scope it also sees the models that xolotl does not route and that the policy's model rules allow. Asking never fetches scores. | `200`: The models, and who published their figures. (`application/json`: [`ModelAnswer`](#modelanswer)); `400`: Unknown work type, level, maker or parameter. The message lists the known ones. (`application/json`: [`AdminError`](#adminerror)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Key lacks both the proxy and the egress scope. (`application/json`: [`AdminError`](#adminerror)) |
+
 ## Provider Paths
 
 Each provider's own path, `/<provider>/...`, authenticated with a `proxy`-scoped client key. Requests reach that provider and no other, in the format the client sent.
@@ -103,6 +111,12 @@ Administration endpoints for policies, client keys, accounts, providers, catalog
 | `GET` | `/admin/catalog/status` | `admin` | — | Get provider model discovery status — Returns the last discovery timestamp, model counts, and per-provider discovery errors. | `200`: Discovery status JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
 | `GET` | `/admin/catalog/pricing` | `admin` | — | Get model pricing registry status — Returns the last successful pricing registry fetch timestamp, age, and latest refresh attempt error if any. | `200`: Pricing refresh status JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
 | `POST` | `/admin/catalog/refresh` | `admin` | — | Refresh model catalog and pricing registry — Re-discovers models from providers (optionally filtered by `?providers=a,b`) and refreshes the pricing metadata registry. | `200`: Refresh result JSON. (`application/json`: [`JsonObject`](#jsonobject)) |
+| `GET` | `/admin/trust` | `admin` | — | Read what models are trusted with — Returns the stored document and its version, every model with its efforts and figures, and the state of the sources of scores. | `200`: Everything the Trust page shows. (`application/json`: [`TrustView`](#trustview)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Credentials lack the admin scope. (`application/json`: [`AdminError`](#adminerror)) |
+| `PUT` | `/admin/trust` | `admin` | `application/json`: [`TrustSave`](#trustsave) | Save what models are trusted with — Replaces the stored document. `version` is the one that was read, so that a save undoes nobody else's. | `200`: The document as saved, as `GET` returns it. (`application/json`: [`TrustView`](#trustview)); `400`: Unknown work type, level, account or provider, or a malformed document. Nothing changed. (`application/json`: [`AdminError`](#adminerror)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Credentials lack the admin scope. (`application/json`: [`AdminError`](#adminerror)); `409`: Someone else has saved since that version. Nothing changed. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/admin/trust/preview` | `admin` | `application/json`: [`TrustPreviewRequest`](#trustpreviewrequest) | Preview what a document would offer — Returns the models that each work type and level would be offered with a document that is not saved, beside what is offered now. | `200`: The offers, by the rules that answer `GET /models`. (`application/json`: [`TrustPreview`](#trustpreview)); `400`: The document could not be saved like this, or the maker is not known. (`application/json`: [`AdminError`](#adminerror)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Credentials lack the admin scope. (`application/json`: [`AdminError`](#adminerror)) |
+| `PUT` | `/admin/scores/{source}/key` | `admin` | `application/json`: [`ScoreKey`](#scorekey) | Save a source's API key — Stores the key in OpenBao and begins to fetch. With no requests left, nothing is sent, `fetching` is `false`, and xolotl fetches by itself once the limit has reset. | `200`: The source. (`application/json`: [`ScoreSource`](#scoresource)); `400`: Not a key. (`application/json`: [`AdminError`](#adminerror)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Credentials lack the admin scope. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown source. (`application/json`: [`AdminError`](#adminerror)) |
+| `DELETE` | `/admin/scores/{source}/key` | `admin` | — | Remove a source's API key and its figures — Removes the key, and every score and match that came from the source. | `200`: The source, without a key. (`application/json`: [`ScoreSource`](#scoresource)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Credentials lack the admin scope. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown source. (`application/json`: [`AdminError`](#adminerror)) |
+| `POST` | `/admin/scores/{source}/fetch` | `admin` | — | Fetch a source's scores now — Answers when the fetch has ended. One that failed has its reason in `error`, and the copy from before stays. | `200`: The source. (`application/json`: [`ScoreSource`](#scoresource)); `401`: Missing or invalid credentials. (`application/json`: [`AdminError`](#adminerror)); `403`: Credentials lack the admin scope. (`application/json`: [`AdminError`](#adminerror)); `404`: Unknown source. (`application/json`: [`AdminError`](#adminerror)); `409`: No key is set, the source refused the key, or a fetch is running. (`application/json`: [`AdminError`](#adminerror)); `429`: No requests are left. `Retry-After` gives the seconds until the limit resets. (`application/json`: [`AdminError`](#adminerror)) |
 | `GET` | `/admin/keys` | `admin or keys` | — | List client keys — Lists client keys with state, timestamps, OpenBao paths, and rate-limit consumption. A `keys`-scoped caller sees only keys under its `key_policies`. | `200`: JSON array of client key records (never includes secret values). (`application/json`: array of [`ClientKeyRecord`](#clientkeyrecord)) |
 | `POST` | `/admin/keys` | `admin or keys` | `application/json`: [`IssueKeyRequest`](#issuekeyrequest) | Issue a client key — Idempotently issues a client key into OpenBao at `keys/<policy>/<name>` without returning the secret. Returns 201 `created` for a new key or 200 `exists` for an existing live key. | `201`: Key created (`status: "created"`, includes `vault_path`). (`application/json`: [`IssueKeyResponse`](#issuekeyresponse)); `200`: Live key already exists (`status: "exists"`, no changes made). (`application/json`: [`IssueKeyResponse`](#issuekeyresponse)); `400`: Invalid key name, missing policy, or invalid `ttl_secs`. (`application/json`: [`AdminError`](#adminerror)); `403`: Caller is not allowed to issue keys for this policy. (`application/json`: [`AdminError`](#adminerror)); `409`: Concurrent modification conflict; retry safely. (`application/json`: [`AdminError`](#adminerror)); `500`: OpenBao write failed. (`application/json`: [`AdminError`](#adminerror)) |
 | `DELETE` | `/admin/keys/{policy}/{name}` | `admin or keys` | — | Revoke a client key — Idempotently revokes a client key and destroys all prior OpenBao versions (`status` is `revoked`, `already_revoked`, or `absent`). | `200`: Revocation result (`status` is `revoked`, `already_revoked`, or `absent`). (`application/json`: [`RevokeKeyResponse`](#revokekeyresponse)); `403`: Caller is not allowed to revoke keys for this policy. (`application/json`: [`AdminError`](#adminerror)); `500`: OpenBao error; retry to ensure versions are destroyed. (`application/json`: [`AdminError`](#adminerror)) |
@@ -570,4 +584,159 @@ OpenAI Chat Completions request body.
 | `unloaded_policies` | `array` | no | — |
 | `unsaved_credentials` | `integer` | no | — |
 | `dashboard_url` | `string \| null` | no | — |
+
+### `ModelEntry`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `provider` | `string` | yes | The provider that serves the model. |
+| `model` | `string` | yes | The provider's own name for the model. |
+| `name` | `string` | yes | What the client sends as the model on the provider's path. It differs from `model` when the key's policy renames models. |
+| `effort` | `string \| null` | yes | The effort this entry is for. `null` for a model without efforts. |
+| `maker` | `string \| null` | yes | ID of who made the model, such as `anthropic`. `null` when it is not known. |
+| `trust` | `object` | yes | The highest level the owner trusts this effort with, for each work type. It includes the levels below. |
+| `note` | `string \| null` | yes | What the owner says about the model. |
+| `input_cost_per_token` | `number \| null` | yes | List price in US dollars. |
+| `output_cost_per_token` | `number \| null` | yes | List price in US dollars. |
+| `cost_per_task` | `number \| null` | yes | What a task of the Intelligence Index costs on average at list prices, in US dollars. From Artificial Analysis. |
+| `scores` | `any` | yes | Scores of this effort, from Artificial Analysis. `null` without a match or a copy. |
+| `tokens_per_second` | `number \| null` | yes | Output speed. From Artificial Analysis. |
+| `best_effort` | `any` | yes | Scores of the model at its best effort, whatever the effort of this entry is. From OpenRouter. |
+| `reachable` | `boolean \| null` | yes | Whether the model can be used now. `null` for a model that xolotl does not route. |
+| `reachable_at` | `integer \| null` | yes | When it can be reached again, as Unix seconds, when that is known. |
+
+### `ModelScores`
+
+Index scores. `null` is not measured.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `intelligence_index` | `number \| null` | no | — |
+| `engineering_index` | `number \| null` | no | — |
+| `strategy_and_ops_index` | `number \| null` | no | — |
+| `finance_and_accounting_index` | `number \| null` | no | — |
+| `economics_index` | `number \| null` | no | — |
+| `healthcare_and_medical_index` | `number \| null` | no | — |
+| `legal_index` | `number \| null` | no | — |
+
+### `BestEffortScores`
+
+Index scores and Design Arena ratings of a model at its best effort. `null` is not measured.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `intelligence_index` | `number \| null` | no | — |
+| `engineering_index` | `number \| null` | no | — |
+| `strategy_and_ops_index` | `number \| null` | no | — |
+| `finance_and_accounting_index` | `number \| null` | no | — |
+| `economics_index` | `number \| null` | no | — |
+| `healthcare_and_medical_index` | `number \| null` | no | — |
+| `legal_index` | `number \| null` | no | — |
+| `coding_agent_index` | `number \| null` | no | — |
+| `cyber_index` | `number \| null` | no | — |
+| `decision_index` | `number \| null` | no | — |
+| `multilingual_index` | `number \| null` | no | — |
+| `openness_index` | `number \| null` | no | — |
+| `design_arena` | `object` | no | Elo rating by category. |
+
+### `WorkType`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Lower case words with hyphens. |
+| `name` | `string` | yes | — |
+
+### `ScoreAttribution`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | — |
+| `url` | `string` | yes | — |
+| `index_version` | `number \| null` | yes | Version of the Intelligence Index that every score here belongs to. |
+| `fetched_at` | `integer` | yes | Age of the figures, as Unix seconds. |
+
+### `ModelAnswer`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `models` | `array` | yes | ModelEntry objects, cheapest first. Those without a known cost for each task follow by list price. |
+| `work_types` | `array` | yes | The work types that can be asked for. |
+| `sources` | `object` | yes | Who published the figures. `null` for a source without a copy. |
+
+### `TrustEntry`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `note` | `string` | no | — |
+| `match` | `object` | no | Which model this is at a source, when matching by name is not right. `false` is no match. |
+| `outside` | `boolean` | no | The model is one that xolotl does not route. |
+| `efforts` | `object` | no | Effort -> work type -> highest level. A model without efforts has the one key `default`. |
+
+### `TrustDocument`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `work_types` | `array` | no | The WorkType objects an owner added. `execute` and `review` always exist and are not listed here. |
+| `fetch_for` | `array` | no | IDs of the accounts whose new models are a reason to fetch scores. |
+| `models` | `object` | no | `<provider>/<model>` -> TrustEntry. |
+
+### `TrustSave`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `version` | `integer` | yes | The version that was read. 0 when nothing is stored. |
+| `document` | [`TrustDocument`](#trustdocument) | yes | — |
+
+### `TrustView`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `version` | `integer` | yes | — |
+| `document` | [`TrustDocument`](#trustdocument) | yes | — |
+| `configured` | `object` | yes | What the configuration sets. It takes the place of what is stored. |
+| `work_types` | `array` | yes | Every WorkType, with the configuration's. |
+| `fetch_for` | `array` | yes | The accounts in effect. |
+| `models` | `array` | yes | A ModelEntry for each effort of every model, by name. |
+| `matches` | `object` | yes | `<provider>/<model>` -> what the model is at each source, and whether an owner chose it. |
+| `accounts` | `array` | yes | The accounts that `fetch_for` can name, with their provider and label. |
+| `sources` | `object` | yes | — |
+| `choices` | `object` | yes | The models of each source that a match can name. |
+
+### `TrustPreviewRequest`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `document` | [`TrustDocument`](#trustdocument) | yes | — |
+| `apart_from` | `string \| null` | no | Leaves out one maker's models, as in `GET /models`. |
+
+### `TrustPreview`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `draft` | [`JsonObject`](#jsonobject) | yes | Work type -> level -> the ModelEntry objects offered with this document. |
+| `saved` | [`JsonObject`](#jsonobject) | yes | The same for the document that is saved. |
+| `models` | `array` | yes | Every ModelEntry with this document and its matches. |
+| `matches` | `object` | yes | As in TrustView. |
+
+### `ScoreKey`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `api_key` | `string` | yes | — |
+
+### `ScoreSource`
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | — |
+| `url` | `string` | yes | — |
+| `key` | `boolean` | yes | Whether a key is set. It is never served. |
+| `index_version` | `number \| null` | yes | — |
+| `fetched_at` | `integer \| null` | yes | Age of the copy, as Unix seconds. |
+| `attempted_at` | `integer \| null` | yes | The last fetch, whether or not it succeeded. |
+| `error` | `string \| null` | yes | Why the last fetch failed. The copy from before is kept. |
+| `requests_left` | `integer \| null` | yes | As the source's last response gave it. |
+| `resets_at` | `integer \| null` | yes | — |
+| `reason` | `string \| null` | yes | The new model that the last fetch was for. |
+| `fetching` | `boolean` | yes | — |
 

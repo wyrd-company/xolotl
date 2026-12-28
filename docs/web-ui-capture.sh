@@ -126,5 +126,32 @@ capture usage-sessions
 
 browser set viewport 1440 900
 page /models 'qwen3-coder'
+browser find label Key fill demo-scores-only --exact
+click button 'Save key'
+browser wait --text 'Index 1.5'
+browser find label Key fill demo-scores-only --exact
+click button 'Save key'
+unfold() {
+  browser find role button click --name "$1 codex"
+}
+rate() { # model and effort, work type, level
+  browser eval "document.querySelector('[role=radiogroup][aria-label=\"$2, up to: $1\"] input[aria-label=$3]').click()" >/dev/null
+}
+unfold example-large
+unfold example-swift
+browser wait --text 'Design Arena'
+rate 'example-swift low' Execute low
+rate 'example-swift high' Execute normal
+rate 'example-swift high' Review normal
+rate 'example-large high' Execute high
+rate 'example-large high' Review high
+click button Save
+browser wait --text 'Saved'
+browser wait '[data-sonner-toast]' --state detached
+browser set viewport 1440 1130
+capture model-trust main
+
+browser set viewport 1440 900
+page /models/catalog 'qwen3-coder'
 browser wait --text 'Pricing refresh succeeded'
 capture models-catalog main

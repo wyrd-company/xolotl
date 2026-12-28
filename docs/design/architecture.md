@@ -30,17 +30,17 @@ Every upstream credential is an account of one kind ([Accounts and account kinds
 
 | Store | Holds | Why |
 |---|---|---|
-| OpenBao, KV v2 under `secret/xolotl/` | admin token, telemetry headers, provider keys, account credentials, MCP servers added at runtime and their secrets, policies, client key records | Secrets stay off disk and out of env vars. Writes that can race use check-and-set. |
+| OpenBao, KV v2 under `secret/xolotl/` | admin token, telemetry headers, provider keys, account credentials, MCP servers added at runtime and their secrets, policies, client key records, [what models are trusted with](model-trust.md#trust), the keys of the sources of scores | Secrets stay off disk and out of env vars. Writes that can race use check-and-set. |
 | ClickHouse (`export.clickhouse`, optional) | a row for each request of a client key to an account, of any kind: request log fields, the account kind, request and response bodies, the assembled output | Analysis of conversations. Off by default; see [Exchange export](export.md). |
 | NATS JetStream (`export.nats`, optional) | the same rows, one message each or in parts, until ClickHouse loads them and the stream's age limit removes them | Rows survive ClickHouse maintenance, and other readers can consume them. Off by default; see [Exchange export](export.md). |
 | Export spool (`export.spool_dir`, with an export) | each exchange, whole, from its first byte until every destination has stored it | The export's acceptance boundary: nothing passes xolotl that is not on disk. See [Exchange export](export.md#the-spool). |
-| SQLite (`database.path`) | accounts index, cooldowns, usage snapshots, request log and MCP call log, sessions, tool counts and quota-window history (pruned after `retention_days`, default 90). An older quota reading can carry forward into retained intervals. | Cheap, frequently changing state. Holds no secrets and is rebuilt from OpenBao if lost. Rate limit counters and the end of each conversation's last request are rebuilt from the request log at startup. |
+| SQLite (`database.path`) | accounts index, cooldowns, usage snapshots, request log and MCP call log, sessions, tool counts and quota-window history (pruned after `retention_days`, default 90), and the last good [scores of models](model-trust.md#scores). An older quota reading can carry forward into retained intervals. | Cheap, frequently changing state. Holds no secrets and is rebuilt from OpenBao if lost. Rate limit counters and the end of each conversation's last request are rebuilt from the request log at startup. |
 
 `src/vault.rs` is the OpenBao client: AppRole login, re-login on 403, KV v2 get/put/list/delete, versioned reads, check-and-set writes and version destroy. It implements the `SecretStore` trait (`src/secrets.rs`); tests use the in-memory `MemoryStore`.
 
 ## Request path
 
-One router on one listener (`server.listen`) serves every route: the provider paths, `/mcp`, `/v0/management`, `/admin` and the web UI. Access is split by key scope, not by port.
+One router on one listener (`server.listen`) serves every route: the provider paths, `/models`, `/mcp`, `/v0/management`, `/admin` and the web UI. Access is split by key scope, not by port.
 
 1. `authorize` takes the key from `Authorization` (Bearer or bare), `x-api-key` or `x-management-key`, and resolves it to a principal: client id plus policy. The bootstrap admin token resolves to an unrestricted policy. Without a key, an `/admin` route also accepts a web UI session.
 2. The route checks the scope it needs (`proxy`, `mcp`, `management`, `keys`, `budget` or `admin`).
@@ -53,8 +53,8 @@ Started by `server::spawn_background`:
 
 | Every | Task |
 |---|---|
-| 60 s | Reload client keys, policies, provider accounts and MCP servers from OpenBao; sync accounts (picks up added and removed accounts; keeps the in-memory credentials of accounts it already holds); drop idle rate limit counters, ended holds and conversations quiet for a day |
-| `catalog.refresh_secs` (600 s) | Re-discover models from every provider |
+| 60 s | Reload client keys, policies, provider accounts, MCP servers, the trust document and the keys of the sources of scores from OpenBao; sync accounts (picks up added and removed accounts; keeps the in-memory credentials of accounts it already holds); drop idle rate limit counters, ended holds and conversations quiet for a day |
+| `catalog.refresh_secs` (600 s) | Re-discover models from every provider. Then ask the accounts chosen for it for their own lists, and fetch scores when [they are due](model-trust.md#scores) |
 | `mcp.tools_refresh_secs` (300 s) | Re-read upstream MCP tool lists (only when MCP servers are configured) |
 | 15 s | Retry OpenBao writes of refreshed OAuth credentials that failed: subscription accounts ([details](subscriptions.md#when-the-vault-write-fails)) and MCP server logins |
 | `subscription.usage_poll_secs` (300 s) | Poll each enabled account's usage; this also keeps OAuth tokens fresh |
@@ -82,6 +82,8 @@ On graceful shutdown the server makes one last attempt to save unsaved credentia
 | `src/limits.rs` | Rate limits on policies and the consumption counters |
 | `src/context/` | Session identity, context accounting, the context lock and tool counts ([Sessions and context](sessions.md)) |
 | `src/catalog.rs` | Model catalog and the wire formats models speak |
+| `src/trust.rs`, `src/server/trust.rs` | What models are trusted with, and `GET /models` ([Model trust](model-trust.md)) |
+| `src/scores/` | Published scores of models: sources, copies, when to fetch, matching |
 | `src/keys.rs` | Client keys and policy storage |
 | `src/subscription/` | Account pools: `mod.rs` (selection, failover, refresh), `codex.rs`, `claude.rs`, `opencode_go.rs`, `oauth.rs` (PKCE, token errors) |
 | `src/accounts.rs` | Account kinds: placement and add methods ([Accounts and account kinds](accounts.md)) |

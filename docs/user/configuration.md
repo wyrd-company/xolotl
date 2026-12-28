@@ -267,6 +267,7 @@ Model discovery, pricing metadata registry, wire-format overrides, and static mo
 | `refresh_secs` | `integer` | `600` | — | Interval in seconds between background catalog and metadata refreshes. |
 | `static_models` | `object` | `{}` | — | Additional static model names per provider merged with discovered models. |
 | `wires` | `object` | `{}` | — | Wire formats keyed by provider or provider/model, as the model lists report them (cannot override claude subscription accounts). |
+| `work_types` | `object` | `{}` | — | Work types beside execute and review that models can be trusted with: ID -> name. |
 
 ### Model metadata
 
@@ -284,6 +285,35 @@ Per-model overrides live under `[catalog.metadata."<provider>/<model>"]`.
 | `output_cost_per_token` | `number` (optional) | none | — | USD list price per output token. |
 | `reasoning_levels` | `array` (optional) | none | — | Supported reasoning effort levels advertised in the Codex catalog. |
 | `tools` | `boolean` (optional) | none | — | Whether Codex catalog synthesis advertises shell tool support. |
+
+### Model trust
+
+What a model is trusted with lives under `[catalog.trust."<provider>/<model>"]`, and replaces what is set in the web UI for that model. See [Choose models for agents](choose-models.md).
+
+| Field | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `efforts` | `object` | `{}` | — | Effort -> work type -> the highest level it is trusted with. Use default for a model without efforts. |
+| `match` | `object` | `{}` | — | The model's identity at a source of scores, where matching by name is wrong; false for no match. |
+| `note` | `string` | `""` | — | A note for whoever chooses a model. |
+| `outside` | `boolean` | `false` | — | Whether the model is one that xolotl does not route. |
+
+## `[scores]`
+
+Published scores of models: when they are fetched. Their API keys are set in the web UI or with xolotl scores set-key.
+
+| Field | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `fetch_days` | `integer` | `7` | — | Age in days at which scores are fetched again (0 turns this off). |
+| `fetch_for` | `array` (optional) | none | — | Accounts whose new models are a reason to fetch: subscription account IDs and provider account names. Replaces the choice made in the web UI. |
+
+### `[scores.endpoints]`
+
+Base URLs of the sources; override only for testing or if a source moves.
+
+| Field | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `artificial_analysis` | `string` | `"https://artificialanalysis.ai"` | — | Artificial Analysis base URL. |
+| `openrouter` | `string` | `"https://openrouter.ai"` | — | OpenRouter base URL. |
 
 ## `[mcp]`
 
@@ -342,10 +372,12 @@ All secret paths live under `<vault.mount>/<vault.prefix>/` (default `secret/xol
 | `nats` | user and password, or creds (.creds file contents), for [export.nats] | Operator |
 | `providers/<name>` | api_key of a config-file provider or runtime provider account definition and key | xolotl providers set-key, xolotl accounts add-provider, web UI |
 | `accounts/<provider>/<id>` | OAuth tokens or API key of a subscription pool account | Xolotl on login, import, add-key, and refresh |
+| `trust` | What an owner trusts each model with, added work types, and the accounts to fetch scores for | xolotl models trust, xolotl scores fetch-for, web UI |
+| `scores/<source>` | api_key of a source of models' scores: artificial-analysis or openrouter | xolotl scores set-key, web UI |
 | `policies/<policy>` | Client key policy definition | xolotl policies put, web UI |
 | `keys/<policy>/<client>` | Client key record including api_key | xolotl keys issue, rotate, revoke, web UI |
 | `mcp-servers/<server>` | Upstream MCP server definition added at runtime | xolotl mcp put, web UI |
 | `mcp/<server>` | Values for {field} header placeholders and optional pre-registered OAuth client_secret | xolotl mcp set-secret, web UI |
 | `mcp/<server>/oauth` | Upstream MCP server OAuth registration and tokens | Xolotl on MCP OAuth login and refresh |
 
-Xolotl reloads policies, client keys, accounts, and MCP servers from OpenBao every 60 seconds, or immediately on `xolotl reload`.
+Xolotl reloads policies, client keys, accounts, MCP servers, what models are trusted with, and the keys of the sources of scores from OpenBao every 60 seconds, or immediately on `xolotl reload`.

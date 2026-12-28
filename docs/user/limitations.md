@@ -22,4 +22,5 @@ Smaller points, not tracked separately:
 - **Rate limits count requests and tokens, not spend.** There is no price list, so provider accounts can't be capped in money. Rate limit counters are per instance. See [Rate limits](policies-and-keys.md#rate-limits).
 - **Hard-coded OpenCode Go wire formats.** Which models speak Messages or Responses is a fixed list taken from OpenCode Go's documentation. New models are listed under Chat until the list or `[catalog.wires]` is updated. Requests are not affected.
 
+- **Scores of models are fetched by each instance.** Two instances with one key take twice the requests of the source's limit.
 - **Model prices.** API-equivalent costs are list-price estimates, not subscription spend. They exclude requests with missing prices or usage. Tiered pricing, regional rates, discounts and other billing rules are not applied.

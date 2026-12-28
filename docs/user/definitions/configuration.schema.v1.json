@@ -55,6 +55,8 @@
     { "path": "nats", "contents": "user and password, or creds (.creds file contents), for [export.nats]", "written_by": "Operator" },
     { "path": "providers/<name>", "contents": "api_key of a config-file provider or runtime provider account definition and key", "written_by": "xolotl providers set-key, xolotl accounts add-provider, web UI" },
     { "path": "accounts/<provider>/<id>", "contents": "OAuth tokens or API key of a subscription pool account", "written_by": "Xolotl on login, import, add-key, and refresh" },
+    { "path": "trust", "contents": "What an owner trusts each model with, added work types, and the accounts to fetch scores for", "written_by": "xolotl models trust, xolotl scores fetch-for, web UI" },
+    { "path": "scores/<source>", "contents": "api_key of a source of models' scores: artificial-analysis or openrouter", "written_by": "xolotl scores set-key, web UI" },
     { "path": "policies/<policy>", "contents": "Client key policy definition", "written_by": "xolotl policies put, web UI" },
     { "path": "keys/<policy>/<client>", "contents": "Client key record including api_key", "written_by": "xolotl keys issue, rotate, revoke, web UI" },
     { "path": "mcp-servers/<server>", "contents": "Upstream MCP server definition added at runtime", "written_by": "xolotl mcp put, web UI" },
@@ -518,6 +520,72 @@
             "items": { "type": "string", "enum": ["messages", "responses", "chat"] }
           },
           "description": "Wire formats keyed by provider or provider/model, as the model lists report them (cannot override claude subscription accounts)."
+        },
+        "work_types": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": { "type": "string" },
+          "description": "Work types beside execute and review that models can be trusted with: ID -> name."
+        },
+        "trust": {
+          "type": "object",
+          "default": {},
+          "description": "What each model is trusted with, keyed by provider/model. An entry replaces what is stored for the model.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "note": { "type": "string", "default": "", "description": "A note for whoever chooses a model." },
+              "match": {
+                "type": "object",
+                "additionalProperties": false,
+                "default": {},
+                "description": "The model's identity at a source of scores, where matching by name is wrong; false for no match.",
+                "properties": {
+                  "artificial_analysis": { "type": ["string", "boolean"], "description": "ID of an entry on Artificial Analysis, or the model's slug." },
+                  "openrouter": { "type": ["string", "boolean"], "description": "The model's model_permaslug on OpenRouter." }
+                }
+              },
+              "outside": { "type": "boolean", "default": false, "description": "Whether the model is one that xolotl does not route." },
+              "efforts": {
+                "type": "object",
+                "default": {},
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string", "enum": ["low", "normal", "high"] }
+                },
+                "description": "Effort -> work type -> the highest level it is trusted with. Use default for a model without efforts."
+              }
+            }
+          }
+        }
+      }
+    },
+    "scores": {
+      "type": "object",
+      "description": "Published scores of models: when they are fetched. Their API keys are set in the web UI or with xolotl scores set-key.",
+      "additionalProperties": false,
+      "properties": {
+        "fetch_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 7,
+          "description": "Age in days at which scores are fetched again (0 turns this off)."
+        },
+        "fetch_for": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "default": null,
+          "description": "Accounts whose new models are a reason to fetch: subscription account IDs and provider account names. Replaces the choice made in the web UI."
+        },
+        "endpoints": {
+          "type": "object",
+          "description": "Base URLs of the sources; override only for testing or if a source moves.",
+          "additionalProperties": false,
+          "properties": {
+            "artificial_analysis": { "type": "string", "default": "https://artificialanalysis.ai", "description": "Artificial Analysis base URL." },
+            "openrouter": { "type": "string", "default": "https://openrouter.ai", "description": "OpenRouter base URL." }
+          }
         }
       }
     },

@@ -147,6 +147,21 @@ grok_client_version = "1.0.52"     # xAI rejects old Grok CLI versions with 426
 # vercel=chat+responses+messages, others=chat.
 # llamacpp = ["chat", "messages"]
 
+# What each model is trusted with, for GET /models. An entry here replaces the
+# one set in the web UI.
+# [catalog.work_types]
+# ui-design = "UI design"
+# [catalog.trust."codex/gpt-6-codex"]
+# note = "Follows instructions closely."
+# [catalog.trust."codex/gpt-6-codex".efforts]
+# high = { execute = "normal", review = "normal" }
+
+# Published scores of models. The sources' keys are set in the web UI, or with
+# `xolotl scores set-key`.
+[scores]
+fetch_days = 7                  # 0 turns the weekly fetch off
+# fetch_for = ["claude-1a2b3c4d5e"]   # also fetch when these accounts list a new model
+
 # MCP gateway: upstream MCP servers (Streamable HTTP), exposed to clients at
 # /mcp as one code-mode MCP server (`search` + `execute`). Keys need the `mcp`
 # scope and `mcp_servers` in their policy.

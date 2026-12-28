@@ -58,6 +58,7 @@ from run to run.
 | `mcp-header-secret.png` | Upstream MCP server with a configured header secret and tool list |
 | `mcp-tool-calls.png` | Tool calls grouped by tool over 36 hours |
 | `usage-sessions.png` | Requests grouped by client, with a recorded session and tool call |
+| `model-trust.png` | What two models are trusted with, and what that offers, with made-up scores |
 | `models-catalog.png` | Model catalog with provider discovery and sample pricing |
 
 For a repeat capture, set `XOLOTL_DEMO_IMAGE` to a prebuilt local tag from this

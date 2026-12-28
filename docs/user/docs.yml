@@ -30,6 +30,7 @@ assets:
   - assets/client-key-rotate.png
   - assets/mcp-header-secret.png
   - assets/mcp-tool-calls.png
+  - assets/model-trust.png
   - assets/models-catalog.png
   - definitions/configuration.schema.v1.json
   - definitions/http-api.openapi.yml
@@ -87,6 +88,7 @@ products:
               - web-ui
               - accounts
               - policies-and-keys
+              - choose-models
               - clients
               - mcp-gateway
               - forward-proxy

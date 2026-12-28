@@ -95,6 +95,48 @@ async function mcp(req, res) {
   }
 }
 
+// Published scores of models that don't exist, in the form of each source. Every figure is made up.
+const scored = [
+  ["Example Large", "example-large", "Example Labs", [["Low", 61, 0.9], ["Medium", 70, 1.6], ["High", 78, 2.4], ["Max", 81, 4.8]]],
+  ["Example Swift", "example-swift", "Example Labs", [["Low", 44, 0.11], ["Medium", 52, 0.24], ["High", 57, 0.46]]],
+  ["Gemma 4 12B", "gemma-4-12b", "Google", [[null, 33, 0.06]]],
+  ["Qwen3 Coder", "qwen3-coder", "Alibaba", [[null, 47, 0.19]]],
+];
+
+function modelScores(res, key) {
+  if (key !== "demo-scores-only") return json(res, { error: "invalid key" }, 401);
+  const data = scored.flatMap(([title, slug, maker, efforts]) =>
+    efforts.map(([effort, index, cost], i) => ({
+      id: `${slug}-${i}`,
+      name: effort ? `${title} (${effort})` : title,
+      slug: effort && i < efforts.length - 1 ? `${slug}-${effort.toLowerCase()}` : slug,
+      model_creator: { id: maker, name: maker },
+      evaluations: {
+        artificial_analysis_intelligence_index: index,
+        artificial_analysis_engineering_index: index - 4,
+        artificial_analysis_economics_index: index + 2,
+      },
+      artificial_analysis_intelligence_index_cost: { total_cost: cost * 100, cost_per_task: { total_cost: cost } },
+      performance_v3: { mean_output_tokens_per_second: 140 - index },
+    })),
+  );
+  res.setHeader("X-RateLimit-Remaining", "99");
+  res.setHeader("X-RateLimit-Reset", String(Math.floor(Date.now() / 1000) + 86_400));
+  json(res, { tier: "free", intelligence_index_version: 1.5, pagination: { page: 1, page_size: 200, total_pages: 1, has_more: false }, data });
+}
+
+function benchmarks(res, authorization) {
+  if (authorization !== "Bearer demo-scores-only") return json(res, { error: "invalid key" }, 401);
+  const data = scored.flatMap(([display_name, slug], i) => {
+    const model = { model_permaslug: `example/${slug}-20260101`, display_name };
+    return [
+      { ...model, source: "artificial-analysis", coding_agent_index: 68 - i * 9 },
+      { ...model, source: "design-arena", arena: "models", category: "codecategories", elo: 1350 - i * 60 },
+    ];
+  });
+  json(res, { data, meta: { version: "v1" } });
+}
+
 async function route(req, res) {
   const { pathname, searchParams } = new URL(req.url, issuer);
   switch (pathname) {
@@ -128,7 +170,16 @@ async function route(req, res) {
       });
     }
     case "/codex/models":
-      return json(res, { models: [{ slug: "gpt-5.4" }] });
+      return json(res, {
+        models: [
+          { slug: "example-large", supported_reasoning_levels: ["low", "medium", "high", "max"].map((effort) => ({ effort })) },
+          { slug: "example-swift", supported_reasoning_levels: ["low", "medium", "high"].map((effort) => ({ effort })) },
+        ],
+      });
+    case "/api/v2/language/models/free":
+      return modelScores(res, req.headers["x-api-key"]);
+    case "/api/v1/benchmarks":
+      return benchmarks(res, req.headers.authorization);
     case "/mcp":
       return mcp(req, res);
     default:

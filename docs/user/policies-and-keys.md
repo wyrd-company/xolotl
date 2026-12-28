@@ -91,9 +91,9 @@ A model's switch in the editor writes `models`.
 
 | Scope | Allows |
 |---|---|
-| `proxy` | The [provider paths](routing-and-sessions.md#one-path-per-provider) (`/<provider>/...`) |
+| `proxy` | The [provider paths](routing-and-sessions.md#one-path-per-provider) (`/<provider>/...`), and [which models can do a piece of work](choose-models.md#3-let-agents-ask) |
 | `mcp` | The MCP gateway at `/mcp` |
-| `egress` | HTTPS CONNECT on the [forward proxy](forward-proxy.md) |
+| `egress` | HTTPS CONNECT on the [forward proxy](forward-proxy.md), and the models that xolotl doesn't route in the answer to [which models can do a piece of work](choose-models.md#3-let-agents-ask) |
 | `management` | The T3 Code hubs endpoints (`/v0/management/...`) |
 | `budget` | Read usage intervals, account windows and held resets, ask whose key a SHA-256 is, and hold conversations. See [Connect a budget service](budget-service.md) |
 | `keys` | Issue, revoke, disable and list client keys under the policies in `key_policies` |

@@ -794,11 +794,336 @@ components:
           type: integer
         dashboard_url:
           type: [string, 'null']
+    ModelEntry:
+      type: object
+      required: [provider, model, name, effort, maker, trust, note, input_cost_per_token, output_cost_per_token, cost_per_task, scores, tokens_per_second, best_effort, reachable, reachable_at]
+      properties:
+        provider:
+          type: string
+          description: The provider that serves the model.
+        model:
+          type: string
+          description: The provider's own name for the model.
+        name:
+          type: string
+          description: What the client sends as the model on the provider's path. It differs from `model` when the key's policy renames models.
+        effort:
+          type: [string, 'null']
+          description: The effort this entry is for. `null` for a model without efforts.
+        maker:
+          type: [string, 'null']
+          description: ID of who made the model, such as `anthropic`. `null` when it is not known.
+        trust:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [low, normal, high]
+          description: The highest level the owner trusts this effort with, for each work type. It includes the levels below.
+        note:
+          type: [string, 'null']
+          description: What the owner says about the model.
+        input_cost_per_token:
+          type: [number, 'null']
+          description: List price in US dollars.
+        output_cost_per_token:
+          type: [number, 'null']
+          description: List price in US dollars.
+        cost_per_task:
+          type: [number, 'null']
+          description: What a task of the Intelligence Index costs on average at list prices, in US dollars. From Artificial Analysis.
+        scores:
+          description: Scores of this effort, from Artificial Analysis. `null` without a match or a copy.
+          oneOf:
+            - $ref: '#/components/schemas/ModelScores'
+            - type: 'null'
+        tokens_per_second:
+          type: [number, 'null']
+          description: Output speed. From Artificial Analysis.
+        best_effort:
+          description: Scores of the model at its best effort, whatever the effort of this entry is. From OpenRouter.
+          oneOf:
+            - $ref: '#/components/schemas/BestEffortScores'
+            - type: 'null'
+        reachable:
+          type: [boolean, 'null']
+          description: Whether the model can be used now. `null` for a model that xolotl does not route.
+        reachable_at:
+          type: [integer, 'null']
+          description: When it can be reached again, as Unix seconds, when that is known.
+    ModelScores:
+      type: object
+      description: Index scores. `null` is not measured.
+      properties:
+        intelligence_index: { type: [number, 'null'] }
+        engineering_index: { type: [number, 'null'] }
+        strategy_and_ops_index: { type: [number, 'null'] }
+        finance_and_accounting_index: { type: [number, 'null'] }
+        economics_index: { type: [number, 'null'] }
+        healthcare_and_medical_index: { type: [number, 'null'] }
+        legal_index: { type: [number, 'null'] }
+    BestEffortScores:
+      type: object
+      description: Index scores and Design Arena ratings of a model at its best effort. `null` is not measured.
+      properties:
+        intelligence_index: { type: [number, 'null'] }
+        engineering_index: { type: [number, 'null'] }
+        strategy_and_ops_index: { type: [number, 'null'] }
+        finance_and_accounting_index: { type: [number, 'null'] }
+        economics_index: { type: [number, 'null'] }
+        healthcare_and_medical_index: { type: [number, 'null'] }
+        legal_index: { type: [number, 'null'] }
+        coding_agent_index: { type: [number, 'null'] }
+        cyber_index: { type: [number, 'null'] }
+        decision_index: { type: [number, 'null'] }
+        multilingual_index: { type: [number, 'null'] }
+        openness_index: { type: [number, 'null'] }
+        design_arena:
+          type: object
+          additionalProperties:
+            type: number
+          description: Elo rating by category.
+    WorkType:
+      type: object
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          description: Lower case words with hyphens.
+        name:
+          type: string
+    ScoreAttribution:
+      type: object
+      required: [name, url, index_version, fetched_at]
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+        index_version:
+          type: [number, 'null']
+          description: Version of the Intelligence Index that every score here belongs to.
+        fetched_at:
+          type: integer
+          description: Age of the figures, as Unix seconds.
+    ModelAnswer:
+      type: object
+      required: [models, work_types, sources]
+      properties:
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelEntry'
+          description: ModelEntry objects, cheapest first. Those without a known cost for each task follow by list price.
+        work_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkType'
+          description: The work types that can be asked for.
+        sources:
+          type: object
+          required: [artificial_analysis, openrouter]
+          description: Who published the figures. `null` for a source without a copy.
+          properties:
+            artificial_analysis:
+              oneOf:
+                - $ref: '#/components/schemas/ScoreAttribution'
+                - type: 'null'
+            openrouter:
+              oneOf:
+                - $ref: '#/components/schemas/ScoreAttribution'
+                - type: 'null'
+    TrustEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+        match:
+          type: object
+          additionalProperties: false
+          description: Which model this is at a source, when matching by name is not right. `false` is no match.
+          properties:
+            artificial_analysis:
+              type: [string, boolean]
+              description: ID of an entry of the model.
+            openrouter:
+              type: [string, boolean]
+              description: The model's `model_permaslug`.
+        outside:
+          type: boolean
+          description: The model is one that xolotl does not route.
+        efforts:
+          type: object
+          description: Effort -> work type -> highest level. A model without efforts has the one key `default`.
+          additionalProperties:
+            type: object
+            additionalProperties:
+              type: string
+              enum: [low, normal, high]
+    TrustDocument:
+      type: object
+      additionalProperties: false
+      properties:
+        work_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkType'
+          description: The WorkType objects an owner added. `execute` and `review` always exist and are not listed here.
+        fetch_for:
+          type: array
+          items:
+            type: string
+          description: IDs of the accounts whose new models are a reason to fetch scores.
+        models:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TrustEntry'
+          description: '`<provider>/<model>` -> TrustEntry.'
+    TrustSave:
+      type: object
+      required: [version, document]
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          description: The version that was read. 0 when nothing is stored.
+        document:
+          $ref: '#/components/schemas/TrustDocument'
+    TrustView:
+      type: object
+      required: [version, document, configured, work_types, fetch_for, models, matches, accounts, sources, choices]
+      properties:
+        version:
+          type: integer
+        document:
+          $ref: '#/components/schemas/TrustDocument'
+        configured:
+          type: object
+          description: What the configuration sets. It takes the place of what is stored.
+          properties:
+            work_types:
+              type: array
+              items: { type: string }
+            models:
+              type: array
+              items: { type: string }
+            fetch_for: { type: boolean }
+        work_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkType'
+          description: Every WorkType, with the configuration's.
+        fetch_for:
+          type: array
+          items:
+            type: string
+          description: The accounts in effect.
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelEntry'
+          description: A ModelEntry for each effort of every model, by name.
+        matches:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/JsonObject'
+          description: '`<provider>/<model>` -> what the model is at each source, and whether an owner chose it.'
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/JsonObject'
+          description: The accounts that `fetch_for` can name, with their provider and label.
+        sources:
+          type: object
+          properties:
+            artificial_analysis:
+              $ref: '#/components/schemas/ScoreSource'
+            openrouter:
+              $ref: '#/components/schemas/ScoreSource'
+        choices:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: '#/components/schemas/JsonObject'
+          description: The models of each source that a match can name.
+    TrustPreviewRequest:
+      type: object
+      required: [document]
+      additionalProperties: false
+      properties:
+        document:
+          $ref: '#/components/schemas/TrustDocument'
+        apart_from:
+          type: [string, 'null']
+          description: Leaves out one maker's models, as in `GET /models`.
+    TrustPreview:
+      type: object
+      required: [draft, saved, models, matches]
+      properties:
+        draft:
+          $ref: '#/components/schemas/JsonObject'
+          description: 'Work type -> level -> the ModelEntry objects offered with this document.'
+        saved:
+          $ref: '#/components/schemas/JsonObject'
+          description: The same for the document that is saved.
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelEntry'
+          description: Every ModelEntry with this document and its matches.
+        matches:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/JsonObject'
+          description: As in TrustView.
+    ScoreKey:
+      type: object
+      required: [api_key]
+      additionalProperties: false
+      properties:
+        api_key:
+          type: string
+    ScoreSource:
+      type: object
+      required: [name, url, key, index_version, fetched_at, attempted_at, error, requests_left, resets_at, reason, fetching]
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+        key:
+          type: boolean
+          description: Whether a key is set. It is never served.
+        index_version:
+          type: [number, 'null']
+        fetched_at:
+          type: [integer, 'null']
+          description: Age of the copy, as Unix seconds.
+        attempted_at:
+          type: [integer, 'null']
+          description: The last fetch, whether or not it succeeded.
+        error:
+          type: [string, 'null']
+          description: Why the last fetch failed. The copy from before is kept.
+        requests_left:
+          type: [integer, 'null']
+          description: As the source's last response gave it.
+        resets_at:
+          type: [integer, 'null']
+        reason:
+          type: [string, 'null']
+          description: The new model that the last fetch was for.
+        fetching:
+          type: boolean
 tags:
   - name: Health
     description: Unauthenticated liveness and readiness probes.
   - name: LLM Proxy
     description: Inference, token counting, and compaction on a provider's path, `/<provider>/v1/...`, authenticated with a `proxy`-scoped client key.
+  - name: Model Choice
+    description: Which models can do a piece of work, by what an owner trusts them with and what they cost.
   - name: Provider Paths
     description: Each provider's own path, `/<provider>/...`, authenticated with a `proxy`-scoped client key. Requests reach that provider and no other, in the format the client sent.
   - name: MCP Gateway
@@ -842,6 +1167,58 @@ paths:
             text/plain:
               schema:
                 type: string
+  /models:
+    get:
+      tags: [Model Choice]
+      summary: Find the models that can do a piece of work
+      description: Lists the efforts of models that the owner trusts with a work type at a level, cheapest first, with those that can't be reached now. Without `work` and `level`, it lists every model the key may see, trusted or not. A key sees the models its policy allows. With the `egress` scope it also sees the models that xolotl does not route and that the policy's model rules allow. Asking never fetches scores.
+      x-scope: proxy or egress
+      security: [{ ClientKeyBearer: [] }]
+      parameters:
+        - name: work
+          in: query
+          required: false
+          description: A work type, such as `execute` or `review`. Needs `level`.
+          schema:
+            type: string
+        - name: level
+          in: query
+          required: false
+          description: How demanding the work is. Needs `work`.
+          schema:
+            type: string
+            enum: [low, normal, high]
+        - name: apart_from
+          in: query
+          required: false
+          description: Leaves out every model of one maker. `claude`, `codex` or `grok` for the maker behind that subscription, `<provider>/<model>` for the maker of a model, or a maker's ID. Models whose maker is not known are left out too.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The models, and who published their figures.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelAnswer'
+        '400':
+          description: Unknown work type, level, maker or parameter. The message lists the known ones.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Key lacks both the proxy and the egress scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /{provider}/v1/messages:
     post:
       tags: [LLM Proxy]
@@ -1714,6 +2091,256 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JsonObject'
+  /admin/trust:
+    get:
+      tags: [Admin API]
+      summary: Read what models are trusted with
+      description: Returns the stored document and its version, every model with its efforts and figures, and the state of the sources of scores.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: Everything the Trust page shows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrustView'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the admin scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+    put:
+      tags: [Admin API]
+      summary: Save what models are trusted with
+      description: Replaces the stored document. `version` is the one that was read, so that a save undoes nobody else's.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrustSave'
+      responses:
+        '200':
+          description: The document as saved, as `GET` returns it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrustView'
+        '400':
+          description: Unknown work type, level, account or provider, or a malformed document. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the admin scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '409':
+          description: Someone else has saved since that version. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /admin/trust/preview:
+    post:
+      tags: [Admin API]
+      summary: Preview what a document would offer
+      description: Returns the models that each work type and level would be offered with a document that is not saved, beside what is offered now.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrustPreviewRequest'
+      responses:
+        '200':
+          description: The offers, by the rules that answer `GET /models`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrustPreview'
+        '400':
+          description: The document could not be saved like this, or the maker is not known.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the admin scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /admin/scores/{source}/key:
+    put:
+      tags: [Admin API]
+      summary: Save a source's API key
+      description: Stores the key in OpenBao and begins to fetch. With no requests left, nothing is sent, `fetching` is `false`, and xolotl fetches by itself once the limit has reset.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: source
+          in: path
+          required: true
+          description: '`artificial-analysis` or `openrouter`.'
+          schema:
+            type: string
+            enum: [artificial-analysis, openrouter]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScoreKey'
+      responses:
+        '200':
+          description: The source.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScoreSource'
+        '400':
+          description: Not a key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the admin scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '404':
+          description: Unknown source.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+    delete:
+      tags: [Admin API]
+      summary: Remove a source's API key and its figures
+      description: Removes the key, and every score and match that came from the source.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: source
+          in: path
+          required: true
+          description: '`artificial-analysis` or `openrouter`.'
+          schema:
+            type: string
+            enum: [artificial-analysis, openrouter]
+      responses:
+        '200':
+          description: The source, without a key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScoreSource'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the admin scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '404':
+          description: Unknown source.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /admin/scores/{source}/fetch:
+    post:
+      tags: [Admin API]
+      summary: Fetch a source's scores now
+      description: Answers when the fetch has ended. One that failed has its reason in `error`, and the copy from before stays.
+      x-scope: admin
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: source
+          in: path
+          required: true
+          description: '`artificial-analysis` or `openrouter`.'
+          schema:
+            type: string
+            enum: [artificial-analysis, openrouter]
+      responses:
+        '200':
+          description: The source.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScoreSource'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the admin scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '404':
+          description: Unknown source.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '409':
+          description: No key is set, the source refused the key, or a fetch is running.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '429':
+          description: No requests are left. `Retry-After` gives the seconds until the limit resets.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
   /admin/keys:
     get:
       tags: [Admin API]
