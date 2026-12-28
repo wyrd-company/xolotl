@@ -243,6 +243,29 @@ async fn removing_a_key_removes_its_figures_also_from_a_fetch_that_is_running() 
 }
 
 #[tokio::test]
+async fn a_fetch_whose_key_is_gone_asks_for_no_further_page_and_still_tells_the_limit() {
+    let b = Bench::new().await;
+    let slow = ResponseTemplate::new(200)
+        .insert_header("x-ratelimit-remaining", "0")
+        .insert_header("x-ratelimit-reset", (now() + 3600).to_string())
+        .set_body_json(aa_page(vec![high("1", "Example Large", "example-large")], 1, true, 7.2))
+        .set_delay(Duration::from_millis(300));
+    Mock::given(path(LIST)).respond_with(slow).mount(&b.source).await;
+    let scores = b.start().await;
+    scores.set_key(AA, "key-1").await.unwrap();
+    let (fetched, ()) = tokio::join!(scores.fetch(AA, None), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        scores.remove_key(AA).await.unwrap();
+        scores.set_key(AA, "key-1").await.unwrap();
+    });
+    fetched.unwrap();
+    assert_eq!(b.requests().await, 1);
+    assert_eq!(scores.view(AA).error, None, "it says nothing about the key that is set now");
+    assert!(matches!(scores.fetch(AA, None).await, Err(NotFetched::Limited { .. })));
+    assert!(matches!(b.start().await.fetch(AA, None).await, Err(NotFetched::Limited { .. })));
+}
+
+#[tokio::test]
 async fn a_key_that_is_entered_again_does_not_get_around_the_limit() {
     let b = Bench::new().await;
     b.page(1, aa_page(vec![high("1", "Example Large", "example-large")], 1, false, 7.2), 0).await;

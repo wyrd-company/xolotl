@@ -336,12 +336,15 @@ impl Scores {
     /// Change a source's state, in memory and in SQLite, while the fetch's key
     /// is installed.
     async fn update(&self, by: &By, change: impl FnOnce(&mut SourceRow)) {
-        let source = by.source;
+        self.change(by.source, Some(by.installation), change).await;
+    }
+
+    async fn change(&self, source: Source, installation: Option<u64>, change: impl FnOnce(&mut SourceRow)) {
         let _publish = self.publish[&source].lock().await;
         let row = {
             let mut slots = self.slots.write();
             let slot = slots.entry(source).or_default();
-            if slot.installation != by.installation {
+            if installation.is_some_and(|i| i != slot.installation) {
                 return;
             }
             slot.row.source = source.as_str().into();
@@ -392,9 +395,13 @@ impl Scores {
 
     /// One request, with the limit that its response tells.
     async fn get(&self, by: &By, request: reqwest::RequestBuilder) -> Result<bytes::Bytes> {
-        let row = self.slots.read().get(&by.source).map(|s| s.row.clone()).unwrap_or_default();
-        if let Some(why) = blocked(&row, now()) {
-            anyhow::bail!("{why}");
+        {
+            let slots = self.slots.read();
+            let slot = slots.get(&by.source).context("the source has no state")?;
+            anyhow::ensure!(slot.installation == by.installation, "the key was removed or replaced");
+            if let Some(why) = blocked(&slot.row, now()) {
+                anyhow::bail!("{why}");
+            }
         }
         let response = request.timeout(TIMEOUT).send().await.map_err(|e| e.without_url()).context("the source did not answer")?;
         let status = response.status();
@@ -405,15 +412,12 @@ impl Scores {
         let resets_at = number("x-ratelimit-reset").map(|t| if t > 100_000_000_000 { t / 1000 } else { t });
         let resets_at = resets_at.or_else(|| number("retry-after").map(|s| now() + s)).or_else(|| limited.then(|| now() + DAY));
         let refused = matches!(status, http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN);
-        self.update(by, |row| {
-            // A response that doesn't tell the limit leaves what is known of it.
-            if left.is_some() {
-                row.requests_left = left;
-                row.resets_at = resets_at;
-            }
-            row.refused = refused;
-        })
-        .await;
+        // The limit is the organization's, so it is noted whatever key is set
+        // now. A response that doesn't tell it leaves what is known.
+        if left.is_some() {
+            self.change(by.source, None, |row| (row.requests_left, row.resets_at) = (left, resets_at)).await;
+        }
+        self.update(by, |row| row.refused = refused).await;
         anyhow::ensure!(!refused, "the source refused the key ({status})");
         anyhow::ensure!(!limited, "no requests are left ({status})");
         anyhow::ensure!(status.is_success(), "the source answered {status}");

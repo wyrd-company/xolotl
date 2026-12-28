@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use super::admin::{Res, bad, internal, ok};
 use super::{AppState, authorize, json_error, presented_key};
 use crate::db::now;
-use crate::gateway::ProviderEntry;
 use crate::keys::{Principal, Scope};
 use crate::policy::{Catalog, Policy};
 use crate::scores::{EffortScores, NotFetched, Source};
@@ -168,15 +167,9 @@ async fn reach_of(state: &AppState, provider: &str, viewer: &Viewer<'_>) -> anyh
         return Ok(Reach::Pool(accounts));
     }
     match state.gateway.entries().into_iter().find(|e| e.name == provider) {
-        Some(entry) => Ok(Reach::Provider { ready: is_ready(state, &entry).await? }),
+        Some(entry) => Ok(Reach::Provider { ready: state.gateway.can_serve(&entry).await }),
         None => Ok(Reach::Outside),
     }
-}
-
-/// Whether a provider account can take a request: enabled, with a key or without needing one.
-async fn is_ready(state: &AppState, entry: &ProviderEntry) -> anyhow::Result<bool> {
-    let cfg = &entry.cfg;
-    Ok(cfg.is_enabled() && (cfg.no_auth || cfg.workload_identity.is_some() || state.gateway.has_key(entry).await?))
 }
 
 fn reachable(reach: &Reach, listed: bool, model: &str) -> (Option<bool>, Option<i64>) {
@@ -304,7 +297,7 @@ async fn accounts(s: &AppState) -> anyhow::Result<Vec<Value>> {
             .map(|a| json!({"id": a.id, "provider": a.provider, "label": if a.label.is_empty() { a.email } else { Some(a.label) }}))
             .collect();
     for entry in s.gateway.entries() {
-        if is_ready(s, &entry).await? {
+        if s.gateway.can_serve(&entry).await {
             out.push(json!({"id": entry.name, "provider": entry.name, "label": null}));
         }
     }

@@ -324,6 +324,13 @@ impl Gateway {
         keys.remove(name);
     }
 
+    /// Whether requests can be sent to a provider: it is enabled, and has a key or
+    /// needs none. A key that is cached for requests is not read again.
+    pub async fn can_serve(&self, entry: &ProviderEntry) -> bool {
+        let cfg = &entry.cfg;
+        cfg.is_enabled() && (cfg.no_auth || cfg.workload_identity.is_some() || self.credentials(entry).await.is_ok())
+    }
+
     /// Whether the provider's key is stored.
     pub async fn has_key(&self, entry: &ProviderEntry) -> Result<bool> {
         if entry.cfg.no_auth || entry.cfg.workload_identity.is_some() {
