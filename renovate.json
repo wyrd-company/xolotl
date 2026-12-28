@@ -3,5 +3,13 @@
   "extends": [
     "github>wyrd-company/.github:renovate-config",
     "local>wyrd-company/xolotl//.github/intentional/renovate"
+  ],
+  "packageRules": [
+    {
+      "description": "Hold the undocumented Fontsource IBM Plex 6.0.1 rebuild for review.",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["@fontsource/ibm-plex-mono", "@fontsource/ibm-plex-sans"],
+      "allowedVersions": "!/^6\\.0\\.1$/"
+    }
   ]
 }
