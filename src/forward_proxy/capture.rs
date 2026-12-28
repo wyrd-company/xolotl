@@ -1192,20 +1192,28 @@ mod tests {
         .unwrap();
         let compressed = encode("gzip", USAGE).await;
         let without_trailer = &compressed[..compressed.len() - 1];
+        let mut invalid_gzip = compressed.clone();
+        invalid_gzip[3] |= 0x20; // RFC 1952 reserves bits 5–7 of FLG.
         let refusal = br#"{"error":{"message":"upstream refused the upload"}}"#;
-        for (direction, frame_lost, ended, forwarding_error, expected) in [
-            (Direction::Request, false, true, None, "capture_error: could not decode the request Content-Encoding"),
-            (Direction::Response, false, true, None, "capture_error: could not decode the response Content-Encoding"),
+        let request_decode_error = "capture_error: could not decode the request Content-Encoding";
+        let response_decode_error = "capture_error: could not decode the response Content-Encoding";
+        let request_export_error = "capture_error: could not decode the request Content-Encoding \"gzip\"";
+        let response_export_error = "capture_error: could not decode the response Content-Encoding \"gzip\"";
+        let upstream_read_error = "proxy_error: upstream read failed";
+        for (wire, direction, frame_lost, ended, forwarding_error, expected) in [
+            (without_trailer, Direction::Request, false, true, None, request_decode_error),
+            (without_trailer, Direction::Response, false, true, None, response_decode_error),
+            (&invalid_gzip, Direction::Response, false, true, None, response_decode_error),
             // A frame the reader lost: the export decodes the whole spooled body itself.
-            (Direction::Request, true, true, None, "capture_error: could not decode the request Content-Encoding \"gzip\""),
-            (Direction::Response, true, true, None, "capture_error: could not decode the response Content-Encoding \"gzip\""),
-            (Direction::Response, false, true, Some("proxy_error: upstream read failed"), "proxy_error: upstream read failed"),
-            (Direction::Request, false, false, None, "invalid_request_error: upstream refused the upload"),
+            (without_trailer, Direction::Request, true, true, None, request_export_error),
+            (without_trailer, Direction::Response, true, true, None, response_export_error),
+            (without_trailer, Direction::Response, false, true, Some(upstream_read_error), upstream_read_error),
+            (without_trailer, Direction::Request, false, false, None, "invalid_request_error: upstream refused the upload"),
         ] {
             let mut bodies = [BodyCapture::new(Direction::Request), BodyCapture::new(Direction::Response)];
             let head = Head::new(None, &headers(&[("content-encoding", "gzip")]));
             let mut body = BodyInput::from_head(direction, head, 1024, 1024);
-            body.frame(without_trailer, 1024).await;
+            body.frame(wire, 1024).await;
             if ended {
                 body.end();
             }
@@ -1220,7 +1228,7 @@ mod tests {
                 400
             };
             let mut queued = [0; 2];
-            queued[direction as usize] = without_trailer.len() as u64;
+            queued[direction as usize] = wire.len() as u64;
             if !ended {
                 queued[Direction::Response as usize] = refusal.len() as u64;
             }
@@ -1242,7 +1250,7 @@ mod tests {
             assert!(cut && !row.observed.complete);
             let hold = exporter.clone().hold("c", "h.example", MODEL_PATHS[1], "").unwrap();
             // The bodies as relayed, which the export keeps whole.
-            if let Some(w) = hold.write(direction == Direction::Request, Bytes::copy_from_slice(without_trailer)) {
+            if let Some(w) = hold.write(direction == Direction::Request, Bytes::copy_from_slice(wire)) {
                 w.await.unwrap();
             }
             if !ended && let Some(w) = hold.write(false, Bytes::from_static(refusal)) {
@@ -1252,8 +1260,16 @@ mod tests {
             let row =
                 tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.expect("capture enqueues an exchange").unwrap();
             assert!(row.error.starts_with(expected), "{} != {expected}", row.error);
-            let kept = if direction == Direction::Request { &row.request } else { &row.response };
-            assert!(!kept.is_empty(), "the body is kept whatever the decoder made of it");
+            let (kept, encoding) = match direction {
+                Direction::Request => (&row.request, &row.request_encoding),
+                Direction::Response => {
+                    assert!(row.output.is_empty() && row.output_text.is_empty());
+                    assert_eq!((row.input_tokens, row.output_tokens, row.cached_tokens, row.cache_write_tokens), (None, None, None, None));
+                    (&row.response, &row.response_encoding)
+                }
+            };
+            assert_eq!(encoding, crate::export::BASE64);
+            assert_eq!(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, kept).unwrap(), wire);
         }
     }
 

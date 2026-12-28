@@ -170,11 +170,9 @@ called. It never copies a header, so
 `authorization`, cookies and `x-goog-*` headers stay out, and it records the
 path without its query string. Sign-in traffic to `oauth2.googleapis.com`,
 `accounts.google.com` or any other host off the list is a tunnel that xolotl
-can't read. The proxy forwards coded bodies as sent and decodes a single
-gzip, x-gzip, deflate, Brotli or zstd coding for the export. A body in another
-coding, or in a stack of codings, is exported as it was sent, in base64, and
-its metadata is not read. Rows carry the
-[`forward-proxy` account kind](clickhouse-export.md#forward-proxy-exchanges).
+can't read.
+
+The proxy forwards coded bodies as sent. It decodes a single gzip, x-gzip, deflate, Brotli or zstd coding for capture. When a body cannot be decoded, including gzip with reserved header flags set, the capture is incomplete and the token columns stay empty. The export keeps the original coded bytes in base64. Rows carry the [`forward-proxy` account kind](clickhouse-export.md#forward-proxy-exchanges).
 
 Each frame, in either direction, is written to the export's
 [spool](clickhouse-export.md#the-spool) before xolotl passes it on, so the row
