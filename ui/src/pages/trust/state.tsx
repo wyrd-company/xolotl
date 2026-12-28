@@ -86,16 +86,17 @@ export function TrustProvider({ view, children }: { view: TrustView; children: R
   const document = draft?.document ?? view.document;
   const count = draft ? changes(draft.base, draft.document) : 0;
   const asked = useDebounced(document, 150);
-  const fetched = Object.values(view.sources).map((s) => s.fetched_at);
+  const scores = Object.values(view.sources).map((s) => s.fetched_at).join();
   const preview = useQuery({
-    queryKey: ["trust-preview", asked, apart, view.version, fetched],
+    queryKey: ["trust-preview", asked, apart, view.version, scores],
     queryFn: () => post<TrustPreview>("/admin/trust/preview", { document: asked, ...(apart ? { apart_from: apart } : {}) }),
-    placeholderData: (prev) => prev,
     retry: false,
   });
-  // A draft that is refused leaves what the last one gets, so that its lanes stay.
-  const [shown, setShown] = useState(preview.data);
-  if (preview.data && preview.data !== shown) setShown(preview.data);
+  // What the last draft gets stays while the next one is looked up or when it is
+  // refused, as long as its scores are the ones there are: a removed key takes them away.
+  const [last, setLast] = useState<{ scores: string; preview: TrustPreview }>();
+  if (preview.data && preview.data !== last?.preview) setLast({ scores, preview: preview.data });
+  const shown = last?.scores === scores ? last.preview : undefined;
 
   const save = useAction(() => put<TrustView>("/admin/trust", { version: draft!.version, document: draft!.document }), {
     onSuccess: async (saved) => {

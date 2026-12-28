@@ -240,13 +240,25 @@ async function main() {
     await bar.getByRole("button", { name: "Discard and reload" }).click();
     assert.equal(await level("Review, up to: example-swift high").getByRole("radio", { name: "none" }).isChecked(), true);
 
-    // Removing a key takes two presses, and its figures go too.
+    // Removing a key takes two presses, and its figures go too, also from what a refused draft leaves shown.
+    await page.getByRole("button", { name: "Careful. And slow." }).click();
+    await page.keyboard.type("!");
+    await bar.getByRole("alert").waitFor();
+    await offered.getByText("$2.40").first().waitFor();
     const sources = page.getByRole("region", { name: "Sources" });
     await sources.getByRole("button", { name: "Change key" }).click();
     await sources.getByRole("button", { name: "Remove key", exact: true }).click();
     assert.equal(state.keys.artificial_analysis, true);
     await sources.getByRole("button", { name: "Remove key and figures" }).click();
     await page.getByRole("table", { name: "Trusted" }).getByText("$2.40").waitFor({ state: "detached" });
+    await page.waitForTimeout(300);
+    assert.equal(await bar.getByRole("alert").isVisible(), true);
+    for (const layout of ["By work", "Chart", "Table"]) {
+      await bar.getByRole("button", { name: layout }).click();
+      assert.equal(await page.getByText("$").count(), 0, `${layout} shows figures of a source without a key`);
+    }
+    await bar.getByRole("button", { name: "Discard" }).click();
+    await cell("Execute", 0).getByText("example-large").waitFor();
 
     // On a phone nothing is wider than the screen, in any layout.
     await page.setViewportSize({ width: 390, height: 844 });
