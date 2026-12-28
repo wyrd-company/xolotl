@@ -205,7 +205,9 @@ pub mod testing {
         }
         async fn get_versioned(&self, key: &str) -> Result<(Option<Map<String, Value>>, u64)> {
             self.pass("get", key).await;
-            self.inner.get_versioned(key).await
+            let value = self.inner.get_versioned(key).await;
+            self.pass("got", key).await;
+            value
         }
         async fn put_cas(&self, key: &str, data: Map<String, Value>, cas: u64) -> Result<u64> {
             self.pass("put", key).await;

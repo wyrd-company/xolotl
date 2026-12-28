@@ -172,6 +172,31 @@ async fn a_save_replaces_only_the_version_that_was_read() {
 }
 
 #[tokio::test]
+async fn a_reload_does_not_bring_back_what_a_save_replaced() {
+    let store = Arc::new(crate::secrets::testing::GatedStore::default());
+    let trust = Arc::new(Trust::new(&Config::default(), store.clone()));
+    let rated = document(json!({"models": {"codex/gpt-mid": {"efforts": {"high": {"execute": "high"}}}}}));
+    trust.save(0, rated, &providers()).await.unwrap();
+
+    // A reload has read the rating, and a save removes it before the reload is done.
+    store.arm("got", PATH);
+    let reload = tokio::spawn({
+        let trust = trust.clone();
+        async move { trust.reload().await.unwrap() }
+    });
+    store.reached.notified().await;
+    let save = tokio::spawn({
+        let trust = trust.clone();
+        async move { trust.save(1, Document::default(), &providers()).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    store.release.notify_one();
+    reload.await.unwrap();
+    save.await.unwrap();
+    assert_eq!(trust.stored(), (2, Document::default()));
+}
+
+#[tokio::test]
 async fn a_document_that_means_nothing_is_refused() {
     let trust = trust("");
     for (doc, message) in [

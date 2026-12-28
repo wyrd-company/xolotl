@@ -221,6 +221,9 @@ pub struct Trust {
     configured: Document,
     fetch_for: Option<Vec<String>>,
     stored: RwLock<(u64, Document)>,
+    /// Held by a save and by a reload, so that a reload never puts back what a
+    /// save has replaced since it was read.
+    changes: tokio::sync::Mutex<()>,
 }
 
 /// What the configuration sets, which the page shows and doesn't edit.
@@ -251,10 +254,15 @@ fn configured_types(cfg: &Config) -> Vec<WorkType> {
 impl Trust {
     pub fn new(cfg: &Config, secrets: Secrets) -> Self {
         let configured = Document { work_types: configured_types(cfg), models: cfg.catalog.trust.clone(), ..Default::default() };
-        Self { secrets, configured, fetch_for: cfg.scores.fetch_for.clone(), stored: Default::default() }
+        Self { secrets, configured, fetch_for: cfg.scores.fetch_for.clone(), stored: Default::default(), changes: Default::default() }
     }
 
     pub async fn reload(&self) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        self.reload_locked().await
+    }
+
+    async fn reload_locked(&self) -> Result<()> {
         let (data, version) = self.secrets.get_versioned(PATH).await?;
         let document = match data {
             Some(m) => serde_json::from_value(Value::Object(m)).context("the stored trust document can't be read")?,
@@ -320,6 +328,7 @@ impl Trust {
         let Value::Object(data) = serde_json::to_value(&document).map_err(|e| SaveError::Store(e.into()))? else {
             unreachable!("a document is an object")
         };
+        let _changes = self.changes.lock().await;
         match self.secrets.put_cas(PATH, data, version).await {
             Ok(version) => {
                 *self.stored.write() = (version, document);
@@ -327,7 +336,7 @@ impl Trust {
             }
             Err(e) if e.downcast_ref::<Conflict>().is_some() => {
                 // The next read gives the caller what the other one saved.
-                if let Err(e) = self.reload().await {
+                if let Err(e) = self.reload_locked().await {
                     tracing::warn!(error = %format!("{e:#}"), "could not reload the trust document");
                 }
                 Err(SaveError::Conflict)

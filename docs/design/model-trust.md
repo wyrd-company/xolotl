@@ -160,7 +160,7 @@ The document is one secret in OpenBao, `trust`, beside the policies: an owner's 
 - **Work types.** `execute` and `review` always exist. An added one gets its ID from its name: lower case, with hyphens. Removing it removes its trust from every model.
 - **A model is keyed by provider and name,** as in policies and `catalog.metadata`. The same model at a pay-per-use provider is rated on its own, so trusting it on a subscription never sends an agent to the one that bills.
 - **`outside` marks a model that xolotl doesn't route.** The owner adds it by name. Once xolotl has a provider of that name, the entry is that provider's and the mark means nothing. Any other entry belongs to a provider of xolotl, also when that provider or its model is gone: it is unreachable, and seen only by keys whose policy allows it.
-- **Writes** carry the version that was read, and use check-and-set. The document is reloaded every 60 seconds with the policies.
+- **Writes** carry the version that was read, and use check-and-set. The document is reloaded every 60 seconds with the policies. A reload and a save exclude each other, so a reload never puts back what a save has replaced.
 
 **Configuration.** What is set there replaces what is stored, and the page shows it as set in the configuration and doesn't edit it.
 
