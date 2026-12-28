@@ -74,7 +74,12 @@ Authorization: Bearer <client key>
       "index_version": 5.0,
       "fetched_at": 1798430400
     },
-    "openrouter": null
+    "openrouter": {
+      "name": "OpenRouter",
+      "url": "https://openrouter.ai",
+      "index_version": null,
+      "fetched_at": 1798430460
+    }
   }
 }
 ```
@@ -211,14 +216,14 @@ The two never fill in for each other: a score at a model's best effort is served
 Whoever asks for a fetch, these hold:
 
 - **An attempt is recorded before its first request,** so a process that keeps restarting doesn't keep fetching.
-- **The limit is kept beside the copy,** as the last response gave it: how many requests are left, and when they come back. With none left, no request is sent before that time, whoever asks and whichever page is next. A 429 counts as none left.
+- **The limit is kept,** as the last response gave it: how many requests are left, and when they come back. With none left, no request is sent before that time, whoever asks and whichever page is next. A 429 counts as none left. The limit belongs to an organization and not to a key, so it stays when a key is removed or replaced. A key of another organization then waits as well, for a day at most.
 - **After a 401 or 403,** nothing is sent until the key is replaced.
 - **One fetch of a source runs at a time.**
 - **A question never fetches.**
 
 **Accounts to fetch for.** An owner chooses accounts by ID: a subscription account, or a provider account by its name. At each catalog refresh, xolotl asks every chosen account for its own model list, beside the list that the catalog takes from the pool. SQLite keeps the models that each has listed, because the catalog is empty after a restart. The first list of an account only fills the table. A model that disappears and comes back is not new. A list that can't be read, and `static_models`, change nothing.
 
-**Removing a key** removes its figures. The key goes first, then the copy, the limit and the matches. Figures are served only while their source has a key, so what a crash between the two leaves behind isn't served, and it is deleted at the next reload. A fetch that is running when its key is removed or replaced stores nothing: it compares the key it started with to the current one in the step that stores the copy.
+**Removing a key** removes its figures. The key goes first, then the copy, the state of its last fetch and the matches. The limit stays. Figures are served only while their source has a key, so what a crash between the two leaves behind isn't served, and it is deleted at the next reload. A fetch that is running when its key is removed or replaced stores nothing. Each time a key is saved or removed counts as a new installation, also when the same key is entered again. A fetch belongs to the installation it started with, and stores its copy only while that is the current one. Changing a key and storing a copy exclude each other.
 
 The figures are for use within the organization that holds the key. `/models` needs a client key and `/admin` an administrator, and neither the logs nor telemetry carry figures.
 
@@ -250,7 +255,8 @@ All of these need the `admin` scope.
 - **Reading.** The answer has `version`, `document` as it is stored, `configured` with what the configuration sets, `models` with every model and effort in the form of `/models`, `accounts` that can be chosen, and `sources`. A source has `key` (whether one is set), `fetched_at`, `index_version`, `requests_left`, `resets_at`, `attempted_at`, `error`, `fetching`, and `reason`: the model that caused the last fetch, if one did.
 - **Saving.** The body is `{"version": 3, "document": {...}}`. `version` is the one that was read, and 0 when nothing is stored. The answer is what `GET` gives. When someone else has saved in between, it is a 409 with nothing changed. A document with an unknown work type or level is a 400, and so is a new entry for a provider that xolotl doesn't have, unless it is `outside`. Entries that are stored already may stay.
 - **Preview.** The body is `{"document": {...}, "apart_from": "claude"}`. The answer has the models offered for each work type and level, for the draft and for what is saved, from the function that answers `/models`. The page sends it as the person edits, as the policy editor does.
-- **Fetching.** Saving a key answers as soon as the key is stored, with `fetching: true`. **Fetch now** answers when the fetch has ended, with the source as in `GET`: a fetch that failed has its `error`, and the copy it kept. It is a 409 while another one runs, and a 429 with `retry-after` while no requests are left.
+- **Keys.** The body of `PUT` is `{"api_key": "..."}`, as for a provider's key. It answers as soon as the key is stored, with the source as in `GET`, and a fetch begins. `fetching` is `true` then. With no requests left, the key is stored and nothing is sent: `fetching` is `false`, `requests_left` is 0 and `resets_at` says when. xolotl fetches by itself once that has passed. `DELETE` answers with the source as in `GET`, without a key.
+- **Fetching.** **Fetch now** answers when the fetch has ended, with the source as in `GET`: a fetch that failed has its `error`, and the copy it kept. It is a 409 while another one runs, and a 429 with `retry-after` while no requests are left.
 
 | Command | Does |
 |---|---|
