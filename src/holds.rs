@@ -716,7 +716,11 @@ mod tests {
             let (sent, elsewhere) = ([from_hook("a", hook_waits_ms)], [on(OTHER, "a")]);
             let mut waiting = Box::pin(holds.put(&sent, false));
             assert!(poll!(waiting.as_mut()).is_pending());
-            tokio::time::advance(Duration::from_millis(hook_waits_ms as u64).min(LEASE) - Duration::from_millis(1)).await;
+            // The hook's deadline is on the wall clock, which goes on while this one is paused, so the
+            // boundary is the end that was recorded.
+            let left = holds.state.lock().waiting[0].until - Instant::now();
+            assert!(left <= Duration::from_millis(hook_waits_ms as u64).min(LEASE), "{left:?}");
+            tokio::time::advance(left - Duration::from_millis(1)).await;
             assert_eq!(holds.put(&elsewhere, whole_set).await, Err(Conflict("a".into())), "it still waits");
             tokio::time::advance(Duration::from_millis(1)).await;
             assert_eq!(holds.put(&elsewhere, whole_set).await.unwrap()[0].status, Status::Held, "before the request has noticed its end");
