@@ -207,7 +207,7 @@ The two never fill in for each other: a score at a model's best effort is served
 
 **A copy is replaced whole.** Every page has to arrive, with one index version on all of them, before a transaction replaces the copy in SQLite. When anything fails, the last good copy stays, with the error and the time of the attempt beside it. So scores of two versions are never compared.
 
-**When xolotl fetches.** Saving a key and pressing **Fetch now** fetch at once. By itself, xolotl fetches from a source when a day has passed since the last attempt, and one of these holds:
+**When xolotl fetches.** Saving a key and pressing **Fetch now** fetch at once. By itself, xolotl fetches from a source when its key has not been tried since it was saved, which is so when no requests were left at the time. It also fetches when a day has passed since the last attempt, and one of these holds:
 
 - The copy is `fetch_days` old.
 - A chosen account has listed a model since the last attempt that it never listed before.
@@ -255,7 +255,7 @@ All of these need the `admin` scope.
 - **Reading.** The answer has `version`, `document` as it is stored, `configured` with what the configuration sets, `models` with every model and effort in the form of `/models`, `accounts` that can be chosen, and `sources`. A source has `key` (whether one is set), `fetched_at`, `index_version`, `requests_left`, `resets_at`, `attempted_at`, `error`, `fetching`, and `reason`: the model that caused the last fetch, if one did.
 - **Saving.** The body is `{"version": 3, "document": {...}}`. `version` is the one that was read, and 0 when nothing is stored. The answer is what `GET` gives. When someone else has saved in between, it is a 409 with nothing changed. A document with an unknown work type or level is a 400, and so is a new entry for a provider that xolotl doesn't have, unless it is `outside`. Entries that are stored already may stay.
 - **Preview.** The body is `{"document": {...}, "apart_from": "claude"}`. The answer has the models offered for each work type and level, for the draft and for what is saved, from the function that answers `/models`. The page sends it as the person edits, as the policy editor does.
-- **Keys.** The body of `PUT` is `{"api_key": "..."}`, as for a provider's key. It answers as soon as the key is stored, with the source as in `GET`, and a fetch begins. `fetching` is `true` then. With no requests left, the key is stored and nothing is sent: `fetching` is `false`, `requests_left` is 0 and `resets_at` says when. xolotl fetches by itself once that has passed. `DELETE` answers with the source as in `GET`, without a key.
+- **Keys.** The body of `PUT` is `{"api_key": "..."}`, as for a provider's key. It answers as soon as the key is stored, with the source as in `GET`, and a fetch begins. `fetching` is `true` then. With no requests left, the key is stored and nothing is sent: `fetching` is `false`, `requests_left` is 0 and `resets_at` says when. The key has not been tried then, so xolotl fetches by itself once that has passed, whatever `fetch_days` is. `DELETE` answers with the source as in `GET`, without a key.
 - **Fetching.** **Fetch now** answers when the fetch has ended, with the source as in `GET`: a fetch that failed has its `error`, and the copy it kept. It is a 409 while another one runs, and a 429 with `retry-after` while no requests are left.
 
 | Command | Does |
