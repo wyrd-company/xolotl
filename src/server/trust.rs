@@ -59,6 +59,7 @@ async fn rows(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> any
     models.extend(document.models.keys().filter_map(|k| split_key(k)).map(|(p, m)| (p.to_string(), m.to_string())));
 
     let mut reach: HashMap<String, Reach> = HashMap::new();
+    let mut names: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut out = Vec::new();
     for (provider, model) in models {
         let entry = document.models.get(&format!("{provider}/{model}"));
@@ -79,7 +80,12 @@ async fn rows(state: &AppState, document: &Document, viewer: &Viewer<'_>) -> any
         }
         let listed = catalog.get(&provider).is_some_and(|m| m.contains(&model));
         let name = match viewer {
-            Viewer::Key(p) if !outside => callable(&p.policy, &provider, &model, &catalog),
+            // A rename can take another model's own name; `<provider>/` in front
+            // always means the model that the provider calls so.
+            Viewer::Key(p) if !outside => {
+                let names = names.entry(provider.clone()).or_insert_with(|| names_of(&p.policy, &provider, &catalog));
+                names.get(&model).cloned().unwrap_or_else(|| format!("{provider}/{model}"))
+            }
             _ => model.clone(),
         };
         let (reachable, reachable_at) = if outside { (None, None) } else { reachable(reach, listed, &model) };
@@ -150,12 +156,9 @@ fn visible(p: &Principal, provider: &str, model: &str, outside: bool) -> bool {
     p.has_scope(Scope::Proxy) && p.policy.allows_model(provider, model)
 }
 
-/// The name that reaches `provider/model` under a policy. A rename can take
-/// another model's own name; `<provider>/` in front always means the model
-/// that the provider calls so.
-fn callable(policy: &Policy, provider: &str, model: &str, catalog: &Catalog) -> String {
-    let names = policy.names(provider, catalog, &[]);
-    names.into_iter().find(|(_, m)| m == model).map_or_else(|| format!("{provider}/{model}"), |(name, _)| name)
+/// Model -> the name that a policy's keys see it under, on one provider's path.
+fn names_of(policy: &Policy, provider: &str, catalog: &Catalog) -> HashMap<String, String> {
+    policy.names(provider, catalog, &[]).into_iter().map(|(name, model)| (model, name)).collect()
 }
 
 async fn reach_of(state: &AppState, provider: &str, viewer: &Viewer<'_>) -> anyhow::Result<Reach> {
