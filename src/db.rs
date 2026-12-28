@@ -14,7 +14,9 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 
 mod intervals;
+mod scores;
 pub(crate) use intervals::{INTERVAL_SECS, MAX_INTERVALS};
+pub use scores::SourceRow;
 
 pub fn now() -> i64 {
     jiff::Timestamp::now().as_second()

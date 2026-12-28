@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::oauth::{TokenResponse, jwt_claims};
 use super::{Credential, Failure, RefreshError, SubProvider};
+use crate::catalog::Listed;
 use crate::config::Endpoints;
 use crate::db::{HeldReset, UsageWindow, now};
 use crate::proxy::set_header;
@@ -297,15 +298,19 @@ pub fn models_request(http: &reqwest::Client, ep: &Endpoints, cred: &Credential,
     req
 }
 
-/// `{"models":[{"slug","supported_in_api","visibility"}]}` -> usable slugs.
-pub fn parse_models(body: &Value) -> Vec<String> {
+/// `{"models":[{"slug","supported_in_api","visibility","supported_reasoning_levels"}]}` -> usable models.
+pub fn parse_models(body: &Value) -> Vec<Listed> {
+    let efforts = |m: &Value| {
+        let levels = m.get("supported_reasoning_levels").and_then(Value::as_array).into_iter().flatten();
+        levels.filter_map(|l| l.get("effort").and_then(Value::as_str).map(str::to_string)).collect()
+    };
     body.get("models")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter(|m| m.get("supported_in_api").and_then(Value::as_bool).unwrap_or(true))
         .filter(|m| m.get("visibility").and_then(Value::as_str) != Some("hide"))
-        .filter_map(|m| m.get("slug").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|m| Some(Listed { id: m.get("slug")?.as_str()?.to_string(), efforts: efforts(m) }))
         .collect()
 }
 
@@ -556,7 +561,7 @@ mod tests {
             {"slug": "gpt-6-codex", "supported_in_api": true},
             {"slug": "hidden", "supported_in_api": true, "visibility": "hide"},
             {"slug": "internal", "supported_in_api": false}]});
-        assert_eq!(parse_models(&body), vec!["gpt-6-codex"]);
+        assert_eq!(parse_models(&body).into_iter().map(|m| m.id).collect::<Vec<_>>(), vec!["gpt-6-codex"]);
     }
 
     #[test]

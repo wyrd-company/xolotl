@@ -7,6 +7,7 @@ mod admin;
 mod budget;
 mod management;
 pub mod session;
+mod trust;
 mod ui;
 
 use std::sync::Arc;
@@ -56,6 +57,10 @@ pub struct AppState {
     pub holds: Arc<Holds>,
     /// Session exchanges exported for analysis, when configured.
     pub export: Option<Arc<crate::export::Exporter>>,
+    /// Published scores of models.
+    pub scores: Arc<crate::scores::Scores>,
+    /// What the owner trusts each model with.
+    pub trust: Arc<crate::trust::Trust>,
 }
 
 impl AppState {
@@ -81,7 +86,8 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .nest("/v0/management", management::router())
-        .nest("/admin", admin::router().merge(session::router()))
+        .nest("/admin", admin::router().merge(session::router()).merge(trust::router()))
+        .route("/models", get(trust::models))
         .route("/{provider}/v1/models", get(models))
         .route("/codex/backend-api/codex/models", get(codex_models))
         .route("/{provider}/{*rest}", any(provider_path))
@@ -220,6 +226,12 @@ pub fn spawn_background(state: AppState) {
             if let Err(e) = s.mcp.reload().await {
                 tracing::warn!(error = %e, "MCP server reload failed");
             }
+            if let Err(e) = s.trust.reload().await {
+                tracing::warn!(error = %format!("{e:#}"), "trust reload failed");
+            }
+            if let Err(e) = s.scores.reload().await {
+                tracing::warn!(error = %format!("{e:#}"), "reload of the keys for scores failed");
+            }
             s.limiter.prune(crate::db::now());
             s.holds.prune();
         }
@@ -230,6 +242,7 @@ pub fn spawn_background(state: AppState) {
         loop {
             tick.tick().await;
             s.catalog.refresh(&s.subs, &s.gateway).await;
+            s.refresh_scores().await;
         }
     });
     // Retry vault writes of refreshed credentials that failed earlier.

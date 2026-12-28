@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::accounts::AccountKind;
+use crate::catalog::{Listed, listed};
 use crate::config::{GatewayConfig, ProviderConfig, ProviderKind, WorkloadIdentity};
 use crate::context::RequestSession;
 use crate::db::Db;
@@ -564,19 +565,13 @@ impl Gateway {
     }
 
     /// The provider's model ids from `GET /v1/models`.
-    pub async fn fetch_models(&self, name: &str) -> Result<Vec<String>> {
+    pub async fn fetch_models(&self, name: &str) -> Result<Vec<Listed>> {
         // The Anthropic API pages its list, 20 models by default.
         let path = if self.kind(name) == Some(ProviderKind::Anthropic) { "/v1/models?limit=1000" } else { "/v1/models" };
         let (resp, _) = self.send(name, Method::GET, path, HeaderMap::new(), reqwest::Body::from(Vec::new())).await?;
         anyhow::ensure!(resp.status().is_success(), "model list returned {}", resp.status());
         let body: Value = resp.json().await?;
-        Ok(body
-            .get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-            .collect())
+        Ok(listed(&body))
     }
 }
 
@@ -715,6 +710,10 @@ fn normalize_mistral(path: &str, obj: &mut serde_json::Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(models: Vec<Listed>) -> Vec<String> {
+        models.into_iter().map(|m| m.id).collect()
+    }
     use crate::secrets::MemoryStore;
     use std::sync::Arc;
     use wiremock::matchers::{body_partial_json, header, method, path};
@@ -776,7 +775,7 @@ mod tests {
         let resp =
             g.execute(&t, Method::POST, "/v1/chat/completions", HeaderMap::new(), json!({"model": "x"}), None, "x", None, None).await;
         assert_eq!(resp.status(), 200);
-        assert_eq!(g.fetch_models("b").await.unwrap(), vec!["m2", "m3"]);
+        assert_eq!(names(g.fetch_models("b").await.unwrap()), vec!["m2", "m3"]);
     }
 
     #[tokio::test]
@@ -816,13 +815,13 @@ mod tests {
         );
         let cfg = |base: &str| ProviderConfig { base_url: Some(base.to_string()), ..Default::default() };
         g.put_provider("p", cfg(&a.uri()), Some("key-a".into()), true).await.unwrap();
-        assert_eq!(g.fetch_models("p").await.unwrap(), vec!["m"]);
+        assert_eq!(names(g.fetch_models("p").await.unwrap()), vec!["m"]);
 
         // Another instance points the account at another server with another key.
         let moved = json!({"kind": "openai-compatible", "base_url": b.uri(), "api_key": "key-b"});
         secrets.put("providers/p", moved.as_object().unwrap().clone()).await.unwrap();
         g.reload().await.unwrap();
-        assert_eq!(g.fetch_models("p").await.unwrap(), vec!["m"], "the new server gets the new key");
+        assert_eq!(names(g.fetch_models("p").await.unwrap()), vec!["m"], "the new server gets the new key");
 
         // Removed by another instance: a new key does not bring it back.
         secrets.put("providers/p", Map::new()).await.unwrap();
@@ -916,7 +915,7 @@ mod tests {
         );
         let cfg = ProviderConfig { kind: ProviderKind::Anthropic, base_url: Some(s.uri()), ..Default::default() };
         g.put_provider("anth", cfg, Some("sk-ant".into()), true).await.unwrap();
-        assert_eq!(g.fetch_models("anth").await.unwrap(), vec!["claude-haiku-5-5"]);
+        assert_eq!(names(g.fetch_models("anth").await.unwrap()), vec!["claude-haiku-5-5"]);
         let sent = &s.received_requests().await.unwrap()[0];
         assert!(sent.headers.get("authorization").is_none());
     }
@@ -967,7 +966,7 @@ mod tests {
         let g = Arc::new(identity_gateway(ProviderKind::Anthropic, identity, &s).await);
         // Concurrent requests share one exchange.
         let (a, b) = tokio::join!(g.fetch_models("wif"), g.fetch_models("wif"));
-        assert_eq!((a.unwrap(), b.unwrap()), (vec!["claude-haiku-5-5".to_string()], vec!["claude-haiku-5-5".to_string()]));
+        assert_eq!((names(a.unwrap()), names(b.unwrap())), (vec!["claude-haiku-5-5".to_string()], vec!["claude-haiku-5-5".to_string()]));
         let models = s.received_requests().await.unwrap().into_iter().filter(|r| r.url.path() == "/v1/models").collect::<Vec<_>>();
         assert!(models.iter().all(|r| r.headers.get("x-api-key").is_none()));
         assert!(!g.has_key(&g.get("wif").unwrap()).await.unwrap());

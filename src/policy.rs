@@ -472,6 +472,12 @@ impl Policy {
         self.allows_provider(provider) && self.model_rule(provider, model).0
     }
 
+    /// Whether the model rules allow `provider/model`, whatever `providers`
+    /// says: for a model that is on no provider of xolotl's.
+    pub fn allows_model_name(&self, provider: &str, model: &str) -> bool {
+        self.model_rule(provider, model).0
+    }
+
     /// Whether keys may use `provider/model` in a session that keeps the
     /// models in `kept`. A kept model stays usable after a rule, its switch or
     /// `deny_other_models` excludes it; one whose provider the policy no

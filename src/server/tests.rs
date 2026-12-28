@@ -26,6 +26,7 @@ mod budget;
 mod context;
 mod holds;
 mod provider_paths;
+mod trust;
 mod usage_intervals;
 
 pub(crate) struct Harness {
@@ -79,6 +80,7 @@ async fn harness_with_secrets(tweak: impl FnOnce(&mut Config), secrets: Secrets)
         grok_auth: uri.clone(),
     };
     cfg.catalog.metadata_url = format!("{uri}/metadata");
+    cfg.scores.endpoints = crate::config::ScoresEndpoints { artificial_analysis: uri.clone(), openrouter: uri.clone() };
     tweak(&mut cfg);
     let db = Db::in_memory().await.unwrap();
     let http = crate::proxy::upstream_client(std::time::Duration::from_secs(30)).unwrap();
@@ -94,6 +96,8 @@ async fn harness_with_secrets(tweak: impl FnOnce(&mut Config), secrets: Secrets)
             .with_catalog(catalog.clone()),
     );
     let mcp = Arc::new(McpHub::new(&cfg, secrets.clone(), db.clone()));
+    let trust = Arc::new(crate::trust::Trust::new(&cfg, secrets.clone()));
+    let scores = Arc::new(crate::scores::Scores::new(cfg.scores.clone(), db.clone(), secrets.clone(), http.clone()));
     let state = AppState {
         cfg: Arc::new(cfg),
         db,
@@ -108,6 +112,8 @@ async fn harness_with_secrets(tweak: impl FnOnce(&mut Config), secrets: Secrets)
         limiter,
         holds: Default::default(),
         export: None,
+        scores,
+        trust,
     };
     Harness { state, admin: "boot".into(), upstream }
 }
@@ -3104,8 +3110,14 @@ async fn account_key_replacement_preserves_identity_and_survives_reload() {
         .expect(2)
         .mount(&h.upstream)
         .await;
-    assert_eq!(subs.fetch_models(SubProvider::OpencodeGo, "example").await.unwrap(), vec!["sample-model"]);
-    assert_eq!(h.state.subs.fetch_models(SubProvider::OpencodeGo, "example").await.unwrap(), vec!["sample-model"]);
+    assert_eq!(
+        subs.fetch_models(SubProvider::OpencodeGo, "example").await.unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec!["sample-model"]
+    );
+    assert_eq!(
+        h.state.subs.fetch_models(SubProvider::OpencodeGo, "example").await.unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec!["sample-model"]
+    );
     assert_eq!(h.state.db.list_accounts(None).await.unwrap().len(), 1);
     let oauth = h.codex_account().await;
     assert_eq!(

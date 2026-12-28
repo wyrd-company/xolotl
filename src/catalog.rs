@@ -55,6 +55,30 @@ const OPENCODE_GO_MESSAGES: &[&str] = &["claude-haiku-5-5", "minimax-m3", "minim
 const OPENCODE_GO_RESPONSES: &[&str] =
     &["grok-4.7", "grok-4.6", "gpt-6-luna", "gpt-5.6-luna", "muse-spark-1.3-contributor", "muse-spark-1.2-contributor"];
 
+/// A model as its provider lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub id: String,
+    /// The efforts the provider says it takes, lowest first. Empty when the
+    /// provider doesn't say.
+    pub efforts: Vec<String>,
+}
+
+/// The efforts in Anthropic's `capabilities.effort`, lowest first.
+const ANTHROPIC_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The models of a `GET /v1/models` answer: `{"data": [{"id", …}]}`.
+pub fn listed(body: &serde_json::Value) -> Vec<Listed> {
+    let models = body.get("data").and_then(serde_json::Value::as_array).into_iter().flatten();
+    models
+        .filter_map(|m| {
+            let effort = &m["capabilities"]["effort"];
+            let efforts = ANTHROPIC_EFFORTS.iter().filter(|e| effort[**e]["supported"] == true).map(|e| e.to_string()).collect();
+            Some(Listed { id: m.get("id")?.as_str()?.to_string(), efforts })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DiscoveryStatus {
     pub refreshed_at: Option<i64>,
@@ -88,6 +112,8 @@ pub struct ModelCatalog {
     metadata: RwLock<crate::metadata::Registry>,
     pricing_attempted_at: RwLock<Option<i64>>,
     codex_entries: RwLock<BTreeMap<String, serde_json::Value>>,
+    /// Provider -> model -> the efforts the provider reports.
+    efforts: RwLock<BTreeMap<String, BTreeMap<String, Vec<String>>>>,
     db: Option<crate::db::Db>,
 }
 
@@ -100,6 +126,7 @@ impl ModelCatalog {
             metadata: Default::default(),
             pricing_attempted_at: Default::default(),
             codex_entries: Default::default(),
+            efforts: Default::default(),
             db: None,
             snapshot: RwLock::new(Arc::new(Snapshot::default())),
         };
@@ -155,6 +182,19 @@ impl ModelCatalog {
             age_secs: registry.fetched_at.map(|at| (crate::db::now() - at).max(0)),
             error: registry.error.clone(),
         }
+    }
+
+    /// The efforts of a model: a configured override, else what its provider
+    /// reports. Empty when neither says.
+    pub fn efforts(&self, provider: &str, model: &str) -> Vec<String> {
+        let configured = self.cfg.metadata.get(&format!("{provider}/{model}")).and_then(|o| o.reasoning_levels.clone());
+        let reported = || self.efforts.read().get(provider).and_then(|models| models.get(model)).cloned();
+        configured.filter(|levels| !levels.is_empty()).or_else(reported).unwrap_or_default()
+    }
+
+    /// The Codex client version that model lists are asked with.
+    pub fn codex_client_version(&self) -> &str {
+        &self.cfg.codex_client_version
     }
 
     /// The model's context window: a configured override, what Codex reports, else its metadata.
@@ -280,7 +320,7 @@ impl ModelCatalog {
             let result = match name.parse::<SubProvider>() {
                 Ok(SubProvider::Codex) => match subs.fetch_codex_catalog(&self.cfg.codex_client_version).await {
                     Ok(body) => {
-                        let names = crate::subscription::codex::parse_models(&body);
+                        let models = crate::subscription::codex::parse_models(&body);
                         let entries = body["models"]
                             .as_array()
                             .into_iter()
@@ -288,7 +328,7 @@ impl ModelCatalog {
                             .filter_map(|m| Some((m["slug"].as_str()?.to_string(), m.clone())))
                             .collect();
                         *self.codex_entries.write() = entries;
-                        Ok(names)
+                        Ok(models)
                     }
                     Err(e) => Err(e),
                 },
@@ -297,7 +337,9 @@ impl ModelCatalog {
             };
             let error = match result {
                 Ok(models) => {
-                    fresh.insert(name.clone(), models.into_iter().collect());
+                    let efforts = models.iter().filter(|m| !m.efforts.is_empty()).map(|m| (m.id.clone(), m.efforts.clone())).collect();
+                    self.efforts.write().insert(name.clone(), efforts);
+                    fresh.insert(name.clone(), models.into_iter().map(|m| m.id).collect());
                     None
                 }
                 Err(e) => {

@@ -1164,6 +1164,8 @@ async fn reload(State(s): State<AppState>, h: HeaderMap) -> Res {
     let accounts = s.subs.sync().await.map_err(internal)?;
     let providers = s.gateway.reload().await.map_err(internal)?;
     s.gateway.invalidate_keys();
+    s.trust.reload().await.map_err(internal)?;
+    s.scores.reload().await.map_err(internal)?;
     refresh_catalog_later(&s);
     ok(json!({"policies": policies, "keys": keys, "accounts": accounts, "provider_accounts": providers}))
 }

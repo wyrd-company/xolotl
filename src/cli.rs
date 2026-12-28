@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::http::StatusCode;
 use clap::{Args, Parser, Subcommand};
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
@@ -17,10 +18,12 @@ use crate::db::Db;
 use crate::gateway::Gateway;
 use crate::keys::KeyManager;
 use crate::limits::Limiter;
+use crate::scores::Source;
 use crate::secrets::Secrets;
 use crate::server::{self, AppState};
 use crate::subscription::{SubProvider, Subscriptions};
 use crate::telemetry;
+use crate::trust::{self, Choice};
 use crate::vault::VaultClient;
 
 #[derive(Parser)]
@@ -79,6 +82,15 @@ pub enum Command {
         /// Include metadata in JSON output (default JSON stays provider -> model names).
         #[arg(long)]
         metadata: bool,
+        #[command(subcommand)]
+        cmd: Option<ModelsCmd>,
+    },
+    /// Show and manage the sources of models' published scores.
+    Scores {
+        #[command(flatten)]
+        remote: Remote,
+        #[command(subcommand)]
+        cmd: Option<ScoresCmd>,
     },
     /// Manage subscription accounts.
     Accounts {
@@ -136,6 +148,68 @@ pub enum Command {
         #[command(flatten)]
         remote: Remote,
     },
+}
+
+#[derive(Subcommand)]
+pub enum ModelsCmd {
+    /// Show what each model is trusted with, or change it for one model.
+    Trust {
+        /// `<provider>/<model>`. Without it, every model is listed.
+        model: Option<String>,
+        /// Trust up to a level: `<work type>=<low|normal|high>`, or `<work type>=none`.
+        #[arg(requires = "model")]
+        trust: Vec<String>,
+        /// The effort that the trust is for. Leave it out for a model without efforts.
+        #[arg(long, requires = "model")]
+        effort: Option<String>,
+        /// A note for whoever chooses a model. An empty one removes it.
+        #[arg(long, requires = "model")]
+        note: Option<String>,
+        /// The model's ID on Artificial Analysis, `none` for no match, or `auto` to match by name.
+        #[arg(long, requires = "model", value_name = "ID")]
+        match_artificial_analysis: Option<String>,
+        /// The model's ID on OpenRouter, `none` for no match, or `auto` to match by name.
+        #[arg(long, requires = "model", value_name = "ID")]
+        match_openrouter: Option<String>,
+        /// The model is one that xolotl doesn't route.
+        #[arg(long, requires = "model")]
+        outside: bool,
+    },
+    /// List the work types that models are trusted with, or add and remove one.
+    WorkTypes {
+        #[command(subcommand)]
+        cmd: Option<WorkTypesCmd>,
+    },
+    /// Show which models are offered for a piece of work, cheapest first.
+    Offered {
+        /// The work type, such as execute or review.
+        work: String,
+        /// low, normal or high.
+        level: String,
+        /// Leave out one maker's models: of a provider, of a model, or by the maker's ID.
+        #[arg(long)]
+        apart_from: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WorkTypesCmd {
+    /// Add a work type.
+    Add { name: String },
+    /// Remove a work type and what models are trusted with for it.
+    Remove { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum ScoresCmd {
+    /// Save a source's API key and fetch its scores. Prompts for the key, or reads it from stdin.
+    SetKey { source: Source },
+    /// Remove a source's API key and all its figures.
+    RemoveKey { source: Source },
+    /// Fetch a source's scores now.
+    Fetch { source: Source },
+    /// Choose the accounts whose new models are a reason to fetch. No account turns it off.
+    FetchFor { accounts: Vec<String> },
 }
 
 #[derive(Subcommand)]
@@ -356,7 +430,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::Keys { remote, cmd } => keys(Client::new(&remote)?, cmd).await,
         Command::Policies { remote, cmd } => policies(Client::new(&remote)?, cmd).await,
-        Command::Models { remote, refresh, metadata } => {
+        Command::Models { remote, cmd: Some(cmd), .. } => models_cmd(Client::new(&remote)?, cmd).await,
+        Command::Scores { remote, cmd } => scores_cmd(Client::new(&remote)?, cmd).await,
+        Command::Models { remote, refresh, metadata, cmd: None } => {
             let c = Client::new(&remote)?;
             if refresh {
                 c.post("/admin/catalog/refresh", json!({})).await?;
@@ -478,6 +554,13 @@ async fn serve(config: Option<PathBuf>) -> Result<()> {
     let mcp = Arc::new(crate::mcp::McpHub::new(&cfg, secrets.clone(), db.clone()));
     let n = mcp.reload().await.context("loading MCP servers from the vault")?;
     tracing::info!(config = cfg.mcp.servers.len(), vault = n, "loaded MCP servers");
+    let trust = Arc::new(crate::trust::Trust::new(&cfg, secrets.clone()));
+    // Trust is advice: a document that can't be read must not stop the proxy.
+    if let Err(e) = trust.reload().await {
+        tracing::error!(error = %format!("{e:#}"), "could not load what models are trusted with; no model is offered");
+    }
+    let scores = Arc::new(crate::scores::Scores::new(cfg.scores.clone(), db.clone(), secrets.clone(), http.clone()));
+    scores.load().await.context("loading the scores of models")?;
     let mut sinks = Vec::new();
     if let Some(ch) = &cfg.export.clickhouse {
         let secret = secrets.get("clickhouse").await.context("reading the clickhouse secret from the vault")?.unwrap_or_default();
@@ -515,6 +598,8 @@ async fn serve(config: Option<PathBuf>) -> Result<()> {
         limiter,
         holds,
         export: export.clone(),
+        scores,
+        trust,
     };
     server::spawn_background(state.clone());
     let subs = state.subs.clone();
@@ -600,6 +685,243 @@ async fn keys(c: Client, cmd: KeysCmd) -> Result<()> {
         KeysCmd::Enable { id } => c.print(c.post(&format!("{}/enable", key_path(&id)?), json!({})).await?),
         KeysCmd::Disable { id } => c.print(c.post(&format!("{}/disable", key_path(&id)?), json!({})).await?),
     }
+}
+
+/// Read the trust document, change it and save it, again when someone else has
+/// saved in between. `change` also gets what the configuration sets.
+async fn change_trust(c: &Client, change: impl Fn(&mut trust::Document, &Value) -> Result<()>) -> Result<Value> {
+    for _ in 0..5 {
+        let mut read = c.get("/admin/trust").await?;
+        let mut document =
+            serde_json::from_value(read["document"].take()).context("the server's trust document is not one of this version")?;
+        change(&mut document, &read["configured"])?;
+        if let Some(saved) = c.put_current("/admin/trust", json!({"version": read["version"], "document": document})).await? {
+            return Ok(saved);
+        }
+    }
+    anyhow::bail!("others keep saving; try again")
+}
+
+fn match_choice(current: Option<Choice>, value: Option<&str>) -> Option<Choice> {
+    match value {
+        None => current,
+        Some("auto") => None,
+        Some("none") => Some(Choice::NoMatch),
+        Some(id) => Some(Choice::Identity(id.to_string())),
+    }
+}
+
+async fn models_cmd(c: Client, cmd: ModelsCmd) -> Result<()> {
+    match cmd {
+        ModelsCmd::Trust { model: None, .. } => {
+            let v = c.get("/admin/trust").await?;
+            if c.json {
+                return c.print(v);
+            }
+            trust_lines(&v["models"]).iter().for_each(|l| println!("{l}"));
+            Ok(())
+        }
+        ModelsCmd::Trust { model: Some(model), trust, effort, note, match_artificial_analysis, match_openrouter, outside } => {
+            let changes =
+                !trust.is_empty() || note.is_some() || match_artificial_analysis.is_some() || match_openrouter.is_some() || outside;
+            anyhow::ensure!(changes || effort.is_none(), "say what the effort is trusted with, such as execute=normal");
+            let mut levels: Vec<(String, Option<trust::Level>)> = Vec::new();
+            for t in &trust {
+                let (work, level) = t.split_once('=').with_context(|| format!("{t:?} is not <work type>=<level>"))?;
+                levels.push((work.to_string(), if level == "none" { None } else { Some(level.parse()?) }));
+            }
+            let v = if changes {
+                change_trust(&c, |document, configured| {
+                    let fixed = configured["models"].as_array().is_some_and(|m| m.iter().any(|m| *m == model.as_str()));
+                    anyhow::ensure!(!fixed, "{model} is set in the configuration file");
+                    let entry = document.models.entry(model.clone()).or_default();
+                    let effort = entry.efforts.entry(effort.as_deref().unwrap_or(trust::DEFAULT_EFFORT).to_string()).or_default();
+                    for (work, level) in &levels {
+                        match level {
+                            Some(level) => effort.insert(work.clone(), *level),
+                            None => effort.remove(work),
+                        };
+                    }
+                    if let Some(note) = &note {
+                        entry.note = note.clone();
+                    }
+                    let matches = &mut entry.matches;
+                    matches.artificial_analysis = match_choice(matches.artificial_analysis.take(), match_artificial_analysis.as_deref());
+                    matches.openrouter = match_choice(matches.openrouter.take(), match_openrouter.as_deref());
+                    entry.outside |= outside;
+                    Ok(())
+                })
+                .await?
+            } else {
+                c.get("/admin/trust").await?
+            };
+            let rows: Vec<&Value> = v["models"].as_array().into_iter().flatten().filter(|r| model_key(r) == model).collect();
+            if c.json {
+                return c.print(json!(rows));
+            }
+            if rows.is_empty() {
+                println!("{model} is in no list, and nothing is said about it");
+            }
+            trust_lines(&json!(rows)).iter().for_each(|l| println!("{l}"));
+            Ok(())
+        }
+        ModelsCmd::WorkTypes { cmd } => {
+            let v = match cmd {
+                None => c.get("/admin/trust").await?,
+                Some(WorkTypesCmd::Add { name }) => {
+                    let name = name.trim();
+                    change_trust(&c, |document, _| {
+                        document.work_types.push(trust::WorkType { id: trust::work_type_id(name), name: name.to_string() });
+                        Ok(())
+                    })
+                    .await?
+                }
+                Some(WorkTypesCmd::Remove { id }) => {
+                    change_trust(&c, |document, configured| {
+                        let fixed = configured["work_types"].as_array().is_some_and(|t| t.iter().any(|t| *t == id.as_str()));
+                        anyhow::ensure!(!fixed, "{id} is set in the configuration file");
+                        anyhow::ensure!(document.work_types.iter().any(|t| t.id == id), "no work type {id:?} has been added");
+                        document.work_types.retain(|t| t.id != id);
+                        document.models.values_mut().flat_map(|e| e.efforts.values_mut()).for_each(|t| {
+                            t.remove(&id);
+                        });
+                        Ok(())
+                    })
+                    .await?
+                }
+            };
+            if c.json {
+                return c.print(v["work_types"].clone());
+            }
+            for t in v["work_types"].as_array().into_iter().flatten() {
+                println!("{:<20} {}", t["id"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""));
+            }
+            Ok(())
+        }
+        ModelsCmd::Offered { work, level, apart_from } => {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("work", &work).append_pair("level", &level);
+            if let Some(maker) = &apart_from {
+                query.append_pair("apart_from", maker);
+            }
+            let v = c.get(&format!("/models?{}", query.finish())).await?;
+            if c.json {
+                return c.print(v);
+            }
+            offer_lines(&v["models"]).iter().for_each(|l| println!("{l}"));
+            Ok(())
+        }
+    }
+}
+
+fn model_key(row: &Value) -> String {
+    format!("{}/{}", row["provider"].as_str().unwrap_or("?"), row["model"].as_str().unwrap_or("?"))
+}
+
+/// The Intelligence Index and the cost of a task.
+fn figures(row: &Value) -> String {
+    let index = row["scores"]["intelligence_index"].as_f64().map_or("-".into(), |n| format!("{n:.0}"));
+    let cost = row["cost_per_task"].as_f64().map_or("-".into(), |n| format!("${n:.2}"));
+    format!("{index:>5} {cost:>8}")
+}
+
+/// Each model with its note, and below it a line for each of its efforts.
+fn trust_lines(rows: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut last = String::new();
+    for row in rows.as_array().into_iter().flatten() {
+        let key = model_key(row);
+        if key != last {
+            let outside = if row["reachable"].is_null() { "  (not through xolotl)" } else { "" };
+            let note = row["note"].as_str().map(|n| format!("  {n}")).unwrap_or_default();
+            out.push(format!("{key}{outside}{note}"));
+            last = key;
+        }
+        let trust = row["trust"].as_object().into_iter().flatten();
+        let trust: Vec<String> = trust.map(|(work, level)| format!("{work}={}", level.as_str().unwrap_or("?"))).collect();
+        let trust = if trust.is_empty() { "not trusted".to_string() } else { trust.join(" ") };
+        out.push(format!("  {:<12} {}  {trust}", row["effort"].as_str().unwrap_or("-"), figures(row)));
+    }
+    out
+}
+
+fn offer_lines(rows: &Value) -> Vec<String> {
+    let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
+    if rows.is_empty() {
+        return vec!["no model is trusted with this".into()];
+    }
+    let line = |r: &Value| {
+        let reach = match r["reachable"].as_bool() {
+            Some(true) => String::new(),
+            Some(false) if r["reachable_at"].is_i64() => format!("  not reachable until {}", fmt_ts(r.get("reachable_at"))),
+            Some(false) => "  not reachable".into(),
+            None => "  not through xolotl".into(),
+        };
+        format!("{:<44} {:<10} {}{reach}", model_key(r), r["effort"].as_str().unwrap_or("-"), figures(r))
+    };
+    rows.iter().map(line).collect()
+}
+
+async fn scores_cmd(c: Client, cmd: Option<ScoresCmd>) -> Result<()> {
+    let source = match cmd {
+        None => None,
+        Some(ScoresCmd::SetKey { source }) => {
+            let key = read_secret(&format!("API key for {}: ", source.name()))?;
+            Some(c.put(&format!("/admin/scores/{}/key", source.as_str()), json!({"api_key": key})).await?)
+        }
+        Some(ScoresCmd::RemoveKey { source }) => Some(c.delete(&format!("/admin/scores/{}/key", source.as_str())).await?),
+        Some(ScoresCmd::Fetch { source }) => Some(c.post(&format!("/admin/scores/{}/fetch", source.as_str()), json!({})).await?),
+        Some(ScoresCmd::FetchFor { accounts }) => {
+            change_trust(&c, |document, configured| {
+                anyhow::ensure!(configured["fetch_for"] != true, "scores.fetch_for is set in the configuration file");
+                document.fetch_for = accounts.clone();
+                Ok(())
+            })
+            .await?;
+            None
+        }
+    };
+    if let Some(source) = source {
+        if c.json {
+            return c.print(source);
+        }
+        source_lines(&source).iter().for_each(|l| println!("{l}"));
+        return Ok(());
+    }
+    let v = c.get("/admin/trust").await?;
+    if c.json {
+        return c.print(json!({"sources": v["sources"], "fetch_for": v["fetch_for"], "accounts": v["accounts"]}));
+    }
+    for source in ["artificial_analysis", "openrouter"] {
+        source_lines(&v["sources"][source]).iter().for_each(|l| println!("{l}"));
+    }
+    let accounts: Vec<&str> = v["fetch_for"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    println!("Fetched when a model is added to: {}", if accounts.is_empty() { "no account".to_string() } else { accounts.join(", ") });
+    Ok(())
+}
+
+fn source_lines(s: &Value) -> Vec<String> {
+    let mut facts: Vec<String> = Vec::new();
+    if s["key"] == true {
+        if s["fetching"] == true {
+            facts.push("fetching".into());
+        }
+        if let Some(v) = s["index_version"].as_f64() {
+            facts.push(format!("Intelligence Index {v}"));
+        }
+        facts.push(if s["fetched_at"].is_i64() { format!("fetched {}", fmt_ts(s.get("fetched_at"))) } else { "not fetched yet".into() });
+        if let Some(left) = s["requests_left"].as_i64() {
+            let until = if s["resets_at"].is_i64() { format!(" until {}", fmt_ts(s.get("resets_at"))) } else { String::new() };
+            facts.push(format!("{left} requests left{until}"));
+        }
+    } else {
+        facts.push("no key".into());
+    }
+    let mut out = vec![format!("{}: {}", s["name"].as_str().unwrap_or("?"), facts.join(" · "))];
+    if let Some(e) = s["error"].as_str() {
+        out.push(format!("  the fetch of {} failed: {e}", fmt_ts(s.get("attempted_at"))));
+    }
+    out
 }
 
 fn issue_summary(v: &Value) -> String {
@@ -1067,6 +1389,20 @@ impl Client {
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
         let resp = req.bearer_auth(&self.token).send().await.with_context(|| format!("connecting to {}", self.url))?;
+        Self::answer(resp).await
+    }
+
+    /// PUT what depends on what was read. `None`: someone has changed it since.
+    async fn put_current(&self, path: &str, body: Value) -> Result<Option<Value>> {
+        let req = self.http.put(format!("{}{path}", self.url)).json(&body).bearer_auth(&self.token);
+        let resp = req.send().await.with_context(|| format!("connecting to {}", self.url))?;
+        if resp.status() == StatusCode::CONFLICT {
+            return Ok(None);
+        }
+        Self::answer(resp).await.map(Some)
+    }
+
+    async fn answer(resp: reqwest::Response) -> Result<Value> {
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
@@ -1123,6 +1459,50 @@ mod tests {
         );
         assert!(unloaded_policy_lines(&json!({"unloaded_policies": []})).is_empty());
         assert!(unloaded_policy_lines(&json!({"version": "older server"})).is_empty());
+    }
+
+    #[test]
+    fn a_model_is_listed_with_its_efforts_and_an_offer_with_its_reach() {
+        let row = |effort: Value, trust: Value, reach: Value| {
+            json!({"provider": "codex", "model": "gpt-mid", "effort": effort, "trust": trust, "note": "Careful.", "reachable": reach,
+                   "reachable_at": null, "cost_per_task": 0.5, "scores": {"intelligence_index": 60.4}})
+        };
+        let rows = json!([
+            row(json!("low"), json!({}), json!(true)),
+            row(json!("high"), json!({"execute": "normal", "review": "low"}), json!(true))
+        ]);
+        assert_eq!(
+            trust_lines(&rows),
+            [
+                "codex/gpt-mid  Careful.",
+                "  low             60    $0.50  not trusted",
+                "  high            60    $0.50  execute=normal review=low"
+            ]
+        );
+        let outside = json!([{"provider": "a", "model": "m", "effort": null, "trust": {}, "reachable": null}]);
+        assert_eq!(trust_lines(&outside), ["a/m  (not through xolotl)", "  -                -        -  not trusted"]);
+        let lines = offer_lines(&json!([row(json!("low"), json!({}), json!(false)), row(json!("low"), json!({}), json!(true))]));
+        assert!(lines[0].ends_with("$0.50  not reachable") && lines[1].ends_with("$0.50"), "{lines:?}");
+        assert_eq!(offer_lines(&json!([])), ["no model is trusted with this"]);
+    }
+
+    #[test]
+    fn a_source_says_its_age_and_what_went_wrong() {
+        assert_eq!(source_lines(&json!({"name": "OpenRouter", "key": false})), ["OpenRouter: no key"]);
+        let s = json!({"name": "Artificial Analysis", "key": true, "index_version": 7.2, "fetched_at": null, "requests_left": 95, "resets_at": null, "error": "no answer"});
+        assert_eq!(
+            source_lines(&s),
+            ["Artificial Analysis: Intelligence Index 7.2 · not fetched yet · 95 requests left", "  the fetch of - failed: no answer"]
+        );
+    }
+
+    #[test]
+    fn a_match_is_kept_unless_it_is_named() {
+        let some = |id: &str| Some(Choice::Identity(id.into()));
+        assert_eq!(match_choice(some("1"), None), some("1"));
+        assert_eq!(match_choice(some("1"), Some("auto")), None);
+        assert_eq!(match_choice(None, Some("none")), Some(Choice::NoMatch));
+        assert_eq!(match_choice(None, Some("2")), some("2"));
     }
 
     #[test]

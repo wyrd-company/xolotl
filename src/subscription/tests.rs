@@ -1106,7 +1106,10 @@ async fn grok_discovers_models_from_the_proxy() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "grok-build"}, {"id": "grok-4.7"}]})))
         .mount(&server)
         .await;
-    assert_eq!(subs.fetch_models(SubProvider::Grok, "unused").await.unwrap(), vec!["grok-build", "grok-4.7"]);
+    assert_eq!(
+        subs.fetch_models(SubProvider::Grok, "unused").await.unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec!["grok-build", "grok-4.7"]
+    );
 }
 
 #[tokio::test]

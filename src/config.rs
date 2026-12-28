@@ -18,6 +18,7 @@ pub struct Config {
     pub subscription: SubscriptionConfig,
     pub gateway: GatewayConfig,
     pub catalog: CatalogConfig,
+    pub scores: ScoresConfig,
     pub mcp: McpConfig,
     pub ui: UiConfig,
     pub sessions: SessionsConfig,
@@ -431,6 +432,11 @@ pub struct CatalogConfig {
     pub static_models: BTreeMap<String, Vec<String>>,
     /// Wire formats for the model lists, keyed by `provider` or `provider/model`.
     pub wires: BTreeMap<String, Vec<crate::catalog::Wire>>,
+    /// Work types beside execute and review: ID -> name.
+    pub work_types: BTreeMap<String, String>,
+    /// `provider/model` -> what its owner trusts it with. Replaces what is
+    /// stored for the model.
+    pub trust: BTreeMap<String, crate::trust::Entry>,
 }
 
 impl Default for CatalogConfig {
@@ -443,7 +449,41 @@ impl Default for CatalogConfig {
             grok_client_version: "1.0.52".into(),
             static_models: BTreeMap::new(),
             wires: BTreeMap::new(),
+            work_types: BTreeMap::new(),
+            trust: BTreeMap::new(),
         }
+    }
+}
+
+/// Published scores of models ([`crate::scores`]).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScoresConfig {
+    /// The age in days at which a copy is fetched again. 0 turns this off.
+    pub fetch_days: u32,
+    /// The accounts whose new models are a reason to fetch. Replaces the
+    /// choice made in the web UI.
+    pub fetch_for: Option<Vec<String>>,
+    /// Upstream URLs; only override for testing or if a source moves.
+    pub endpoints: ScoresEndpoints,
+}
+
+impl Default for ScoresConfig {
+    fn default() -> Self {
+        Self { fetch_days: 7, fetch_for: None, endpoints: ScoresEndpoints::default() }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScoresEndpoints {
+    pub artificial_analysis: String,
+    pub openrouter: String,
+}
+
+impl Default for ScoresEndpoints {
+    fn default() -> Self {
+        Self { artificial_analysis: "https://artificialanalysis.ai".into(), openrouter: "https://openrouter.ai".into() }
     }
 }
 
@@ -821,7 +861,7 @@ pub fn validate_provider_name(name: &str) -> Result<()> {
         "provider name {name:?} is reserved for subscription accounts"
     );
     anyhow::ensure!(
-        !["v0", "v1", "admin", "ui", "assets", "backend-api", "healthz", "readyz", "mcp"].contains(&name),
+        !["v0", "v1", "admin", "ui", "assets", "backend-api", "healthz", "readyz", "mcp", "models"].contains(&name),
         "provider name {name:?} collides with a built-in route"
     );
     Ok(())
@@ -938,6 +978,7 @@ impl Config {
                 );
             }
         }
+        crate::trust::validate_config(self)?;
         for key in self.catalog.wires.keys() {
             anyhow::ensure!(
                 key != "claude" && !key.starts_with("claude/"),

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::catalog::{Listed, listed};
 use crate::config::{Strategy, SubscriptionConfig};
 use crate::context::{self, AccountPin, RequestSession};
 use crate::db::{AccountRow, AccountUsage, Db, HeldReset, UsageWindow, now};
@@ -1380,48 +1381,15 @@ impl Subscriptions {
     }
 
     /// The models the provider serves, asked with the first account that answers.
-    pub async fn fetch_models(&self, provider: SubProvider, codex_client_version: &str) -> Result<Vec<String>> {
+    pub async fn fetch_models(&self, provider: SubProvider, codex_client_version: &str) -> Result<Vec<Listed>> {
         if provider == SubProvider::Codex {
             return Ok(codex::parse_models(&self.fetch_codex_catalog(codex_client_version).await?));
         }
         let rows = self.db.list_accounts(Some(provider.as_str())).await?;
-        let ep = &self.cfg.endpoints;
         let mut last_err = None;
         for row in rows.into_iter().filter(|r| r.enabled && !r.auth_failed) {
-            let cred = match self.credential(&row.id, None).await {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
-                }
-            };
-            let req = match provider {
-                SubProvider::Claude => claude::models_request(&self.http, ep, &cred),
-                SubProvider::Codex => codex::models_request(&self.http, ep, &cred, codex_client_version),
-                SubProvider::Grok => grok::models_request(&self.http, ep, &cred, &self.grok_client_version),
-                SubProvider::OpencodeGo => {
-                    self.http.get(format!("{}/v1/models", ep.opencode_go.trim_end_matches('/'))).bearer_auth(cred.bearer())
-                }
-            };
-            let result: Result<Value> = async {
-                let resp = req.timeout(Duration::from_secs(15)).send().await?;
-                anyhow::ensure!(resp.status().is_success(), "model list returned {}", resp.status());
-                Ok(resp.json().await?)
-            }
-            .await;
-            match result {
-                Ok(body) => {
-                    return Ok(match provider {
-                        SubProvider::Codex => codex::parse_models(&body),
-                        _ => body
-                            .get("data")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-                            .collect(),
-                    });
-                }
+            match self.fetch_account_models(&row, codex_client_version).await {
+                Ok(models) => return Ok(models),
                 Err(e) => last_err = Some(e),
             }
         }
@@ -1429,6 +1397,28 @@ impl Subscriptions {
             Some(e) => Err(e),
             None => anyhow::bail!("no available accounts"),
         }
+    }
+
+    /// The models that one account lists.
+    pub async fn fetch_account_models(&self, account: &AccountRow, codex_client_version: &str) -> Result<Vec<Listed>> {
+        let provider: SubProvider = account.provider.parse()?;
+        let ep = &self.cfg.endpoints;
+        let cred = self.credential(&account.id, None).await?;
+        let req = match provider {
+            SubProvider::Claude => claude::models_request(&self.http, ep, &cred),
+            SubProvider::Codex => codex::models_request(&self.http, ep, &cred, codex_client_version),
+            SubProvider::Grok => grok::models_request(&self.http, ep, &cred, &self.grok_client_version),
+            SubProvider::OpencodeGo => {
+                self.http.get(format!("{}/v1/models", ep.opencode_go.trim_end_matches('/'))).bearer_auth(cred.bearer())
+            }
+        };
+        let resp = req.timeout(Duration::from_secs(15)).send().await?;
+        anyhow::ensure!(resp.status().is_success(), "model list returned {}", resp.status());
+        let body: Value = resp.json().await?;
+        Ok(match provider {
+            SubProvider::Codex => codex::parse_models(&body),
+            _ => listed(&body),
+        })
     }
 
     // ------------------------------------------------------ management call
