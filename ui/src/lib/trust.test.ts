@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { addModel, addType, changes, models, pareto, removeType, setLevel, setMatch, setNote, toggleAccount, typeId, usd, type TrustDocument, type TrustRow } from "./trust";
+import { addModel, addType, changes, models, offer, pareto, removeType, setLevel, setMatch, setNote, toggleAccount, typeId, usd, type TrustDocument, type TrustRow } from "./trust";
 
 const empty: TrustDocument = { work_types: [], fetch_for: [], models: {} };
 
@@ -72,4 +72,17 @@ test("an effort is on the frontier when nothing cheaper scores as high", () => {
 
 test("a cost keeps its first figures", () => {
   expect([null, 0.012, 0.5, 12].map(usd)).toEqual(["–", "$0.012", "$0.50", "$12.00"]);
+});
+
+test("an offer says what was first before the draft, passing over what can't be reached", () => {
+  const down = { ...row("down", "high", 0.1, 90), reachable: false };
+  const [cheap, dear] = [row("cheap", "low", 0.5, 50), row("dear", "high", 2, 80)];
+  const preview = (draft: TrustRow[], saved: TrustRow[]) => {
+    const at = (rows: TrustRow[]) => ({ execute: { low: rows, normal: rows, high: rows } });
+    return { draft: at(draft), saved: at(saved), models: [], matches: {} };
+  };
+  expect(offer(preview([down, cheap, dear], [down, dear]), "execute", "low")).toMatchObject({ first: cheap, changed: true, was: "dear high" });
+  expect(offer(preview([dear], [down, dear]), "execute", "low")).toMatchObject({ first: dear, changed: false });
+  expect(offer(preview([dear], [down]), "execute", "low")).toMatchObject({ changed: true, was: "nothing" });
+  expect(offer(undefined, "execute", "low")).toMatchObject({ rows: [], changed: false });
 });

@@ -20,8 +20,10 @@ import {
   INDEXES,
   LEVELS,
   modelKey,
+  offer,
   rank,
   removeType,
+  rowId,
   setLevel,
   setMatch,
   setNote,
@@ -261,31 +263,37 @@ export function ModelFigures({ model }: { model: Model }) {
 
 const ANY = "any";
 
+/** The head of what is offered, with the maker that is left out of it. */
+export function OfferedHead() {
+  const { view, apart, setApart } = useTrust();
+  const makers = [...new Set(view.models.filter((r) => Object.keys(r.trust).length).flatMap((r) => (r.maker ? [r.maker] : [])))].sort();
+  return (
+    <div className="flex min-h-12 items-center justify-between gap-3 border-b px-4 py-1.5">
+      <h2 className="font-semibold">Offered</h2>
+      <Select value={apart ?? ANY} onValueChange={(v) => setApart(v === ANY ? null : v)}>
+        <SelectTrigger aria-label="Makers" className="h-8 w-auto gap-1.5 px-2.5 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={ANY}>Every maker</SelectItem>
+          {[...new Set([...makers, ...(apart ? [apart] : [])])].map((m) => (
+            <SelectItem key={m} value={m}>
+              Apart from {m}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
 /** What a question gets, for each work type and level. */
 export function Offered() {
-  const { preview, previewError, workTypes, view, apart, setApart } = useTrust();
-  const makers = [...new Set(view.models.filter((r) => Object.keys(r.trust).length).flatMap((r) => (r.maker ? [r.maker] : [])))].sort();
-  const id = (r?: TrustRow) => (r ? `${modelKey(r)} ${r.effort ?? ""}` : "nothing");
+  const { preview, workTypes, view } = useTrust();
   const reachable = (r: TrustRow) => r.reachable !== false;
   return (
     <Card className="gap-0 overflow-hidden py-0" role="region" aria-label="Offered">
-      <div className="flex min-h-12 items-center justify-between gap-3 border-b px-4 py-1.5">
-        <h2 className="font-semibold">Offered</h2>
-        <Select value={apart ?? ANY} onValueChange={(v) => setApart(v === ANY ? null : v)}>
-          <SelectTrigger aria-label="Makers" className="h-8 w-auto gap-1.5 px-2.5 text-xs">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={ANY}>Every maker</SelectItem>
-            {[...new Set([...makers, ...(apart ? [apart] : [])])].map((m) => (
-              <SelectItem key={m} value={m}>
-                Apart from {m}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      {previewError && <p className="bg-danger-muted text-destructive px-4 py-2 text-sm">{previewError.message}</p>}
+      <OfferedHead />
       <table className="w-full table-fixed max-md:block">
         <thead className="border-b text-sm max-md:sr-only">
           <tr>
@@ -307,10 +315,7 @@ export function Offered() {
                 </span>
               </th>
               {LEVELS.map((l) => {
-                const rows = preview?.draft[t.id]?.[l] ?? [];
-                const first = rows.find(reachable);
-                const was = preview?.saved[t.id]?.[l]?.find(reachable);
-                const changed = !!preview && id(first) !== id(was);
+                const { rows, first, was, changed } = offer(preview, t.id, l);
                 // The unreachable ones before the first stay visible: they say why it is not them.
                 const shown = Math.max(3, first ? rows.indexOf(first) + 1 : 0);
                 return (
@@ -319,7 +324,7 @@ export function Offered() {
                     {preview && rows.length === 0 && <p className={cn("text-xs", view.models.some((r) => Object.keys(r.trust).length) ? "text-warning" : "text-muted-foreground")}>Nothing</p>}
                     <ol className="flex flex-col gap-1">
                       {rows.slice(0, shown).map((r) => (
-                        <li key={id(r)} className={cn("flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs", r !== first && "text-muted-foreground")}>
+                        <li key={rowId(r)} className={cn("flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs", r !== first && "text-muted-foreground")}>
                           <span className={cn("font-mono break-all", r === first && "font-medium", !reachable(r) && "line-through")} title={modelKey(r)}>
                             {r.model}
                           </span>
@@ -331,7 +336,7 @@ export function Offered() {
                       ))}
                     </ol>
                     {rows.length > shown && <p className="text-muted-foreground pt-1 text-xs">and {rows.length - shown} more</p>}
-                    {changed && <p className="text-primary pt-1 text-xs">Now: {was ? `${was.model} ${was.effort ?? ""}` : "nothing"}</p>}
+                    {changed && <p className="text-primary pt-1 text-xs">Now: {was}</p>}
                   </td>
                 );
               })}
@@ -440,8 +445,8 @@ const LAYOUTS: [LayoutId, string][] = [
 ];
 
 /** The same bar over each layout, so that nothing moves when the layout changes. */
-export function Bar({ filter, onFilter }: { filter?: string; onFilter?: (f: string) => void }) {
-  const { layout, setLayout, index, setIndex, changes, discard, save, saving, outdated, previewError } = useTrust();
+export function Bar() {
+  const { layout, setLayout, index, setIndex, filter, setFilter, changes, discard, save, saving, outdated, previewError } = useTrust();
   return (
     <div role="region" aria-label="Ratings" className="bg-card sticky top-0 z-20 flex flex-wrap items-center gap-2 rounded-lg border px-4 py-2.5 shadow-sm">
       <div role="group" aria-label="Layout" className="border-input flex h-9 overflow-hidden rounded-md border">
@@ -472,7 +477,7 @@ export function Bar({ filter, onFilter }: { filter?: string; onFilter?: (f: stri
           ))}
         </SelectContent>
       </Select>
-      {onFilter && <Input type="search" aria-label="Filter models" placeholder="Filter, e.g. opus" className="h-9 w-full sm:w-48" value={filter} onChange={(e) => onFilter(e.target.value)} />}
+      <Input type="search" aria-label="Filter models" placeholder="Filter, e.g. opus" className="h-9 w-full sm:w-48" value={filter} onChange={(e) => setFilter(e.target.value)} />
       <AddModel />
       <AddType />
       <span className="grow" />
@@ -485,6 +490,11 @@ export function Bar({ filter, onFilter }: { filter?: string; onFilter?: (f: stri
       <Button size="sm" disabled={!changes || saving || outdated || !!previewError} onClick={save}>
         Save
       </Button>
+      {previewError && (
+        <p role="alert" className="text-destructive basis-full text-sm">
+          {previewError.message}
+        </p>
+      )}
     </div>
   );
 }

@@ -280,11 +280,12 @@ A command that changes the document reads it, changes it and saves it, and does 
 | Layout | Shows |
 |---|---|
 | **Table** | A row for each effort, with its index, cost, speed and a control for each work type. An effort is marked Pareto when no cheaper one scores as high. Above it, what a question gets for each work type and level |
-| **Chart** | Index against cost for each task, with the efforts of a model joined by a line. The selected model's ratings are beside it, and what a question gets above it |
+| **Chart** | Index against cost for each task, with the efforts of a model joined by a line. The filter leaves the scale and the Pareto line as they are for all models. The selected model's ratings are beside it, and what a question gets above it |
 | **By work** | For each work type, a lane for each level with the models a question gets, in their order. Efforts are added, dragged in and removed |
 
 - **One draft for all three.** Switching the layout keeps it. Nothing is in effect until **Save**, and what a question would get is shown before that, from the preview, beside what it gets now. The layout is remembered in the browser, as the policy editor's is.
-- **The bar is the same in each layout:** the layout, the index to show, a filter, **Model**, **Work type**, **Discard** and **Save**.
+- **The bar is the same in each layout:** the layout, the index to show, a filter, **Model**, **Work type**, **Discard** and **Save**. The filter stays when the layout changes, and finds the same models. When a draft can't be saved, the reason is in the bar, and what the last draft without a fault gets stays shown.
+- **What a question gets has one head in each layout,** with the choice of a maker to leave out. Where the draft changes what comes first, it says what comes first now.
 - **Models nobody trusts** are listed below the trusted ones, folded, with their notes. A row moves to the other list when it is saved, not while it is edited.
 - **Accounts to fetch for** are ticked by account, below the sources, under the name that **Accounts** shows.
 - **Each source's match is chosen beside its figures.**

@@ -39,10 +39,10 @@ function api() {
       };
     });
   const types = (document) => [{ id: "execute", name: "Execute" }, { id: "review", name: "Review" }, ...document.work_types];
-  const offers = (document) =>
+  const offers = (document, apart) =>
     Object.fromEntries(types(document).map((t) => [t.id, Object.fromEntries(LEVELS.map((l, i) => [
       l,
-      rows(document).filter((r) => LEVELS.indexOf(r.trust[t.id]) >= i).sort((a, b) => (a.cost_per_task ?? 1e9) - (b.cost_per_task ?? 1e9)),
+      rows(document).filter((r) => LEVELS.indexOf(r.trust[t.id]) >= i && (!apart || (r.maker && r.maker !== apart))).sort((a, b) => (a.cost_per_task ?? 1e9) - (b.cost_per_task ?? 1e9)),
     ]))]));
   const source = (id, name, url) => ({
     name, url, key: state.keys[id], index_version: state.keys[id] && id === "artificial_analysis" ? 1.5 : null, fetched_at: state.keys[id] ? 1_800_000_000 : null,
@@ -59,7 +59,10 @@ function api() {
   const answer = (method, path, body) => {
     if (path === "/admin/session") return [200, { authenticated: true, configured: true, user: "Fixture operator" }];
     if (path === "/admin/status") return [200, { version: "0", vault: { ok: true }, database: { ok: true } }];
-    if (path === "/admin/trust/preview") return [200, { draft: offers(body.document), saved: offers(state.document), models: rows(body.document), matches }];
+    if (path === "/admin/trust/preview") {
+      if (Object.values(body.document.models).some((m) => m.note?.includes("!"))) return [400, { error: { message: "the note has an exclamation mark" } }];
+      return [200, { draft: offers(body.document, body.apart_from), saved: offers(state.document, body.apart_from), models: rows(body.document), matches }];
+    }
     if (path === "/admin/trust" && method === "PUT") {
       if (state.conflict || body.version !== state.version) return [409, { error: { type: "conflict", message: "someone else has saved since you read this; read it again" } }];
       state.saves.push(body);
@@ -85,9 +88,17 @@ async function main() {
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
     const { state, answer } = api();
-    await page.route("**/admin/**", (route) => {
+    let hold = null;
+    await page.route("**/admin/**", async (route) => {
       const request = route.request();
-      const [status, json] = answer(request.method(), new URL(request.url()).pathname, request.postDataJSON());
+      const path = new URL(request.url()).pathname;
+      const [status, json] = answer(request.method(), path, request.postDataJSON());
+      if (hold && request.method() === "GET" && path === "/admin/trust") {
+        const { asked, release } = hold;
+        hold = null;
+        asked();
+        await release;
+      }
       return route.fulfill({ status, json });
     });
     await page.goto(url + "/#/models");
@@ -117,6 +128,7 @@ async function main() {
     assert.deepEqual(await save.boundingBox(), where);
     await lane.getByRole("button", { name: "Remove example-swift high from Execute high" }).click();
     await page.getByRole("region", { name: "Execute normal" }).getByText("example-swift").waitFor();
+    await page.getByRole("region", { name: "Execute normal" }).getByText("Now: example-large high").waitFor();
     await lane.getByText("example-swift").waitFor({ state: "detached" });
     await page.getByRole("region", { name: "Review low" }).getByLabel("Add to Review low").fill("codex/example-swift low");
     await page.getByRole("region", { name: "Review low" }).getByText("example-swift").waitFor();
@@ -126,7 +138,50 @@ async function main() {
     await bar.getByRole("button", { name: "Chart" }).click();
     await page.getByRole("button", { name: "example-swift low" }).click();
     assert.equal(await level("Execute, up to: example-swift low").getByRole("radio", { name: "low" }).isChecked(), true);
-    await bar.getByRole("button", { name: "Table" }).click();
+
+    // So does what narrows them: the filter finds the same models in each,
+    const filter = bar.getByRole("searchbox", { name: "Filter models" });
+    const points = page.getByRole("group", { name: "Intelligence index by cost per task" }).getByRole("button");
+    assert.equal(await points.count(), 4);
+    await filter.fill("large");
+    await points.nth(2).waitFor({ state: "detached" });
+    assert.deepEqual(await points.evaluateAll((all) => all.map((p) => p.getAttribute("aria-label"))), ["example-large low", "example-large high"]);
+    await page.getByRole("combobox", { name: "Model", exact: true }).getByText("codex/example-large").waitFor();
+    await filter.fill("nothing like it");
+    await page.getByText("No model matches.").waitFor();
+    await filter.fill("swift");
+    await bar.getByRole("button", { name: "By work" }).click();
+    assert.equal(await filter.inputValue(), "swift");
+    assert.equal(await page.locator("li[draggable=true]").count(), 2);
+    await filter.fill("");
+
+    // and the maker that is left out can be put back where it is missed.
+    const makers = offered.getByRole("combobox", { name: "Makers" });
+    await makers.click();
+    await page.getByRole("option", { name: "Apart from openai" }).click();
+    const swift = page.getByRole("region", { name: "Execute normal" }).getByText("example-swift");
+    await swift.waitFor({ state: "detached" });
+    for (const layout of ["Table", "Chart", "By work"]) {
+      await bar.getByRole("button", { name: layout }).click();
+      assert.equal(await makers.innerText(), "Apart from openai", layout);
+    }
+    await makers.click();
+    await page.getByRole("option", { name: "Every maker" }).click();
+    await swift.waitFor();
+
+    // Each says why a draft can't be saved.
+    await page.getByRole("button", { name: "Careful." }).click();
+    await page.keyboard.type("!");
+    for (const layout of ["By work", "Chart", "Table"]) {
+      await bar.getByRole("button", { name: layout }).click();
+      await bar.getByRole("alert").getByText("the note has an exclamation mark").waitFor();
+      assert.equal(await save.isDisabled(), true, layout);
+      if (layout === "By work") assert.equal(await swift.isVisible(), true, "the lanes stay");
+    }
+    await page.getByRole("button", { name: "Careful.!" }).click();
+    await page.keyboard.press("Backspace");
+    await page.keyboard.press("Enter");
+    await bar.getByRole("alert").waitFor({ state: "detached" });
 
     // A work type, a model that xolotl doesn't route, a note, and an account.
     await bar.getByRole("button", { name: "Add a work type" }).click();
@@ -143,8 +198,17 @@ async function main() {
     await page.keyboard.type(" And slow.");
     await page.keyboard.press("Enter");
     await page.getByRole("checkbox", { name: "codex Second" }).click();
+    // The page asks again shortly before, and is answered after the save with what was there then.
+    let release;
+    const asked = new Promise((asked) => (hold = { asked, release: new Promise((r) => (release = r)) }));
+    await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await asked;
     await save.click();
     await page.getByText("Saved", { exact: true }).waitFor();
+    release();
+    await page.waitForTimeout(300);
+    // Without waiting for it: the next refresh would bring it back.
+    assert.equal(await level("UI design, up to: example-pro").count(), 1, "a late answer took the place of what was saved");
     assert.deepEqual(state.saves, [{
       version: 1,
       document: {
@@ -192,7 +256,7 @@ async function main() {
       assert.equal(over, 0, `${layout} is ${over}px wider than a phone`);
     }
     assert.deepEqual(errors, []);
-    console.log("Trust drafts, layouts, lanes, conflicts, keys and phone width passed.");
+    console.log("Trust drafts, layouts, filters, lanes, rejections, conflicts, keys and phone width passed.");
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));

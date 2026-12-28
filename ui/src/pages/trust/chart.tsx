@@ -4,6 +4,7 @@
 // ---
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { Empty } from "@/components/layout";
 import { Card } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
@@ -25,7 +26,8 @@ interface Dot {
   y: number;
 }
 
-function Plot({ selected, onSelect }: { selected: string; onSelect: (k: string) => void }) {
+/** The found models, on the scale and with the Pareto line of all of them. */
+function Plot({ found, selected, onSelect }: { found: Model[]; selected: string; onSelect: (k: string) => void }) {
   const { models, index, indexName, workTypes, level, isTrusted } = useTrust();
   const box = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(760);
@@ -51,18 +53,15 @@ function Plot({ selected, onSelect }: { selected: string; onSelect: (k: string) 
   const top = Math.max(bottom + 10, Math.ceil(Math.max(...values) / 10) * 10);
   const x = (c: number) => PAD.l + ((Math.log10(c) - Math.log10(from)) / (Math.log10(to) - Math.log10(from) || 1)) * (w - PAD.l - right);
   const y = (s: number) => PAD.t + ((top - s) / (top - bottom)) * (H - PAD.t - PAD.b);
-  const lines = useMemo(
-    () =>
-      models
-        .map((model) => ({
-          model,
-          dots: model.rows.filter((row) => known.includes(row)).map((row): Dot => ({ model, row, x: x(row.cost_per_task!), y: y(row.scores![index]!) })),
-        }))
-        .filter((l) => l.dots.length),
-    [models, known, index, w],
-  );
-  const best = pareto(known, index);
-  const edge = lines.flatMap((l) => l.dots).filter((d) => best.has(rowId(d.row))).sort((a, b) => a.x - b.x);
+  const place = (row: TrustRow) => ({ x: x(row.cost_per_task!), y: y(row.scores![index]!) });
+  const lines = useMemo(() => {
+    const scored = new Set(known);
+    return found.map((model) => ({ model, dots: model.rows.filter((row) => scored.has(row)).map((row): Dot => ({ model, row, ...place(row) })) })).filter((l) => l.dots.length);
+  }, [found, known, index, w]);
+  const edge = useMemo(() => {
+    const best = pareto(known, index);
+    return known.filter((row) => best.has(rowId(row))).map(place).sort((a, b) => a.x - b.x);
+  }, [known, index, w]);
   const steps = edge.length ? `M${edge[0].x},${edge[0].y}` + edge.slice(1).map((d) => `H${d.x}V${d.y}`).join("") + `H${w - right}` : "";
 
   // Only the trusted ones and the selected one: the rest name themselves under the pointer.
@@ -88,15 +87,15 @@ function Plot({ selected, onSelect }: { selected: string; onSelect: (k: string) 
       const clear = (p: { x: number; y: number }) =>
         !dots.some((d) => d.x > p.x - 8 && d.x < p.x + width + 8 && d.y > p.y - 18 && d.y < p.y + 10) &&
         !taken.some((t) => p.x < t.x + t.w + 6 && t.x < p.x + width + 6 && Math.abs(p.y - t.y) < 15);
-      const place = places.find(clear) ?? places[0];
-      taken.push({ ...place, w: width });
-      return { l, text, ...place };
+      const at = places.find(clear) ?? places[0];
+      taken.push({ ...at, w: width });
+      return { l, text, ...at };
     });
 
   if (!lines.length)
     return (
       <div ref={box} className="text-muted-foreground flex h-60 items-center justify-center text-sm">
-        No scores yet
+        {known.length ? "No scores" : "No scores yet"}
       </div>
     );
   return (
@@ -233,14 +232,15 @@ function Inspector({ model }: { model: Model }) {
 }
 
 export function ChartLayout() {
-  const { models, isTrusted } = useTrust();
+  const { models, isTrusted, isFound } = useTrust();
   const [selected, setSelected] = useState<string | null>(null);
-  const model = models.find((m) => m.key === selected) ?? models.find((m) => isTrusted(m.key)) ?? models[0];
+  const found = useMemo(() => models.filter(isFound), [models, isFound]);
+  const model = found.find((m) => m.key === selected) ?? found.find((m) => isTrusted(m.key)) ?? found[0];
   return (
     <>
       <Bar />
       <Offered />
-      {model && (
+      {model ? (
         <Card className="grid gap-0 py-0 xl:grid-cols-[minmax(0,1fr)_24rem] xl:divide-x">
           <div className="min-w-0 p-4">
             <div className="text-muted-foreground flex gap-4 pb-2 text-xs">
@@ -251,7 +251,7 @@ export function ChartLayout() {
                 <span className="border-muted-foreground size-2.5 rounded-full border-2" /> Not trusted
               </span>
             </div>
-            <Plot selected={model.key} onSelect={setSelected} />
+            <Plot found={found} selected={model.key} onSelect={setSelected} />
           </div>
           <div className="flex flex-col gap-3 p-4 max-xl:border-t">
             <Select value={model.key} onValueChange={setSelected}>
@@ -259,7 +259,7 @@ export function ChartLayout() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {models.map((m) => (
+                {found.map((m) => (
                   <SelectItem key={m.key} value={m.key} className="font-mono text-xs">
                     {m.key}
                     {!isTrusted(m.key) && " · not trusted"}
@@ -269,6 +269,10 @@ export function ChartLayout() {
             </Select>
             <Inspector key={model.key} model={model} />
           </div>
+        </Card>
+      ) : (
+        <Card className="py-0">
+          <Empty>No model matches.</Empty>
         </Card>
       )}
     </>

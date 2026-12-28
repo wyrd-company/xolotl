@@ -42,6 +42,10 @@ interface Trust {
   setIndex: (i: IndexKey) => void;
   apart: string | null;
   setApart: (maker: string | null) => void;
+  filter: string;
+  setFilter: (f: string) => void;
+  /** Whether the filter finds a model, by its name, its name at the source or its note. */
+  isFound: (m: Model) => boolean;
 }
 
 const Context = createContext<Trust | null>(null);
@@ -77,6 +81,7 @@ export function TrustProvider({ view, children }: { view: TrustView; children: R
   const [layout, setLayoutState] = useState<LayoutId>(storedLayout);
   const [index, setIndex] = useState<IndexKey>("intelligence_index");
   const [apart, setApart] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
 
   const document = draft?.document ?? view.document;
   const count = draft ? changes(draft.base, draft.document) : 0;
@@ -88,9 +93,14 @@ export function TrustProvider({ view, children }: { view: TrustView; children: R
     placeholderData: (prev) => prev,
     retry: false,
   });
+  // A draft that is refused leaves what the last one gets, so that its lanes stay.
+  const [shown, setShown] = useState(preview.data);
+  if (preview.data && preview.data !== shown) setShown(preview.data);
 
   const save = useAction(() => put<TrustView>("/admin/trust", { version: draft!.version, document: draft!.document }), {
-    onSuccess: (saved) => {
+    onSuccess: async (saved) => {
+      // One that was asked for before the save would put back what it has replaced.
+      await qc.cancelQueries({ queryKey: ["trust"] });
       qc.setQueryData(["trust"], saved);
       setDraft(null);
       setOutdated(false);
@@ -108,6 +118,7 @@ export function TrustProvider({ view, children }: { view: TrustView; children: R
     const before = (key: string, effort: string, work: string) => rows.get(`${key} ${effort}`)?.[work];
     const fixed = new Set(["execute", "review", ...view.configured.work_types]);
     const own = document.work_types.filter((t) => !fixed.has(t.id));
+    const f = filter.trim().toLowerCase();
     const trusted = new Set(view.models.filter((r) => Object.keys(r.trust).length > 0).map((r) => `${r.provider}/${r.model}`));
     return {
       view,
@@ -123,12 +134,12 @@ export function TrustProvider({ view, children }: { view: TrustView; children: R
       saving: save.isPending,
       outdated,
       workTypes: [...view.work_types.filter((t) => fixed.has(t.id)).map((t) => ({ ...t, fixed: true })), ...own.map((t) => ({ ...t, fixed: false }))],
-      models: models((count > 0 ? preview.data?.models : undefined) ?? view.models, document),
+      models: models((count > 0 ? shown?.models : undefined) ?? view.models, document),
       level: (key, effort, work) => (configured.has(key) ? before(key, effort, work) : document.models[key]?.efforts?.[effort]?.[work]),
       before,
       isConfigured: (key) => configured.has(key),
       isTrusted: (key) => trusted.has(key),
-      preview: preview.data,
+      preview: shown,
       previewError: preview.error,
       layout,
       setLayout: (l) => {
@@ -140,8 +151,11 @@ export function TrustProvider({ view, children }: { view: TrustView; children: R
       setIndex,
       apart,
       setApart,
+      filter,
+      setFilter,
+      isFound: (m) => !f || `${m.key} ${view.matches[m.key]?.artificial_analysis?.title ?? ""} ${document.models[m.key]?.note ?? ""}`.toLowerCase().includes(f),
     };
-  }, [view, document, count, preview.data, preview.error, outdated, save.isPending, layout, index, apart, qc]);
+  }, [view, document, count, shown, preview.error, outdated, save.isPending, layout, index, apart, filter, qc]);
 
   return <Context.Provider value={trust}>{children}</Context.Provider>;
 }

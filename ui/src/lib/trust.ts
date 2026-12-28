@@ -220,6 +220,16 @@ export function changes(saved: TrustDocument, draft: TrustDocument): number {
   return [...new Set([...a.keys(), ...b.keys()])].filter((k) => a.get(k) !== b.get(k)).length;
 }
 
+/** What a question gets, and what the first one was before the draft, when it is another. */
+export function offer(preview: TrustPreview | undefined, work: string, level: Level) {
+  const reachable = (r: TrustRow) => r.reachable !== false;
+  const rows = preview?.draft[work]?.[level] ?? [];
+  const first = rows.find(reachable);
+  const was = preview?.saved[work]?.[level]?.find(reachable);
+  const changed = !!preview && (first && rowId(first)) !== (was && rowId(was));
+  return { rows, first, changed, was: was ? `${was.model} ${was.effort ?? ""}`.trim() : "nothing" };
+}
+
 /** The efforts that no cheaper one scores as high as. */
 export function pareto(rows: TrustRow[], index: IndexKey): Set<string> {
   const id = (r: TrustRow) => `${modelKey(r)} ${effortKey(r.effort)}`;

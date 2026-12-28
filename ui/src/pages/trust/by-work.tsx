@@ -8,10 +8,10 @@ import { X } from "lucide-react";
 import { Empty } from "@/components/layout";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { effortKey, LEVELS, modelKey, rank, rowId, setLevel, usd, type Level, type TrustRow } from "@/lib/trust";
+import { effortKey, LEVELS, modelKey, offer, rank, rowId, setLevel, usd, type Level, type TrustRow } from "@/lib/trust";
 import { cn } from "@/lib/utils";
 
-import { Bar, ModelFigures, ModelName, Note, RemoveType } from "./controls";
+import { Bar, ModelFigures, ModelName, Note, OfferedHead, RemoveType } from "./controls";
 import { useTrust } from "./state";
 
 const EFFORTS = "trust-efforts";
@@ -38,8 +38,7 @@ function Lane({ type, level }: { type: { id: string; name: string }; level: Leve
   const [over, setOver] = useState(false);
   const [text, setText] = useState("");
   const field = useId();
-  const rows = preview?.draft[type.id]?.[level] ?? [];
-  const first = rows.find((r) => r.reachable !== false);
+  const { rows, first, was, changed } = offer(preview, type.id, level);
   const name = `${type.name} ${level}`;
   const put = (id: string) => {
     const row = models.flatMap((m) => m.rows).find((r) => rowId(r) === id);
@@ -62,7 +61,7 @@ function Lane({ type, level }: { type: { id: string; name: string }; level: Leve
         put(e.dataTransfer.getData("text/plain"));
       }}
     >
-      <h3 className="px-1 text-sm font-medium">{level}</h3>
+      <h4 className="text-muted-foreground px-1 text-sm">{level}</h4>
       <ol className="flex flex-col gap-1.5">
         {rows.map((r) => {
           const own = r.trust[type.id] === level;
@@ -88,6 +87,7 @@ function Lane({ type, level }: { type: { id: string; name: string }; level: Leve
           );
         })}
       </ol>
+      {changed && <p className="text-primary px-1 text-xs">Now: {was}</p>}
       <Input
         id={field}
         aria-label={`Add to ${name}`}
@@ -102,30 +102,31 @@ function Lane({ type, level }: { type: { id: string; name: string }; level: Leve
 }
 
 export function ByWorkLayout() {
-  const { models, index, workTypes, level, isConfigured, isTrusted } = useTrust();
-  const [filter, setFilter] = useState("");
-  const f = filter.trim().toLowerCase();
-  const shown = models.filter((m) => !f || m.key.toLowerCase().includes(f));
+  const { models, index, workTypes, level, isConfigured, isTrusted, isFound } = useTrust();
+  const shown = models.filter(isFound);
   const ordered = [...shown.filter((m) => isTrusted(m.key)), ...shown.filter((m) => !isTrusted(m.key))];
   return (
     <>
       <Efforts />
-      <Bar filter={filter} onFilter={setFilter} />
-      <div className="grid gap-6 2xl:grid-cols-2">
-        {workTypes.map((t) => (
-          <Card key={t.id} className="gap-3 p-4">
-            <div className="flex items-center gap-1">
-              <h2 className="font-semibold">{t.name}</h2>
-              <RemoveType type={t} />
+      <Bar />
+      <Card className="gap-0 py-0" role="region" aria-label="Offered">
+        <OfferedHead />
+        <div className="grid gap-x-6 gap-y-4 p-4 2xl:grid-cols-2">
+          {workTypes.map((t) => (
+            <div key={t.id} className="flex min-w-0 flex-col gap-2">
+              <div className="flex min-h-7 items-center gap-1">
+                <h3 className="text-sm font-medium">{t.name}</h3>
+                <RemoveType type={t} />
+              </div>
+              <div className="grid grow gap-3 sm:grid-cols-3">
+                {LEVELS.map((l) => (
+                  <Lane key={l} type={t} level={l} />
+                ))}
+              </div>
             </div>
-            <div className="grid gap-3 sm:grid-cols-3">
-              {LEVELS.map((l) => (
-                <Lane key={l} type={t} level={l} />
-              ))}
-            </div>
-          </Card>
-        ))}
-      </div>
+          ))}
+        </div>
+      </Card>
       <Card className="gap-0 py-0">
         <div className="flex h-12 items-center gap-2 border-b px-4">
           <h2 className="font-semibold">Models</h2>

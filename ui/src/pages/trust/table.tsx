@@ -175,15 +175,12 @@ function List({ title, note, models, children }: { title: string; note?: string;
 const section = "border-b last:border-0 max-md:block";
 
 export function TableLayout() {
-  const { models, isTrusted, isConfigured, document, view, index } = useTrust();
-  const [filter, setFilter] = useState("");
+  const { models, isTrusted, isConfigured, isFound, document, view, index } = useTrust();
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const best = useMemo(() => pareto(models.flatMap((m) => m.rows), index), [models, index]);
-  const f = filter.trim().toLowerCase();
-  const hit = (m: Model) => !f || `${m.key} ${view.matches[m.key]?.artificial_analysis?.title ?? ""} ${document.models[m.key]?.note ?? ""}`.toLowerCase().includes(f);
   // By what is stored, so that a row stays where it is while it is changed.
-  const trusted = models.filter((m) => isTrusted(m.key) && hit(m));
-  const others = models.filter((m) => !isTrusted(m.key) && hit(m));
+  const trusted = models.filter((m) => isTrusted(m.key) && isFound(m));
+  const others = models.filter((m) => !isTrusted(m.key) && isFound(m));
   const stored = view.document.models;
   const isNew = (m: Model) => Object.values(view.sources).some((s) => s.reason === m.model);
   // One that is added or new is open, and then the ones with a note come first.
@@ -194,7 +191,7 @@ export function TableLayout() {
 
   return (
     <>
-      <Bar filter={filter} onFilter={setFilter} />
+      <Bar />
       <Offered />
       {anyTrusted && (
         <List title="Trusted" models={trusted}>
