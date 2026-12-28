@@ -44,6 +44,9 @@ function Plot({ selected, onSelect }: { selected: string; onSelect: (k: string) 
   const [dear, cheap] = [Math.max(...costs), Math.min(...costs)];
   const from = TICKS.filter((t) => t <= cheap).at(-1) ?? cheap;
   const to = TICKS.find((t) => t >= dear) ?? dear;
+  const inRange = TICKS.filter((t) => t >= from && t <= to);
+  // All of them where they fit, else the powers of ten.
+  const shown = (w - PAD.l - right) / inRange.length > 48 ? inRange : inRange.filter((t) => String(t).replace(/[0.]/g, "") === "1");
   const bottom = Math.floor(Math.min(...values) / 10) * 10;
   const top = Math.max(bottom + 10, Math.ceil(Math.max(...values) / 10) * 10);
   const x = (c: number) => PAD.l + ((Math.log10(c) - Math.log10(from)) / (Math.log10(to) - Math.log10(from) || 1)) * (w - PAD.l - right);
@@ -107,7 +110,7 @@ function Plot({ selected, onSelect }: { selected: string; onSelect: (k: string) 
             </text>
           </g>
         ))}
-        {TICKS.filter((t) => t >= from && t <= to && (!narrow || String(t).replace(/[0.]/g, "") === "1")).map((c) => (
+        {shown.map((c) => (
           <text key={c} x={x(c)} y={H - PAD.b + 18} textAnchor="middle" className="fill-muted-foreground tabular-nums">
             ${c}
           </text>
