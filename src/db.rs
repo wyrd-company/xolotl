@@ -66,6 +66,14 @@ impl UsageWindow {
     }
 }
 
+/// Resets of one expiry that an account can still use.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HeldReset {
+    /// Null for resets that do not expire.
+    pub expires_at: Option<i64>,
+    pub count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountUsage {
     pub account_id: String,

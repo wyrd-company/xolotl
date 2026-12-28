@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 mod admin;
+mod budget;
 mod management;
 pub mod session;
 mod ui;
@@ -290,7 +291,7 @@ pub fn presented_key(headers: &HeaderMap) -> Option<String> {
 /// accepts a web UI session (cookie plus CSRF header).
 pub async fn authorize(state: &AppState, headers: &HeaderMap, scope: Scope) -> Result<Principal, Response> {
     let Some(key) = presented_key(headers) else {
-        if matches!(scope, Scope::Admin | Scope::Keys)
+        if matches!(scope, Scope::Admin | Scope::Keys | Scope::Budget)
             && let Some(p) = state.sessions.principal(headers)
         {
             return Ok(p);
@@ -299,6 +300,11 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, scope: Scope) -> R
     };
     match state.keys.authenticate(&key).await {
         Some(p) if p.has_scope(scope) => Ok(p),
+        // Names the key: whoever set up the budget service may have given it another one.
+        Some(p) if scope == Scope::Budget => {
+            let key = p.client_id().unwrap_or("admin");
+            Err(json_error(StatusCode::FORBIDDEN, format!("key {key} lacks the budget scope")))
+        }
         Some(_) => Err(json_error(StatusCode::FORBIDDEN, "key lacks the required scope")),
         None => Err(json_error(StatusCode::UNAUTHORIZED, "invalid API key")),
     }

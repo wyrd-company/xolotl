@@ -36,6 +36,16 @@ pub fn render_all(root: &Path) -> BTreeMap<String, String> {
     out.insert("docs/user/examples/config.example.toml".into(), config_example_raw);
     out.insert("docs/user/examples/devcontainer-policy.toml".into(), devcontainer_policy_raw);
     out.insert(
+        "docs/user/examples/budget-policy.toml".into(),
+        concat!(
+            "# xolotl policies put budget-policy.toml\n",
+            "name = \"budget\"\n",
+            "description = \"Reads usage and holds conversations\"\n",
+            "scopes = [\"budget\"]\n",
+        )
+        .into(),
+    );
+    out.insert(
         "docs/user/examples/hub-policy.toml".into(),
         concat!(
             "# xolotl policies put hub-policy.toml\n",
@@ -647,7 +657,7 @@ fn render_api_reference(openapi_raw: &str) -> String {
     let root = &docs[0];
 
     let mut md = String::new();
-    md.push_str("---\ntitle: HTTP API reference\norder: 21\nproduct: xolotl\n---\n\n");
+    md.push_str("---\ntitle: HTTP API reference\norder: 22\nproduct: xolotl\n---\n\n");
     md.push_str(GENERATED_HEADER);
     md.push_str(
         "Complete product-owned HTTP API reference generated from Xolotl's OpenAPI 3.1 definition ([download http-api.openapi.yml](definitions/http-api.openapi.yml)). Every endpoint is served on the main `server.listen` address (default `http://127.0.0.1:8317`).\n\n",

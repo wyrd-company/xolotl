@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AppState, authorize, json_error};
+use super::{AppState, authorize, budget, json_error};
 use crate::accounts::{AccountKind, AddMethod};
 use crate::catalog::DiscoveryStatus;
 use crate::config::{ProviderConfig, ProviderKind};
@@ -43,6 +43,8 @@ pub fn router() -> Router<AppState> {
         .route("/keys/{policy}/{name}/rotate", post(rotate_key))
         .route("/keys/{policy}/{name}/enable", post(|s, h, p| set_key_disabled(s, h, p, false)))
         .route("/keys/{policy}/{name}/disable", post(|s, h, p| set_key_disabled(s, h, p, true)))
+        // Not under /keys/: any first segment there is a policy name.
+        .route("/key-lookup/{sha256}", get(budget::key_lookup))
         .route("/account-kinds", get(account_kinds))
         .route("/accounts", get(list_accounts).post(add_account))
         .route("/accounts/import", post(import_account))
@@ -62,6 +64,7 @@ pub fn router() -> Router<AppState> {
         .route("/providers/{name}/key", post(set_provider_key))
         .route("/usage", get(usage))
         .route("/usage/intervals", get(usage_intervals))
+        .route("/usage/accounts", get(budget::account_readings))
         .route("/sessions", get(sessions))
         .route("/tools", get(tools))
         .route("/mcp/servers", get(mcp_servers).post(mcp_create_server))
@@ -84,13 +87,13 @@ pub fn router() -> Router<AppState> {
         .route("/status", get(status))
 }
 
-type Res = Result<Response, Response>;
+pub(super) type Res = Result<Response, Response>;
 
 async fn admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     authorize(state, headers, Scope::Admin).await.map(|_| ())
 }
 
-fn internal(e: anyhow::Error) -> Response {
+pub(super) fn internal(e: anyhow::Error) -> Response {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
 }
 
@@ -98,7 +101,7 @@ fn bad(e: anyhow::Error) -> Response {
     json_error(StatusCode::BAD_REQUEST, format!("{e:#}"))
 }
 
-fn ok(v: impl serde::Serialize) -> Res {
+pub(super) fn ok(v: impl serde::Serialize) -> Res {
     Ok(Json(v).into_response())
 }
 
@@ -827,7 +830,7 @@ async fn usage_intervals(
     h: HeaderMap,
     query: Result<Query<UsageIntervalsQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Res {
-    admin(&s, &h).await?;
+    authorize(&s, &h, Scope::Budget).await?;
     let Query(q) = query.map_err(|e| bad(e.into()))?;
     if q.since < 0 || q.since % INTERVAL_SECS != 0 {
         return Err(json_error(StatusCode::BAD_REQUEST, "since must be a nonnegative Unix timestamp divisible by 300"));

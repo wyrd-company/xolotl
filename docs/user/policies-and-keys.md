@@ -95,6 +95,7 @@ A model's switch in the editor writes `models`.
 | `mcp` | The MCP gateway at `/mcp` |
 | `egress` | HTTPS CONNECT on the [forward proxy](forward-proxy.md) |
 | `management` | The T3 Code hubs endpoints (`/v0/management/...`) |
+| `budget` | Read usage intervals, account windows and held resets, and ask whose key a SHA-256 is. Download [budget-policy.toml](examples/budget-policy.toml) |
 | `keys` | Issue, revoke, disable and list client keys under the policies in `key_policies` |
 | `admin` | The admin API, the same as the bootstrap admin token |
 
@@ -103,7 +104,7 @@ A policy that allows MCP servers or lists `key_policies` needs no `providers`.
 A forward proxy key may use a policy with `egress` alone and empty provider and
 MCP server lists. To share a key, add `egress` to a policy with `proxy` or `mcp`.
 The policy editor offers **egress (forward proxy)** under **Scopes**.
-`egress` is incompatible with `admin`, `management` and `keys`.
+`egress` is incompatible with `admin`, `management`, `keys` and `budget`.
 
 For a T3 Code hub credential, use only the `management` scope (download [hub-policy.toml](examples/hub-policy.toml)). This minimal
 policy needs no providers, MCP servers or delegated key policies:

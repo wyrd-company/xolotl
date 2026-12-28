@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::oauth::{TokenResponse, jwt_claims};
 use super::{Credential, Failure, RefreshError, SubProvider};
 use crate::config::Endpoints;
-use crate::db::{UsageWindow, now};
+use crate::db::{HeldReset, UsageWindow, now};
 use crate::proxy::set_header;
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -66,7 +66,9 @@ pub fn prepare(headers: &mut HeaderMap, body: &mut Value, cred: &Credential, pat
     }
 }
 
-pub const SESSION_HEADERS: &[&str] = &["session_id", "session-id", "thread-id"];
+pub const SESSION_HEADERS: &[&str] = &["session_id", "session-id", THREAD_HEADER];
+/// The thread that sends the request. A subagent's differs from the session.
+pub const THREAD_HEADER: &str = "thread-id";
 
 pub fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
     SESSION_HEADERS
@@ -262,23 +264,26 @@ pub fn reset_credits_request(http: &reqwest::Client, ep: &Endpoints, cred: &Cred
     req.header("openai-beta", "codex-1").header("originator", "Codex Desktop")
 }
 
-/// Count available account-wide credits, including credits with no expiry.
-pub fn parse_reset_credits(body: &Value, at: i64) -> anyhow::Result<usize> {
+/// The available account-wide credits, including credits with no expiry.
+pub fn parse_reset_credits(body: &Value, at: i64) -> anyhow::Result<Vec<HeldReset>> {
     let credits = body.get("credits").and_then(Value::as_array).ok_or_else(|| anyhow::anyhow!("missing credits array"))?;
-    let mut count = 0;
+    let mut held = Vec::new();
     for credit in credits {
         let status = credit.get("status").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing credit status"))?;
         let reset_type = credit.get("reset_type").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing credit reset_type"))?;
-        let unexpired = match credit.get("expires_at") {
-            None | Some(Value::Null) => true,
-            Some(Value::String(expiry)) => crate::timestamps::parse_unix_seconds(expiry).is_some_and(|expiry| expiry > at),
-            Some(_) => false,
+        let expires_at = match credit.get("expires_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(expiry)) => match crate::timestamps::parse_unix_seconds(expiry) {
+                Some(expiry) if expiry > at => Some(expiry),
+                _ => continue,
+            },
+            Some(_) => continue,
         };
-        if status == "available" && reset_type == "codex_rate_limits" && unexpired {
-            count += 1;
+        if status == "available" && reset_type == "codex_rate_limits" {
+            held.push(HeldReset { expires_at, count: 1 });
         }
     }
-    Ok(count)
+    Ok(held)
 }
 
 /// The model roster; upstream filters it by the client version it is told.
@@ -500,8 +505,9 @@ mod tests {
         let credit =
             json!({"id": "credit-a", "status": "available", "reset_type": "codex_rate_limits", "expires_at": "2030-01-01T00:00:00Z"});
         let expiry = "2030-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
-        assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry - 1).unwrap(), 1);
-        assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry).unwrap(), 0);
+        let held = |expires_at| HeldReset { expires_at, count: 1 };
+        assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry - 1).unwrap(), [held(Some(expiry))]);
+        assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry).unwrap(), []);
         for field in ["status", "reset_type"] {
             let mut invalid = credit.clone();
             invalid.as_object_mut().unwrap().remove(field);
@@ -510,12 +516,12 @@ mod tests {
         for value in [Value::Null, json!("bad"), json!(42)] {
             let mut changed = credit.clone();
             changed["expires_at"] = value.clone();
-            let expected = if value.is_null() { 2 } else { 1 };
+            let expected = if value.is_null() { vec![held(Some(expiry)), held(None)] } else { vec![held(Some(expiry))] };
             assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone(), changed]}), expiry - 1).unwrap(), expected);
         }
         let mut no_expiry = credit.clone();
         no_expiry.as_object_mut().unwrap().remove("expires_at");
-        assert_eq!(parse_reset_credits(&json!({"credits": [no_expiry]}), expiry).unwrap(), 1);
+        assert_eq!(parse_reset_credits(&json!({"credits": [no_expiry]}), expiry).unwrap(), [held(None)]);
         assert!(parse_reset_credits(&json!({"credits": null}), expiry).is_err());
     }
 
@@ -539,7 +545,9 @@ mod tests {
             "available_count": 2, "total_earned_count": 4
         });
         let at = "2026-07-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
-        assert_eq!(parse_reset_credits(&body, at).unwrap(), 2);
+        let expiry = "2026-07-17T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
+        let held = parse_reset_credits(&body, at).unwrap();
+        assert_eq!(held.iter().map(|r| r.expires_at).collect::<Vec<_>>(), [Some(expiry), None]);
     }
 
     #[test]

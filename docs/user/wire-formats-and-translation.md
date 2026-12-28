@@ -1,6 +1,6 @@
 ---
 title: Wire formats and code mode
-order: 20
+order: 21
 product: xolotl
 ---
 

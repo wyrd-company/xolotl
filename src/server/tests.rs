@@ -22,6 +22,7 @@ use crate::secrets::MemoryStore;
 use crate::subscription::{Credential, SubProvider, auth_index};
 
 mod api_accounts;
+mod budget;
 mod context;
 mod provider_paths;
 mod usage_intervals;

@@ -1,0 +1,4 @@
+# xolotl policies put budget-policy.toml
+name = "budget"
+description = "Reads usage and holds conversations"
+scopes = ["budget"]

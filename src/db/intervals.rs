@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde::Serialize;
 use sqlx::{FromRow, SqliteConnection};
 
-use super::{AccountUsage, Db, UsageWindow, now};
+use super::{AccountUsage, Db, HeldReset, UsageWindow, now};
 
 pub(crate) const INTERVAL_SECS: i64 = 300;
 pub(crate) const MAX_INTERVALS: u16 = 288;
@@ -56,6 +56,24 @@ struct IntervalWindow {
     #[serde(flatten)]
     window: UsageWindow,
     fetched_at: i64,
+}
+
+/// The latest readings of an account.
+#[derive(Debug, Serialize)]
+pub(crate) struct AccountReadings {
+    #[serde(flatten)]
+    account: IntervalAccount,
+    /// Null means the provider reports none, or the last read of them failed.
+    held_resets: Option<Vec<HeldReset>>,
+}
+
+#[derive(FromRow)]
+struct ReadingRow {
+    account_id: String,
+    provider: String,
+    window: Option<String>,
+    fetched_at: Option<i64>,
+    held_resets: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -111,6 +129,37 @@ impl Db {
         .execute(conn)
         .await?;
         Ok(())
+    }
+
+    /// The latest reading of every account's windows, and its held resets.
+    pub(crate) async fn account_readings(&self) -> Result<Vec<AccountReadings>> {
+        let rows: Vec<ReadingRow> = sqlx::query_as(
+            "SELECT a.account_id, a.provider, w.window, w.fetched_at, json_extract(u.raw, '$.held_resets') AS held_resets
+             FROM usage_interval_accounts a
+             LEFT JOIN usage_interval_window_names n ON n.account = a.id
+             LEFT JOIN usage_interval_windows w ON w.id = (
+                 SELECT id FROM usage_interval_windows WHERE account = a.id AND name = n.name ORDER BY starts_at DESC LIMIT 1
+             )
+             LEFT JOIN account_usage u ON u.account_id = a.account_id
+             WHERE a.removed_at IS NULL ORDER BY a.account_id, n.name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut accounts: Vec<AccountReadings> = Vec::new();
+        for row in rows {
+            if accounts.last().is_none_or(|a| a.account.account_id != row.account_id) {
+                // A reset that has expired since the last poll is gone.
+                let mut held_resets: Option<Vec<HeldReset>> = row.held_resets.as_deref().map(serde_json::from_str).transpose()?;
+                held_resets.iter_mut().for_each(|resets| resets.retain(|r| r.expires_at.is_none_or(|at| at > now())));
+                let account = IntervalAccount { account_id: row.account_id, provider: row.provider, windows: None };
+                accounts.push(AccountReadings { account, held_resets });
+            }
+            if let (Some(window), Some(fetched_at)) = (row.window, row.fetched_at) {
+                let reading = IntervalWindow { window: serde_json::from_str(&window)?, fetched_at };
+                accounts.last_mut().expect("account added above").account.windows.get_or_insert_default().push(reading);
+            }
+        }
+        Ok(accounts)
     }
 
     /// A page of UTC-aligned five-minute intervals from an inclusive Unix timestamp.

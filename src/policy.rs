@@ -375,8 +375,8 @@ impl Policy {
             !self.providers.is_empty()
                 || !self.mcp_servers.is_empty()
                 || !self.key_policies.is_empty()
-                || (!self.scopes.is_empty() && self.scopes.iter().all(|s| *s == Scope::Management || *s == Scope::Egress)),
-            "policy must allow at least one provider or MCP server (use * for all), list key_policies, or use only the management or egress scope"
+                || (!self.scopes.is_empty() && self.scopes.iter().all(|s| matches!(s, Scope::Management | Scope::Egress | Scope::Budget))),
+            "policy must allow at least one provider or MCP server (use * for all), list key_policies, or use only the management, egress or budget scope"
         );
         anyhow::ensure!(self.key_policies.is_empty() || self.has_scope(Scope::Keys), "key_policies needs the keys scope");
         anyhow::ensure!(!self.scopes.contains(&Scope::Keys) || !self.key_policies.is_empty(), "the keys scope needs key_policies");
@@ -427,7 +427,7 @@ impl Policy {
     fn validate_egress(&self) -> Result<()> {
         anyhow::ensure!(
             !self.scopes.contains(&Scope::Egress) || self.grants_only_client_use(),
-            "the egress scope cannot be combined with admin, management or keys"
+            "the egress scope cannot be combined with admin, management, keys or budget"
         );
         Ok(())
     }
@@ -438,7 +438,8 @@ impl Policy {
 
     /// Whether a `keys` key may manage this policy's keys, when it lists this
     /// policy. Its keys may use the LLM, MCP and forward proxy endpoints.
-    /// `management` reaches accounts, and `keys` could list wider policies.
+    /// `management` reaches accounts, `keys` could list wider policies, and
+    /// `budget` reads every key's usage and holds its conversations.
     pub fn grants_only_client_use(&self) -> bool {
         self.scopes.iter().all(|s| matches!(s, Scope::Proxy | Scope::Mcp | Scope::Egress))
     }

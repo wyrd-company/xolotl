@@ -46,6 +46,9 @@ pub enum Scope {
     Keys,
     /// Open authenticated HTTPS tunnels on the forward proxy.
     Egress,
+    /// For a budget service: read usage intervals, account windows and held
+    /// resets, ask whose key a digest is, and hold conversations.
+    Budget,
     /// Full administration, except for the forward proxy.
     Admin,
 }
@@ -318,9 +321,11 @@ impl KeyManager {
         if let Some(p) = self.lookup(&hash) {
             return Some(p);
         }
-        if !presented.starts_with(KEY_PREFIX) {
-            return None;
-        }
+        if presented.starts_with(KEY_PREFIX) && self.reload_after_miss().await { self.lookup(&hash) } else { None }
+    }
+
+    /// Reload for a key that is not known here, at most every 10 s. Whether it did.
+    async fn reload_after_miss(&self) -> bool {
         let due = {
             let mut last = self.last_miss_reload.lock();
             let due = last.is_none_or(|t| t.elapsed() >= MISS_RELOAD_INTERVAL);
@@ -329,13 +334,25 @@ impl KeyManager {
             }
             due
         };
-        if due {
-            if let Err(e) = self.reload().await {
-                tracing::warn!(error = %e, "reload after unknown key failed");
-            }
-            return self.lookup(&hash);
+        if due && let Err(e) = self.reload().await {
+            tracing::warn!(error = %e, "reload after unknown key failed");
         }
-        None
+        due
+    }
+
+    /// The client whose key has this SHA-256, now or as the previous key of a
+    /// rotation in its grace period. `None` when no client key has it.
+    pub async fn client_of(&self, hash: &str) -> Option<String> {
+        let known = || {
+            let st = self.state.read();
+            let (id, entry) = st.keys.get_key_value(st.by_hash.get(hash)?)?;
+            let current = entry.hash.as_deref() == Some(hash);
+            (current || entry.previous.as_ref().is_some_and(|(h, until)| h == hash && *until > Timestamp::now())).then(|| id.clone())
+        };
+        match known() {
+            None if self.reload_after_miss().await => known(),
+            client => client,
+        }
     }
 
     pub(crate) fn lookup(&self, hash: &str) -> Option<Principal> {

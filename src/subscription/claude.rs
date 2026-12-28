@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::oauth::TokenResponse;
 use super::{Credential, Failure, RefreshError, SubProvider};
 use crate::config::Endpoints;
-use crate::db::{UsageWindow, now};
+use crate::db::{HeldReset, UsageWindow, now};
 use crate::proxy::set_header;
 
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -145,6 +145,9 @@ fn rewrite_user_id(obj: &mut Map<String, Value>, cred: &Credential, headers: &He
     out.extend(uid);
     meta.insert("user_id".into(), Value::String(Value::Object(out).to_string()));
 }
+
+/// Names the subagent that sends the request, in its conversation's session.
+pub const AGENT_HEADER: &str = "x-claude-code-agent-id";
 
 pub fn session_key(headers: &HeaderMap, body: &Value) -> Option<String> {
     headers.get("x-claude-code-session-id").and_then(|v| v.to_str().ok()).map(str::to_string).or_else(|| {
@@ -359,7 +362,7 @@ pub fn parse_usage(body: &Value) -> Vec<UsageWindow> {
 
 /// Available Claude resets from the usage endpoint's opt-in `cedar_ember`
 /// block. Missing or ineligible offers are unknown. Unusable or malformed grants do not count.
-pub fn parse_reset_credits(body: &Value, at: i64) -> Option<u64> {
+pub fn parse_reset_credits(body: &Value, at: i64) -> Option<Vec<HeldReset>> {
     let block = body.get("cedar_ember")?.as_object()?;
     if !block.get("eligible")?.as_bool()? {
         return None;
@@ -371,7 +374,7 @@ pub fn parse_reset_credits(body: &Value, at: i64) -> Option<u64> {
     };
     let next = block.get("next_grant_id").and_then(Value::as_str);
     let mut has_next = false;
-    let mut count = 0u64;
+    let mut held = Vec::new();
     for grant in grants {
         let Some(id) = grant.get("id").and_then(Value::as_str).filter(|id| {
             !id.is_empty() && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
@@ -386,15 +389,20 @@ pub fn parse_reset_credits(body: &Value, at: i64) -> Option<u64> {
             None | Some(Value::Bool(false)) => {}
             _ => continue,
         }
-        match grant.get("ends_at") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(s)) if crate::timestamps::parse_unix_seconds(s).is_some_and(|t| t > at) => {}
+        let expires_at = match grant.get("ends_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match crate::timestamps::parse_unix_seconds(s) {
+                Some(t) if t > at => Some(t),
+                _ => continue,
+            },
             _ => continue,
-        }
+        };
         has_next |= Some(id) == next;
-        count = count.checked_add(left)?;
+        if left > 0 {
+            held.push(HeldReset { expires_at, count: left });
+        }
     }
-    Some(if has_next { count } else { 0 })
+    Some(if has_next { held } else { Vec::new() })
 }
 
 fn header<'a>(h: &'a reqwest::header::HeaderMap, k: &str) -> Option<&'a str> {
@@ -580,11 +588,12 @@ mod tests {
             {"id": "bad_pause", "resets_left": 8, "usable_now": true, "paused": "false"},
             {"id": "Not Valid", "resets_left": 8, "usable_now": true}
         ]});
-        assert_eq!(parse_reset_credits(&json!({"cedar_ember": block.clone()}), at), Some(5));
+        let held = [HeldReset { expires_at: None, count: 2 }, HeldReset { expires_at: Some(4_070_908_800), count: 3 }];
+        assert_eq!(parse_reset_credits(&json!({"cedar_ember": block.clone()}), at), Some(held.to_vec()));
         block["next_grant_id"] = json!("missing");
-        assert_eq!(parse_reset_credits(&json!({"cedar_ember": block.clone()}), at), Some(0));
-        assert_eq!(parse_reset_credits(&json!({"cedar_ember": {"eligible": true, "next_grant_id": "first"}}), at), Some(0));
-        assert_eq!(parse_reset_credits(&json!({"cedar_ember": {"eligible": true}}), at), Some(0));
+        assert_eq!(parse_reset_credits(&json!({"cedar_ember": block.clone()}), at), Some(vec![]));
+        assert_eq!(parse_reset_credits(&json!({"cedar_ember": {"eligible": true, "next_grant_id": "first"}}), at), Some(vec![]));
+        assert_eq!(parse_reset_credits(&json!({"cedar_ember": {"eligible": true}}), at), Some(vec![]));
         block["eligible"] = json!(false);
         assert_eq!(parse_reset_credits(&json!({"cedar_ember": block}), at), None);
         for body in [json!({}), json!({"cedar_ember": null}), json!({"cedar_ember": {"eligible": true, "grants": "bad"}})] {

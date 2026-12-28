@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Strategy, SubscriptionConfig};
 use crate::context::{self, AccountPin, RequestSession};
-use crate::db::{AccountRow, AccountUsage, Db, UsageWindow, now};
+use crate::db::{AccountRow, AccountUsage, Db, HeldReset, UsageWindow, now};
 use crate::export::Capture;
 use crate::keys::Principal;
 use crate::limits::{Charge, Exceeded, Limiter, Meter};
@@ -278,6 +278,15 @@ pub fn auth_index(account_id: &str) -> String {
 
 fn retry_after(h: &reqwest::header::HeaderMap) -> Option<i64> {
     h.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok()).map(|s| s.ceil() as i64)
+}
+
+/// Keep the resets an account holds in its usage snapshot: how many, and by
+/// expiry. `None`: unknown.
+fn note_held_resets(snapshot: &mut Value, held: Option<Vec<HeldReset>>) -> Result<()> {
+    let count = held.as_ref().and_then(|held| held.iter().try_fold(0u64, |n, r| n.checked_add(r.count)));
+    snapshot["reset_credits"] = serde_json::to_value(count)?;
+    snapshot["held_resets"] = serde_json::to_value(count.and(held))?;
+    Ok(())
 }
 
 impl Subscriptions {
@@ -1292,24 +1301,25 @@ impl Subscriptions {
             anyhow::ensure!(body.is_object(), "Codex usage response is not an object");
             // Credit lookup failures must not discard quota windows or retain an old count.
             let credits = match self.poll_reset_credits(id, cred).await {
-                Ok(count) => Some(count),
+                Ok(held) => Some(held),
                 Err(e) => {
                     tracing::warn!(account = id, error = %e, "reset credit poll failed");
                     None
                 }
             };
-            body["reset_credits"] = serde_json::to_value(credits)?;
+            note_held_resets(&mut body, credits)?;
         }
         if provider == SubProvider::Claude {
             anyhow::ensure!(body.is_object(), "Claude usage response is not an object");
-            body["reset_credits"] = serde_json::to_value(claude::parse_reset_credits(&body, t))?;
+            let held = claude::parse_reset_credits(&body, t);
+            note_held_resets(&mut body, held)?;
         }
         let usage = AccountUsage { account_id: id.to_owned(), fetched_at, windows, raw: Some(body) };
         self.record_usage(provider, usage, None).await;
         self.db.get_usage(id).await?.context("usage vanished")
     }
 
-    async fn poll_reset_credits(&self, id: &str, mut cred: Credential) -> Result<usize> {
+    async fn poll_reset_credits(&self, id: &str, mut cred: Credential) -> Result<Vec<HeldReset>> {
         for attempt in 0..2 {
             let resp = codex::reset_credits_request(&self.http, &self.cfg.endpoints, &cred).timeout(Duration::from_secs(15)).send().await?;
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {

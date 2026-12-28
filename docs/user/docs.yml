@@ -33,6 +33,7 @@ assets:
   - assets/models-catalog.png
   - definitions/configuration.schema.v1.json
   - definitions/http-api.openapi.yml
+  - examples/budget-policy.toml
   - examples/config.example.toml
   - examples/devcontainer-policy.toml
   - examples/hub-policy.toml

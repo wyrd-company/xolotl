@@ -268,12 +268,12 @@ fn downloadable_examples_validate_against_product_parsers() {
     let cfg: xolotl::config::Config = toml::from_str(&cfg_raw).expect("parse docs/user/examples/config.example.toml");
     cfg.validate().expect("validate docs/user/examples/config.example.toml");
 
-    // 2. devcontainer-policy.toml and hub-policy.toml
+    // 2. The policies.
     let known: BTreeSet<String> =
         ["claude", "codex", "grok", "opencode-go", "vercel", "mistral", "local"].into_iter().map(String::from).collect();
     let mcp: BTreeSet<String> = ["github-work", "linear"].into_iter().map(String::from).collect();
 
-    for file in ["devcontainer-policy.toml", "hub-policy.toml"] {
+    for file in ["devcontainer-policy.toml", "hub-policy.toml", "budget-policy.toml"] {
         let raw = std::fs::read_to_string(examples.join(file)).unwrap();
         let policy: xolotl::policy::Policy = toml::from_str(&raw).unwrap_or_else(|e| panic!("parse {file}: {e}"));
         policy.validate(&known, &mcp).unwrap_or_else(|e| panic!("validate {file}: {e}"));

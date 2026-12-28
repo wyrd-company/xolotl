@@ -87,6 +87,52 @@ components:
           items:
             $ref: '#/components/schemas/IntervalAccountWindows'
           description: IntervalAccountWindows objects for subscription accounts present immediately before the interval's end.
+    AccountReadingsList:
+      type: array
+      items:
+        $ref: '#/components/schemas/AccountReadings'
+      description: AccountReadings objects, one for each subscription account.
+    AccountReadings:
+      type: object
+      required: [account_id, provider, windows, held_resets]
+      properties:
+        account_id:
+          type: string
+          description: Subscription account ID.
+        provider:
+          type: string
+          description: Subscription provider.
+        windows:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/IntervalWindowReading'
+          description: IntervalWindowReading objects, one for each window, or null if none was read yet.
+        held_resets:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/HeldReset'
+          description: HeldReset objects, or null if the provider reports none or the last read of them failed.
+    HeldReset:
+      type: object
+      required: [expires_at, count]
+      properties:
+        expires_at:
+          type: [integer, 'null']
+          description: When the resets expire, as Unix seconds, or null if they do not.
+        count:
+          type: integer
+          description: How many resets have this expiry.
+    KeyLookup:
+      type: object
+      required: [status, client_id]
+      properties:
+        status:
+          type: string
+          enum: [known, unknown]
+          description: Whether a client key has the SHA-256.
+        client_id:
+          type: [string, 'null']
+          description: The client key ID, or null if `status` is `unknown`.
     IntervalUsageTotal:
       type: object
       required: [client_id, session_key, provider, account_id, model, requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, api_equivalent_cost, priced_requests, unpriced_requests]
@@ -368,7 +414,7 @@ components:
           type: array
           items:
             type: string
-            enum: [proxy, mcp, egress, management, keys, admin]
+            enum: [proxy, mcp, egress, management, budget, keys, admin]
         mcp_servers:
           type: array
           items:
@@ -764,7 +810,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: All accounts cooling down or policy rate limit exceeded (`Retry-After` set).
+          description: All accounts cooling down, or policy rate limit exceeded (`Retry-After` set).
           content:
             application/json:
               schema:
@@ -857,7 +903,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: Pool cooling down or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools).
+          description: Pool cooling down, or policy rate limit exceeded (includes `x-codex-*` usage headers for Codex pools).
           content:
             application/json:
               schema:
@@ -932,7 +978,7 @@ paths:
               schema:
                 type: string
         '429':
-          description: Pool cooling down or rate limit exceeded.
+          description: Pool cooling down, or rate limit exceeded.
           content:
             application/json:
               schema:
@@ -1012,7 +1058,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: Pool cooling down or policy rate limit exceeded.
+          description: Pool cooling down, or policy rate limit exceeded.
           content:
             application/json:
               schema:
@@ -1172,7 +1218,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '429':
-          description: All accounts cooling down or policy rate limit exceeded (`Retry-After` set).
+          description: All accounts cooling down, or policy rate limit exceeded (`Retry-After` set).
           content:
             application/json:
               schema:
@@ -2244,7 +2290,7 @@ paths:
       tags: [Admin API]
       summary: Report closed five-minute usage intervals
       description: Supply `since` as an inclusive Unix timestamp divisible by 300. `limit` defaults to 288 intervals and accepts 1 to 288. Pass `next_since` on the next call. Each interval contains request totals grouped by client key, session, provider, account and model, plus each account's latest recorded readings before the end. A closed interval is stable while retained. Use `available_from` to detect a gap when the start has aged out.
-      x-scope: admin
+      x-scope: admin or budget
       security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
       parameters:
         - name: since
@@ -2284,7 +2330,72 @@ paths:
               schema:
                 $ref: '#/components/schemas/AdminError'
         '403':
-          description: Credentials lack the admin scope.
+          description: Credentials lack the budget scope. The message names the key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /admin/usage/accounts:
+    get:
+      tags: [Admin API]
+      summary: Read the accounts' latest windows and held resets
+      description: Returns each subscription account with the latest recorded reading of each window and the resets it can still use, by expiry.
+      x-scope: admin or budget
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      responses:
+        '200':
+          description: The accounts, by ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountReadingsList'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the budget scope. The message names the key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+  /admin/key-lookup/{sha256}:
+    get:
+      tags: [Admin API]
+      summary: Find the client key with a SHA-256
+      description: Tells whose key a digest is, so that a client can prove which key it has without sending it. The current key counts, and after a rotation the previous one during its grace period, also while the key is disabled or expired. A digest that no client key has answers `unknown` with status 200.
+      x-scope: admin or budget
+      security: [{ ClientKeyBearer: [] }, { AdminSession: [] }]
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          description: SHA-256 of the client key, 64 hexadecimal characters.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Whose key it is, or `unknown`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyLookup'
+        '400':
+          description: Not a SHA-256 in hexadecimal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '401':
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminError'
+        '403':
+          description: Credentials lack the budget scope. The message names the key.
           content:
             application/json:
               schema:
