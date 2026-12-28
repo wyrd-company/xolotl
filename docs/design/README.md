@@ -6,6 +6,7 @@ These pages describe how xolotl is built and why. For installing, configuring an
 |---|---|
 | [Architecture](architecture.md) | Components, storage split, background tasks, source layout |
 | [Routing and policies](routing.md) | The path each provider has, the model catalog, wire formats, and the models and names a policy allows |
+| [Model trust](model-trust.md) | What an owner trusts each model with, benchmark scores and how rarely they are fetched, matching names, the question an agent asks, the page |
 | [Accounts and account kinds](accounts.md) | The account-kind registry, pool and provider accounts, how accounts are added, provider accounts in OpenBao, adding a kind |
 | [Subscription accounts](subscriptions.md) | Codex, Claude and OpenCode Go accounts: login, token refresh, account selection, failover, usage, T3Code hubs |
 | [Sessions and context](sessions.md) | Session identity, context accounting, the context lock, tool counts |
