@@ -688,18 +688,31 @@ async fn keys(c: Client, cmd: KeysCmd) -> Result<()> {
 }
 
 /// Read the trust document, change it and save it, again when someone else has
-/// saved in between. `change` also gets what the configuration sets.
+/// saved in between. `change` also gets everything that was read.
 async fn change_trust(c: &Client, change: impl Fn(&mut trust::Document, &Value) -> Result<()>) -> Result<Value> {
     for _ in 0..5 {
         let mut read = c.get("/admin/trust").await?;
         let mut document =
             serde_json::from_value(read["document"].take()).context("the server's trust document is not one of this version")?;
-        change(&mut document, &read["configured"])?;
+        change(&mut document, &read)?;
         if let Some(saved) = c.put_current("/admin/trust", json!({"version": read["version"], "document": document})).await? {
             return Ok(saved);
         }
     }
     anyhow::bail!("others keep saving; try again")
+}
+
+/// Refuse to rate an effort that a model doesn't have, when its efforts are known.
+fn check_effort(read: &Value, model: &str, effort: Option<&str>) -> Result<()> {
+    let rows = read["models"].as_array().into_iter().flatten().filter(|r| model_key(r) == model);
+    let known: Vec<&str> = rows.filter_map(|r| r["effort"].as_str()).collect();
+    if known.is_empty() || effort.is_some_and(|e| known.contains(&e)) {
+        return Ok(());
+    }
+    match effort {
+        Some(effort) => anyhow::bail!("{model} has no effort {effort:?}: use {}", known.join(", ")),
+        None => anyhow::bail!("say which effort with --effort: {}", known.join(", ")),
+    }
 }
 
 fn match_choice(current: Option<Choice>, value: Option<&str>) -> Option<Choice> {
@@ -731,9 +744,12 @@ async fn models_cmd(c: Client, cmd: ModelsCmd) -> Result<()> {
                 levels.push((work.to_string(), if level == "none" { None } else { Some(level.parse()?) }));
             }
             let v = if changes {
-                change_trust(&c, |document, configured| {
-                    let fixed = configured["models"].as_array().is_some_and(|m| m.iter().any(|m| *m == model.as_str()));
+                change_trust(&c, |document, read| {
+                    let fixed = read["configured"]["models"].as_array().is_some_and(|m| m.iter().any(|m| *m == model.as_str()));
                     anyhow::ensure!(!fixed, "{model} is set in the configuration file");
+                    if !levels.is_empty() {
+                        check_effort(read, &model, effort.as_deref())?;
+                    }
                     let entry = document.models.entry(model.clone()).or_default();
                     let effort = entry.efforts.entry(effort.as_deref().unwrap_or(trust::DEFAULT_EFFORT).to_string()).or_default();
                     for (work, level) in &levels {
@@ -777,8 +793,8 @@ async fn models_cmd(c: Client, cmd: ModelsCmd) -> Result<()> {
                     .await?
                 }
                 Some(WorkTypesCmd::Remove { id }) => {
-                    change_trust(&c, |document, configured| {
-                        let fixed = configured["work_types"].as_array().is_some_and(|t| t.iter().any(|t| *t == id.as_str()));
+                    change_trust(&c, |document, read| {
+                        let fixed = read["configured"]["work_types"].as_array().is_some_and(|t| t.iter().any(|t| *t == id.as_str()));
                         anyhow::ensure!(!fixed, "{id} is set in the configuration file");
                         anyhow::ensure!(document.work_types.iter().any(|t| t.id == id), "no work type {id:?} has been added");
                         document.work_types.retain(|t| t.id != id);
@@ -872,8 +888,8 @@ async fn scores_cmd(c: Client, cmd: Option<ScoresCmd>) -> Result<()> {
         Some(ScoresCmd::RemoveKey { source }) => Some(c.delete(&format!("/admin/scores/{}/key", source.as_str())).await?),
         Some(ScoresCmd::Fetch { source }) => Some(c.post(&format!("/admin/scores/{}/fetch", source.as_str()), json!({})).await?),
         Some(ScoresCmd::FetchFor { accounts }) => {
-            change_trust(&c, |document, configured| {
-                anyhow::ensure!(configured["fetch_for"] != true, "scores.fetch_for is set in the configuration file");
+            change_trust(&c, |document, read| {
+                anyhow::ensure!(read["configured"]["fetch_for"] != true, "scores.fetch_for is set in the configuration file");
                 document.fetch_for = accounts.clone();
                 Ok(())
             })
@@ -1494,6 +1510,19 @@ mod tests {
             source_lines(&s),
             ["Artificial Analysis: Intelligence Index 7.2 · not fetched yet · 95 requests left", "  the fetch of - failed: no answer"]
         );
+    }
+
+    #[test]
+    fn an_effort_that_a_model_does_not_have_is_refused() {
+        let row = |model: &str, effort: Value| json!({"provider": "codex", "model": model, "effort": effort});
+        let read = json!({"models": [row("m", json!("low")), row("m", json!("high")), row("plain", Value::Null)]});
+        let check = |model: &str, effort: Option<&str>| check_effort(&read, model, effort).map_err(|e| e.to_string());
+        assert_eq!(check("codex/m", Some("high")), Ok(()));
+        assert_eq!(check("codex/m", Some("hihg")), Err("codex/m has no effort \"hihg\": use low, high".into()));
+        assert_eq!(check("codex/m", None), Err("say which effort with --effort: low, high".into()));
+        for (model, effort) in [("codex/plain", None), ("codex/plain", Some("high")), ("elsewhere/new", None)] {
+            assert_eq!(check(model, effort), Ok(()), "nothing is known of the efforts of {model}");
+        }
     }
 
     #[test]

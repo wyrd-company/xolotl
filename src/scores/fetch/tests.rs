@@ -243,7 +243,26 @@ async fn removing_a_key_removes_its_figures_also_from_a_fetch_that_is_running() 
 }
 
 #[tokio::test]
-async fn a_fetch_whose_key_is_gone_asks_for_no_further_page_and_still_tells_the_limit() {
+async fn a_fetch_whose_key_is_gone_asks_for_no_further_page() {
+    let b = Bench::new().await;
+    let first = ResponseTemplate::new(200)
+        .insert_header("x-ratelimit-remaining", "50")
+        .set_body_json(aa_page(vec![high("1", "Example Large", "example-large")], 1, true, 7.2))
+        .set_delay(Duration::from_millis(300));
+    Mock::given(path(LIST)).and(query_param("page", "1")).respond_with(first).mount(&b.source).await;
+    b.page(2, aa_page(vec![high("2", "Example Small", "example-small")], 2, false, 7.2), 49).await;
+    let scores = b.start().await;
+    scores.set_key(AA, "key-1").await.unwrap();
+    let (fetched, ()) = tokio::join!(scores.fetch(AA, None), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        scores.remove_key(AA).await.unwrap();
+    });
+    fetched.unwrap();
+    assert_eq!(b.requests().await, 1);
+}
+
+#[tokio::test]
+async fn a_fetch_whose_key_is_gone_still_tells_the_limit() {
     let b = Bench::new().await;
     let slow = ResponseTemplate::new(200)
         .insert_header("x-ratelimit-remaining", "0")
@@ -299,6 +318,9 @@ async fn a_copy_without_a_key_is_not_served_and_goes() {
     let scores = b.start().await;
     scores.set_key(AA, "key-1").await.unwrap();
     scores.fetch(AA, None).await.unwrap();
+    scores.slots.write().get_mut(&AA).unwrap().key = None;
+    assert!(scores.copy(AA).is_none(), "the copy is still there, and is not served");
+    assert_eq!(scores.view(AA).index_version, None);
     // The process ended after the key was deleted and before the copy was.
     b.secrets.delete("scores/artificial-analysis").await.unwrap();
     let scores = b.start().await;
