@@ -156,10 +156,13 @@ components:
           description: When the conversation may go on, as Unix seconds. The client is told. The hold does not end by itself then.
         quiet_since_ms:
           type: [integer, 'null']
-          description: Since when the caller believes the conversation is quiet, in Unix milliseconds. Required without `wait_until_ms`. If a request of the conversation finished later, the hold is not taken up.
+          description: Since when the caller believes the conversation is quiet, in Unix milliseconds on xolotl's clock (computed from `HoldsAnswer.now_ms`). Required without `wait_until_ms` or `asked_at_ms`. If a request of the conversation finished later, the hold is not taken up.
         wait_until_ms:
           type: [integer, 'null']
-          description: When the hook that asks for the hold stops waiting, in Unix milliseconds. Required without `quiet_since_ms`. The hold is not taken up later. Without `quiet_since_ms`, xolotl waits until then for a request in flight to end.
+          description: When the hook that asks for the hold stops waiting, in Unix milliseconds on xolotl's clock (computed from `HoldsAnswer.now_ms`). Required without `quiet_since_ms` or `asked_at_ms`. The hold is not taken up later. Without `quiet_since_ms`, xolotl waits until then for a request in flight to end.
+        asked_at_ms:
+          type: [integer, 'null']
+          description: When the hook that asks for the hold asked, in Unix milliseconds on xolotl's clock (computed from `HoldsAnswer.now_ms`). Required without `quiet_since_ms` or `wait_until_ms`. If a request of the conversation began later (in flight or finished), the hold is answered `busy`. A request that began earlier does not count. Since 0.9.5.
     HoldSet:
       type: object
       required: [holds]
@@ -172,7 +175,7 @@ components:
           description: Every Hold there is to be, one for each conversation. An empty list ends all holds.
     HoldsAnswer:
       type: object
-      required: [holds, refusals]
+      required: [holds, refusals, now_ms]
       properties:
         holds:
           type: array
@@ -184,6 +187,9 @@ components:
           items:
             $ref: '#/components/schemas/HoldRefusal'
           description: HoldRefusal objects logged after `refusals_after`, oldest first, at most 500. A refusal is saved before its client gets the answer. If that takes more than a second, the client gets the answer first, and the refusal is in a later list. One that can't be saved is in none, and xolotl logs an error with the hold.
+        now_ms:
+          type: integer
+          description: Xolotl's wall clock when it built the answer (after any wait and after reading refusals), in Unix milliseconds. Use it to translate hold times onto xolotl's clock (`now_ms` less the caller's arrival time) and to compute each refusal's age (`now_ms - refused_at_ms`). Since 0.9.5.
     HoldStatus:
       type: object
       required: [id, status]
@@ -194,7 +200,7 @@ components:
         status:
           type: string
           enum: [held, busy, late]
-          description: '`held` - the conversation is refused. `busy` - a request is in flight or finished after `quiet_since_ms`, so the hold is forgotten. `late` - `wait_until_ms` has passed or a later change cleared the hold, so it is forgotten.'
+          description: '`held` - the conversation is refused. `busy` - a request is in flight, began after `asked_at_ms`, or finished after `quiet_since_ms`, so the hold is forgotten. `late` - `wait_until_ms` has passed or a later change cleared the hold, so it is forgotten.'
     HoldRefusal:
       type: object
       required: [id, hold_id, client_id, session_key, provider, model, refused_at_ms]
@@ -219,7 +225,7 @@ components:
           description: The model the request named.
         refused_at_ms:
           type: integer
-          description: When the request was refused, in Unix milliseconds.
+          description: When the request was refused, in Unix milliseconds on xolotl's clock. Subtract from `HoldsAnswer.now_ms` for its age.
     IntervalUsageTotal:
       type: object
       required: [client_id, session_key, provider, account_id, model, requests, input_tokens, output_tokens, cached_tokens, cache_write_tokens, api_equivalent_cost, priced_requests, unpriced_requests]
@@ -3155,7 +3161,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/HoldsAnswer'
         '400':
-          description: A hold has no ID, neither `quiet_since_ms` nor `wait_until_ms`, or a `session_key` that is not a digest, or two holds have one ID or conversation. Nothing changed.
+          description: A hold has no ID, none of `quiet_since_ms`, `wait_until_ms` and `asked_at_ms`, or a `session_key` that is not a digest, or two holds have one ID or conversation. Nothing changed.
           content:
             application/json:
               schema:
@@ -3213,7 +3219,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/HoldsAnswer'
         '400':
-          description: The `id` differs from the URL's, `session_key` is not a digest, or both `quiet_since_ms` and `wait_until_ms` are missing. Nothing changed.
+          description: The `id` differs from the URL's, `session_key` is not a digest, or all of `quiet_since_ms`, `wait_until_ms` and `asked_at_ms` are missing. Nothing changed.
           content:
             application/json:
               schema:
