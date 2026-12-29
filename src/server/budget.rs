@@ -53,7 +53,7 @@ fn conflict(e: Conflict) -> Response {
 }
 
 /// What became of the holds sent, the requests refused since the last
-/// refusal the caller has, and xolotl's wall clock when it built the answer.
+/// refusal the caller has, and xolotl's holds clock when it built the answer.
 async fn answer(s: &AppState, holds: Vec<Answer>, q: &RefusalsQuery) -> Res {
     let refusals = s.db.refusals_after(q.refusals_after).await.map_err(internal)?;
     ok(json!({"holds": holds, "refusals": refusals, "now_ms": s.holds.now_ms()}))

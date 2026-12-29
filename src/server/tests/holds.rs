@@ -491,7 +491,6 @@ async fn every_holds_answer_carries_now_ms_taken_after_waiting_and_reading_refus
     let put_one = g.ask("PUT", "/admin/holds/a", Some(with(hold("a", &session), "quiet_since_ms", 1_700_000_000_000))).await;
     assert_eq!(put_one["now_ms"], json!(1_700_000_000_000_i64));
 
-    // Refusal is logged at T1; answer built at T2 returns now_ms == T2 so caller computes age = T2 - T1.
     clock.store(1_700_000_001_234, Ordering::SeqCst);
     assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "conversation")]).await.0, 429);
 
@@ -499,10 +498,8 @@ async fn every_holds_answer_carries_now_ms_taken_after_waiting_and_reading_refus
     let set_ans = g.ask("PUT", "/admin/holds?refusals_after=0", Some(json!({"holds": []}))).await;
     assert_eq!(set_ans["now_ms"], json!(1_700_000_005_000_i64));
     assert_eq!(set_ans["refusals"][0]["refused_at_ms"], json!(1_700_000_001_234_i64));
-    let age = set_ans["now_ms"].as_i64().unwrap() - set_ans["refusals"][0]["refused_at_ms"].as_i64().unwrap();
-    assert_eq!(age, 3_766);
 
-    // DELETE also returns now_ms (usable to read xolotl's clock without changing holds).
+    // DELETE also returns now_ms (the safe way to take a first or post-failure clock reading).
     clock.store(1_700_000_009_000, Ordering::SeqCst);
     let del_ans = g.ask("DELETE", "/admin/holds/unused", None).await;
     assert_eq!(del_ans["now_ms"], json!(1_700_000_009_000_i64));
@@ -528,6 +525,63 @@ async fn every_holds_answer_carries_now_ms_taken_after_waiting_and_reading_refus
     assert_eq!(status, 200);
     assert_eq!(answer["holds"][0]["status"], "held");
     assert_eq!(answer["now_ms"], json!(1_800_000_000_400_i64), "now_ms is taken after the wait settles");
+
+    // When the clock advances while the refusal query runs, now_ms reflects the time AFTER the query.
+    let dir = tempfile::tempdir().unwrap();
+    let db = g.on_disk(dir.path()).await;
+    let max_conns = db.pool.options().get_max_connections();
+    let mut held_conns = Vec::with_capacity(max_conns as usize);
+    for _ in 0..max_conns {
+        held_conns.push(db.pool.acquire().await.unwrap());
+    }
+    clock.store(1_700_000_010_000, Ordering::SeqCst);
+    let release_after_advance = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        clock.store(1_700_000_010_500, Ordering::SeqCst);
+        drop(held_conns);
+    };
+    let ((status, query_ans), ()) =
+        tokio::join!(g.h.call("DELETE", "/admin/holds/unused?refusals_after=0", Some(&g.budget), None), release_after_advance);
+    assert_eq!(status, 200);
+    assert_eq!(query_ans["now_ms"], json!(1_700_000_010_500_i64), "now_ms is taken after reading refusals");
+}
+
+#[tokio::test]
+async fn each_refusal_is_tied_to_its_turn_by_hold_id_across_turn_boundaries() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    // Independent xolotl clock and caller clock, with two turns separated by 10 ms and a
+    // poll answered 60 ms later: each refusal is tied unambiguously to its turn by hold_id.
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let xolotl_clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let cf = xolotl_clock.clone();
+    g.h.state.holds = Arc::new(Holds::with_clock(move || cf.load(Ordering::SeqCst)));
+    let session = claude("conversation");
+    let own = [("x-claude-code-session-id", "conversation")];
+
+    // Turn 1 refused under hold "turn-1" at t = 100.
+    xolotl_clock.store(1_700_000_000_100, Ordering::SeqCst);
+    assert_eq!(g.put(with(hold("turn-1", &session), "quiet_since_ms", 1_700_000_000_100)).await, "held");
+    assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
+
+    // Turn 2 begins 10 ms later and is refused under its own hold ID "turn-2" at t = 120.
+    xolotl_clock.store(1_700_000_000_110, Ordering::SeqCst);
+    let set = json!({"holds": [with(hold("turn-2", &session), "quiet_since_ms", 1_700_000_000_110)]});
+    assert_eq!(g.ask("PUT", "/admin/holds?refusals_after=999999", Some(set)).await["holds"], json!([{"id": "turn-2", "status": "held"}]));
+    xolotl_clock.store(1_700_000_000_120, Ordering::SeqCst);
+    assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
+
+    // Poll runs 60 ms later: both refusals arrive together, ordered and tied to their turns by hold_id.
+    xolotl_clock.store(1_700_000_000_180, Ordering::SeqCst);
+    let ans = g.ask("DELETE", "/admin/holds/unused?refusals_after=0", None).await;
+    let refusals = ans["refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 2);
+    assert_eq!(refusals[0]["hold_id"], "turn-1");
+    assert_eq!(refusals[1]["hold_id"], "turn-2");
+    assert!(refusals[0]["id"].as_i64().unwrap() < refusals[1]["id"].as_i64().unwrap());
+    assert_eq!(refusals[0]["refused_at_ms"], json!(1_700_000_000_100_i64));
+    assert_eq!(refusals[1]["refused_at_ms"], json!(1_700_000_000_120_i64));
+    assert_eq!(ans["now_ms"], json!(1_700_000_000_180_i64));
 }
 
 #[tokio::test]
@@ -540,7 +594,8 @@ async fn asked_at_ms_over_http_catches_started_turns_and_ignores_dropped_suggest
     g.h.state.holds = Arc::new(Holds::with_clock(move || clock_fn.load(Ordering::SeqCst)));
     let session = claude("conversation");
 
-    // Request starts at T0 (before hook asks at T0 + 100), finishes at T0 + 200: ignored by asked_at_ms.
+    // Request starts at T0 + 50 (strictly before hook asks at T0 + 100), finishes at T0 + 200: ignored by asked_at_ms.
+    clock.store(1_700_000_000_050, Ordering::SeqCst);
     let in_flight = g.h.state.holds.admit("dev/client", &session).unwrap();
     clock.store(1_700_000_000_200, Ordering::SeqCst);
     in_flight.end();
@@ -550,8 +605,8 @@ async fn asked_at_ms_over_http_catches_started_turns_and_ignores_dropped_suggest
     assert_eq!(g.put(asked_only).await, "held");
     g.ask("DELETE", "/admin/holds/a", None).await;
 
-    // Request starts at T0 + 300 (after hook asked at T0 + 250) and already finished: busy.
-    clock.store(1_700_000_000_300, Ordering::SeqCst);
+    // Request starts at T0 + 250 (same millisecond as asked_at_ms = T0 + 250): busy.
+    clock.store(1_700_000_000_250, Ordering::SeqCst);
     assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "conversation")]).await.0, 200);
     clock.store(1_700_000_000_400, Ordering::SeqCst);
     let mut hook_hold = from_hook("b", &session, 1_700_000_005_000);
@@ -561,29 +616,37 @@ async fn asked_at_ms_over_http_catches_started_turns_and_ignores_dropped_suggest
 }
 
 #[tokio::test]
-async fn a_restart_remembers_when_each_conversation_s_last_request_began() {
-    let mut g = Gateway::new(Duration::from_millis(200)).await;
-    let before_start = now_ms() - 50;
-    let (state, key) = (g.h.state.clone(), g.agent.clone());
-    let req = tokio::spawn(async move { turn(&state, &key, CLAUDE, &[("x-claude-code-session-id", "active")]).await });
-    g.upstream_has(1).await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let during_request = now_ms();
-    assert_eq!(req.await.unwrap().0, 200);
-    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "idle"), ("x-claude-code-agent-id", "child")]).await.0, 200);
-    assert_eq!(g.put(hold("r", &claude("refused"))).await, "held");
-    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "refused")]).await.0, 429);
-    g.logged(3).await;
+async fn a_restart_answers_busy_for_asked_at_ms_before_startup_and_seeds_quiet_since_ms() {
+    use std::sync::atomic::{AtomicI64, Ordering};
 
-    g.restart().await;
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let before_restart = now_ms();
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "active")]).await.0, 200);
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "idle"), ("x-claude-code-agent-id", "child")]).await.0, 200);
+    g.logged(2).await;
+
+    // Simulate a restart at a later timestamp: Holds::seed restores quiet_since_ms only,
+    // and any asked_at_ms not after the new Holds' startup time is busy (even for a
+    // conversation whose cut-off or cancelled request left no row in request_log).
+    let restarted_at = now_ms() + 500;
+    let clock = Arc::new(AtomicI64::new(restarted_at));
+    let cf = clock.clone();
+    g.h.state.holds = Arc::new(Holds::with_clock(move || cf.load(Ordering::SeqCst)));
+    g.h.state.holds.seed(&g.h.state.db).await.unwrap();
+    clock.store(restarted_at + 100, Ordering::SeqCst);
+
     let with_asked = |id: &str, session: &str, at: i64| {
         let mut h = hold(id, &claude(session));
         h.as_object_mut().unwrap().remove("quiet_since_ms");
         h["asked_at_ms"] = json!(at);
         h
     };
-    assert_eq!(g.put(with_asked("a", "active", before_start)).await, "busy", "request began after before_start");
-    assert_eq!(g.put(with_asked("b", "active", during_request)).await, "held", "request began before during_request");
-    assert_eq!(g.put(with_asked("c", "idle", before_start)).await, "held", "subagent request does not count");
-    assert_eq!(g.put(with_asked("d", "refused", before_start)).await, "held", "refused request does not count");
+    assert_eq!(g.put(with_asked("a", "active", before_restart)).await, "busy", "before restart");
+    assert_eq!(g.put(with_asked("b", "never-logged", before_restart)).await, "busy", "unlogged request before restart");
+    assert_eq!(g.put(with_asked("c", "never-logged", restarted_at)).await, "busy", "same ms as restart");
+    assert_eq!(g.put(with_asked("d", "never-logged", restarted_at + 1)).await, "held", "asked after restart");
+
+    // Re-sent hold after restart carries quiet_since_ms without asked_at_ms or wait_until_ms.
+    assert_eq!(g.put(with(hold("q1", &claude("active")), "quiet_since_ms", before_restart - 1)).await, "busy");
+    assert_eq!(g.put(with(hold("q2", &claude("idle")), "quiet_since_ms", before_restart - 1)).await, "held");
 }

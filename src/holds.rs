@@ -71,8 +71,9 @@ pub struct Hold {
     #[serde(default)]
     pub wait_until_ms: Option<i64>,
     /// When the hook that asks for the hold asked, in Unix milliseconds on
-    /// xolotl's clock. A request that began later has begun a turn, so the
-    /// hold is not taken up. A request that began earlier does not count.
+    /// xolotl's clock. A request that began at or after this time, or a hook
+    /// time not after xolotl's holds started, makes the hold `busy`. A request
+    /// that began strictly earlier does not count.
     #[serde(default)]
     pub asked_at_ms: Option<i64>,
 }
@@ -89,9 +90,10 @@ impl Hold {
 pub enum Status {
     /// The conversation's requests are refused until the hold is let go.
     Held,
-    /// A request of the conversation is in flight, began after `asked_at_ms`,
-    /// or finished after `quiet_since_ms`. The turn goes on, and the hold is
-    /// forgotten.
+    /// A request of the conversation is in flight (with `quiet_since_ms`),
+    /// began at or after `asked_at_ms`, `asked_at_ms` is not after xolotl's
+    /// holds started, or a request finished after `quiet_since_ms`. The turn
+    /// goes on, and the hold is forgotten.
     Busy,
     /// Before the hold could be taken up, the hook stopped waiting, the lease
     /// ran out or a later change cleared the hold. The turn goes ahead, and the
@@ -140,10 +142,62 @@ struct Waiting {
     request: u64,
     conversation: Conversation,
     id: String,
+    /// Whether this hold carries `asked_at_ms`, so a newly admitted request on
+    /// its conversation can settle it as `busy` immediately.
+    checks_start: bool,
     /// When it has waited long enough: its hook stops waiting, or the lease
     /// runs out. From then on it is late, whatever happened meanwhile and
     /// whenever its request notices, and its ID is free.
     until: Instant,
+}
+
+/// Monotonic-anchored clock in Unix milliseconds: captures wall time once when
+/// [`Holds`] is constructed and advances strictly with [`Instant`], so a step
+/// of the host's wall clock cannot reorder timestamps while the process runs.
+struct Clock {
+    /// Wall time (Unix ms) when this `Holds` was made.
+    started_at_ms: i64,
+    /// Sub-millisecond nanoseconds of the initial wall timestamp, so elapsed
+    /// monotonic time aligns to the same millisecond boundary as wall time.
+    started_subms_ns: u32,
+    origin: Instant,
+    /// Optional clock override for deterministic tests.
+    custom: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        let wall = jiff::Timestamp::now();
+        let origin = Instant::now();
+        let started_at_ms = wall.as_millisecond();
+        let started_subms_ns = wall.subsec_nanosecond().rem_euclid(1_000_000) as u32;
+        Self { started_at_ms, started_subms_ns, origin, custom: None }
+    }
+}
+
+impl Clock {
+    fn at_ms(started_at_ms: i64) -> Self {
+        Self { started_at_ms, started_subms_ns: 0, origin: Instant::now(), custom: None }
+    }
+
+    fn with_custom(clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        let started_at_ms = clock();
+        Self { started_at_ms, started_subms_ns: 0, origin: Instant::now(), custom: Some(Arc::new(clock)) }
+    }
+
+    fn started_at_ms(&self) -> i64 {
+        self.started_at_ms
+    }
+
+    fn now_ms(&self) -> i64 {
+        match &self.custom {
+            Some(f) => f(),
+            None => {
+                let elapsed_ms = (self.origin.elapsed().as_nanos() + u128::from(self.started_subms_ns)) / 1_000_000;
+                self.started_at_ms.saturating_add(elapsed_ms.min(i64::MAX as u128) as i64)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -158,11 +212,11 @@ struct State {
 #[derive(Default)]
 pub struct Holds {
     state: Mutex<State>,
-    /// Notified whenever a conversation's own request begins or ends while a
-    /// hold waits, and whenever holds that may be waiting are cleared.
+    /// Notified when a waiting hold's conversation ends a request, when a new
+    /// request begins on a conversation with an `asked_at_ms` wait, and when
+    /// holds that may be waiting are cleared.
     changed: Notify,
-    /// Wall clock override for tests, in Unix milliseconds. `None` uses [`now_ms`].
-    clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    clock: Clock,
 }
 
 /// A hold was sent for one conversation while its ID holds another, or waits to.
@@ -245,9 +299,8 @@ pub fn now_ms() -> i64 {
 
 impl State {
     /// Take a hold up until `expires`, renew it, or say why not. `None`: a
-    /// request is in flight, and the hook that asked is still waiting for it
-    /// to end.
-    fn decide(&mut self, hold: &Hold, now_ms: i64, expires: Instant) -> Option<Status> {
+    /// request is in flight, and the hold waits for it to end.
+    fn decide(&mut self, hold: &Hold, now_ms: i64, started_at_ms: i64, expires: Instant) -> Option<Status> {
         let conversation = hold.conversation();
         let now = Instant::now();
         if let Some(held) = self.held.get_mut(&conversation).filter(|h| h.id == hold.id && h.expires > now) {
@@ -260,8 +313,11 @@ impl State {
         if hold.wait_until_ms.is_some_and(|until| until <= now_ms) {
             return Some(Status::Late);
         }
+        if hold.asked_at_ms.is_some_and(|asked| asked <= started_at_ms) {
+            return Some(Status::Busy);
+        }
         if let Some(activity) = self.activity.get(&conversation) {
-            if hold.asked_at_ms.is_some_and(|asked| activity.started_ms > asked) {
+            if hold.asked_at_ms.is_some_and(|asked| activity.started_ms >= asked) {
                 return Some(Status::Busy);
             }
             if activity.in_flight > 0 {
@@ -288,26 +344,33 @@ impl State {
 }
 
 impl Holds {
-    /// A `Holds` backed by a caller-supplied wall clock (Unix milliseconds),
-    /// for deterministic tests.
+    /// A `Holds` anchored to `started_at_ms` (Unix milliseconds) and advancing
+    /// strictly with the monotonic clock, for deterministic tests.
+    pub fn at_ms(started_at_ms: i64) -> Self {
+        Self { clock: Clock::at_ms(started_at_ms), ..Self::default() }
+    }
+
+    /// A `Holds` backed by a caller-supplied clock (Unix milliseconds), for
+    /// deterministic tests that move time across async boundaries.
     pub fn with_clock(clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
-        Self { clock: Some(Arc::new(clock)), ..Self::default() }
+        Self { clock: Clock::with_custom(clock), ..Self::default() }
     }
 
-    /// Current time on this instance's wall clock, in Unix milliseconds.
+    /// Current time on this instance's monotonic-anchored clock, in Unix
+    /// milliseconds.
     pub fn now_ms(&self) -> i64 {
-        self.clock.as_ref().map_or_else(now_ms, |clock| clock())
+        self.clock.now_ms()
     }
 
-    /// Take the start and end of each conversation's last request from the
-    /// request log, so that a restart doesn't make a turn in progress look
-    /// quiet. Returns the number of conversations.
+    /// Take the end of each conversation's last request from the request log,
+    /// so that a restart doesn't make a turn in progress look quiet. Returns
+    /// the number of conversations.
     pub async fn seed(&self, db: &Db) -> Result<usize> {
         let rows = db.last_own_requests(self.now_ms().saturating_sub(REMEMBERED_MS)).await?;
         let n = rows.len();
         let mut st = self.state.lock();
-        for (client, session, finished_ms, started_ms) in rows {
-            st.activity.insert(Conversation { client, session }, Activity { in_flight: 0, started_ms, finished_ms });
+        for (client, session, finished_ms) in rows {
+            st.activity.insert(Conversation { client, session }, Activity { in_flight: 0, started_ms: i64::MIN, finished_ms });
         }
         Ok(n)
     }
@@ -327,7 +390,7 @@ impl Holds {
         };
         activity.in_flight += 1;
         activity.started_ms = activity.started_ms.max(started);
-        let notify = !st.waiting.is_empty();
+        let notify = st.waiting.iter().any(|w| w.checks_start && w.conversation == conversation);
         drop(st);
         if notify {
             self.changed.notify_waiters();
@@ -342,7 +405,7 @@ impl Holds {
             activity.in_flight -= 1;
             activity.finished_ms = activity.finished_ms.max(at);
         }
-        let notify = !st.waiting.is_empty();
+        let notify = st.waiting.iter().any(|w| &w.conversation == conversation);
         drop(st);
         if notify {
             self.changed.notify_waiters();
@@ -386,13 +449,19 @@ impl Holds {
         }
         st.requests += 1;
         let request = st.requests;
-        let now_ms = self.now_ms();
+        let (now_ms, started_at_ms) = (self.now_ms(), self.clock.started_at_ms());
         for (hold, status) in sent.iter().zip(statuses) {
-            *status = st.decide(hold, now_ms, expires);
+            *status = st.decide(hold, now_ms, started_at_ms, expires);
             if status.is_none() {
                 let hook = hold.wait_until_ms.map(|until| Duration::from_millis(until.saturating_sub(now_ms).max(0) as u64));
                 let until = hook.map_or(expires, |left| expires.min(Instant::now() + left.min(LEASE)));
-                st.waiting.push(Waiting { request, conversation: hold.conversation(), id: hold.id.clone(), until });
+                st.waiting.push(Waiting {
+                    request,
+                    conversation: hold.conversation(),
+                    id: hold.id.clone(),
+                    checks_start: hold.asked_at_ms.is_some(),
+                    until,
+                });
             }
         }
         drop(st);
@@ -405,7 +474,7 @@ impl Holds {
     /// of the others will have waited long enough.
     fn settle(&self, request: &Sent, sent: &[Hold], statuses: &mut [Option<Status>], expires: Instant) -> Option<Instant> {
         let mut st = self.state.lock();
-        let (now, now_ms) = (Instant::now(), self.now_ms());
+        let (now, now_ms, started_at_ms) = (Instant::now(), self.now_ms(), self.clock.started_at_ms());
         let mut next: Option<Instant> = None;
         for (hold, status) in sent.iter().zip(statuses).filter(|(_, status)| status.is_none()) {
             let waits = |w: &&Waiting| w.request == request.request && w.id == hold.id && w.until > now;
@@ -413,7 +482,7 @@ impl Holds {
                 *status = Some(Status::Late);
                 continue;
             };
-            *status = st.decide(hold, now_ms, expires);
+            *status = st.decide(hold, now_ms, started_at_ms, expires);
             if status.is_none() {
                 next = Some(next.map_or(until, |next| next.min(until)));
             } else {
@@ -496,10 +565,10 @@ impl Db {
         .await?)
     }
 
-    /// When each conversation's last own request finished and began, since `since_ms`.
-    async fn last_own_requests(&self, since_ms: i64) -> Result<Vec<(String, String, i64, i64)>> {
+    /// When each conversation's last own request finished, since `since_ms`.
+    async fn last_own_requests(&self, since_ms: i64) -> Result<Vec<(String, String, i64)>> {
         Ok(sqlx::query_as(
-            "SELECT client_id, session_key, MAX(own_finished_ms), MAX(own_finished_ms - MAX(latency_ms, 0)) FROM request_log
+            "SELECT client_id, session_key, MAX(own_finished_ms) FROM request_log
              WHERE ts >= ? AND own_finished_ms IS NOT NULL AND hold_id IS NULL AND client_id IS NOT NULL AND session_key IS NOT NULL
              GROUP BY client_id, session_key",
         )
@@ -962,10 +1031,6 @@ mod tests {
             Self(Arc::new(std::sync::atomic::AtomicI64::new(at)))
         }
 
-        fn now(&self) -> i64 {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
-        }
-
         fn set(&self, at: i64) {
             self.0.store(at, std::sync::atomic::Ordering::SeqCst);
         }
@@ -985,31 +1050,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hold_with_asked_at_is_busy_when_a_request_began_after_it() {
-        let clock = TestClock::new(10_000);
+    async fn a_hold_with_asked_at_is_busy_when_a_request_began_at_or_after_it() {
+        let clock = TestClock::new(9_000);
         let holds = clock.holds();
-        // A request that began at the exact moment the hook asked does not count as after it.
+
+        // Strictly before asked_at_ms (9_999 < 10_000): does not count.
+        clock.set(9_999);
         holds.admit("dev/laptop", SESSION).unwrap().end();
-        clock.advance(50);
+        clock.set(10_050);
         assert_eq!(status(&holds, hook_asked("a", 10_000, Some(12_000))).await, Status::Held);
         holds.remove("a");
 
-        // A request that began 1 ms after the hook asked and already finished makes the hold busy.
+        // Same millisecond as asked_at_ms (10_000 >= 10_000): counts as after -> busy.
+        clock.set(10_000);
+        let same_ms = holds.admit("dev/laptop", SESSION).unwrap();
+        clock.set(10_040);
+        same_ms.end();
+        clock.set(10_050);
+        assert_eq!(status(&holds, hook_asked("b", 10_000, Some(12_000))).await, Status::Busy);
+        assert!(passes(&holds, SESSION), "a busy hold is forgotten");
+
+        // Strictly after asked_at_ms (10_001 > 10_000) and already finished -> busy.
         clock.set(10_001);
         let req = holds.admit("dev/laptop", SESSION).unwrap();
         clock.advance(40);
         req.end();
         clock.advance(50);
-        assert_eq!(status(&holds, hook_asked("b", 10_000, Some(12_000))).await, Status::Busy);
-        assert!(passes(&holds, SESSION), "a busy hold is forgotten");
+        assert_eq!(status(&holds, hook_asked("c", 10_000, Some(12_000))).await, Status::Busy);
+        assert!(passes(&holds, SESSION));
+    }
+
+    #[tokio::test]
+    async fn a_hold_with_asked_at_not_after_holds_started_is_busy() {
+        let clock = TestClock::new(10_000);
+        let holds = clock.holds();
+        clock.set(10_500);
+
+        // Even with no recorded activity (e.g. a request cut off or cancelled before restart),
+        // asked_at_ms <= started_at_ms is busy.
+        assert_eq!(status(&holds, hook_asked("before", 9_999, Some(15_000))).await, Status::Busy);
+        assert_eq!(status(&holds, hook_asked("equal", 10_000, Some(15_000))).await, Status::Busy);
+        assert!(passes(&holds, SESSION));
+
+        // wait_until_ms <= now_ms still takes precedence as Late.
+        assert_eq!(status(&holds, hook_asked("late", 10_000, Some(10_500))).await, Status::Late);
+
+        // asked_at_ms strictly after started_at_ms is taken up when no request began since.
+        let other = Hold { session_key: OTHER.into(), ..hook_asked("after", 10_001, Some(15_000)) };
+        assert_eq!(status(&holds, other).await, Status::Held);
+        // Renewing by ID alone still succeeds regardless of asked_at_ms.
+        let renew = Hold { session_key: OTHER.into(), ..hook_asked("after", 9_000, Some(9_000)) };
+        assert_eq!(status(&holds, renew).await, Status::Held);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_request_that_began_before_asked_at_does_not_count() {
-        let clock = TestClock::new(9_900);
+        let clock = TestClock::new(9_000);
         let holds = clock.holds();
 
         // Case 1: dropped suggestion began before the hook asked and finished after it, before the hold arrived.
+        clock.set(9_900);
         let suggestion = holds.admit("dev/laptop", SESSION).unwrap();
         clock.set(10_020);
         suggestion.end();
@@ -1031,23 +1131,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_in_flight_that_began_after_asked_at_is_busy_at_once() {
-        let clock = TestClock::new(10_010);
+    async fn a_request_in_flight_that_began_at_or_after_asked_at_is_busy_at_once() {
+        let clock = TestClock::new(9_000);
         let holds = clock.holds();
-        let _running = holds.admit("dev/laptop", SESSION).unwrap();
-        clock.set(10_050);
-        let sent = [hook_asked("a", 10_000, Some(15_000))];
-        let mut fut = std::pin::pin!(holds.put(&sent, false));
-        let std::task::Poll::Ready(res) = poll!(fut.as_mut()) else {
-            panic!("a request that began after asked_at_ms must not wait");
-        };
-        assert_eq!(res.unwrap()[0].status, Status::Busy);
+        for (id, started_ms) in [("same_ms", 10_000), ("after", 10_010)] {
+            clock.set(started_ms);
+            let _running = holds.admit("dev/laptop", SESSION).unwrap();
+            clock.set(10_050);
+            let sent = [hook_asked(id, 10_000, Some(15_000))];
+            let mut fut = std::pin::pin!(holds.put(&sent, false));
+            let std::task::Poll::Ready(res) = poll!(fut.as_mut()) else {
+                panic!("{id}: a request that began at or after asked_at_ms must not wait");
+            };
+            assert_eq!(res.unwrap()[0].status, Status::Busy, "{id}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_request_that_begins_while_a_hold_waits_makes_it_busy_at_once() {
-        let clock = TestClock::new(9_900);
+        let clock = TestClock::new(9_000);
         let holds = clock.holds();
+        clock.set(9_900);
         let _suggestion = holds.admit("dev/laptop", SESSION).unwrap();
         clock.set(10_050);
         let waiting = waits(&holds, hook_asked("a", 10_000, Some(15_000))).await;
@@ -1058,9 +1162,78 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn two_requests_before_asked_at_must_both_finish_before_the_hold_is_taken_up() {
-        let clock = TestClock::new(9_800);
+    async fn admitting_an_unrelated_request_or_without_asked_at_does_not_wake_waiters() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let clock = TestClock::new(9_000);
         let holds = clock.holds();
+        clock.set(9_900);
+        let in_flight = holds.admit("dev/laptop", SESSION).unwrap();
+        clock.set(10_050);
+
+        // 1. Legacy hold with only wait_until_ms: admitting on another conversation or the same
+        // conversation wakes nothing; ending a request on another conversation wakes nothing.
+        {
+            let legacy = [Hold { quiet_since_ms: None, wait_until_ms: Some(15_000), asked_at_ms: None, ..hold("legacy") }];
+            let mut legacy_fut = std::pin::pin!(holds.put(&legacy, false));
+            let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+            let waker = Waker::from(counter.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(legacy_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+            let other = holds.admit("dev/laptop", OTHER).unwrap();
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0, "unrelated admission must not wake waiter");
+            other.end();
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0, "unrelated completion must not wake waiter");
+            let extra = holds.admit("dev/laptop", SESSION).unwrap();
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0, "same-conversation admission without asked_at_ms must not wake waiter");
+            extra.end();
+        }
+
+        // 2. Hold with asked_at_ms: admitting on another conversation wakes nothing, while
+        // admitting on the same conversation wakes immediately and settles as Busy.
+        clock.set(19_900);
+        let _older = holds.admit("dev/laptop", SESSION).unwrap();
+        in_flight.end();
+        clock.set(20_050);
+        let with_asked = [hook_asked("asked", 20_000, Some(25_000))];
+        let mut asked_fut = std::pin::pin!(holds.put(&with_asked, false));
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(asked_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        let other = holds.admit("dev/laptop", OTHER).unwrap();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "unrelated admission must not wake asked_at_ms waiter");
+        other.end();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "unrelated completion must not wake asked_at_ms waiter");
+
+        let _new_turn = holds.admit("dev/laptop", SESSION).unwrap();
+        assert!(counter.0.load(Ordering::SeqCst) > 0, "same-conversation admission must wake asked_at_ms waiter");
+        let Poll::Ready(res) = asked_fut.as_mut().poll(&mut cx) else {
+            panic!("asked_at_ms waiter must settle immediately as busy");
+        };
+        assert_eq!(res.unwrap()[0].status, Status::Busy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_requests_before_asked_at_must_both_finish_before_the_hold_is_taken_up() {
+        let clock = TestClock::new(9_000);
+        let holds = clock.holds();
+        clock.set(9_800);
         let first = holds.admit("dev/laptop", SESSION).unwrap();
         clock.set(9_900);
         let second = holds.admit("dev/laptop", SESSION).unwrap();
@@ -1078,7 +1251,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn asked_at_works_alone_and_with_quiet_since_wait_until_renewals_and_retries() {
-        let clock = TestClock::new(10_000);
+        let clock = TestClock::new(9_000);
         let holds = clock.holds();
 
         // Valid alone without quiet_since_ms or wait_until_ms.
@@ -1086,7 +1259,7 @@ mod tests {
         let no_guard = Hold { quiet_since_ms: None, wait_until_ms: None, asked_at_ms: None, ..hold("a") };
         assert!(validate(&[no_guard]).unwrap_err().to_string().contains("asked_at_ms"));
 
-        // Alone with an earlier-started in-flight request: waits up to LEASE.
+        // Alone with an earlier-started in-flight request: waits and succeeds if it ends before LEASE.
         clock.set(9_900);
         let running = holds.admit("dev/laptop", SESSION).unwrap();
         clock.set(10_050);
@@ -1096,17 +1269,29 @@ mod tests {
         running.end();
         assert_eq!(at_once(waiting).await, Status::Held);
 
+        // Alone with an earlier-started in-flight request that outlives LEASE: answers Late after LEASE.
+        holds.remove("a");
+        clock.set(11_500);
+        let long_running = holds.admit("dev/laptop", SESSION).unwrap();
+        clock.set(11_600);
+        let sent = Instant::now();
+        assert_eq!(waits(&holds, hook_asked("a2", 11_550, None)).await.await.unwrap(), Status::Late);
+        assert_eq!(sent.elapsed(), LEASE);
+        long_running.end();
+
         // Refused request updates neither started_ms nor finished_ms.
         clock.set(12_000);
-        assert!(holds.admit("dev/laptop", SESSION).is_err());
-        holds.remove("a");
+        assert_eq!(status(&holds, hook_asked("a3", 11_900, Some(15_000))).await, Status::Held);
         clock.set(12_100);
-        assert_eq!(status(&holds, hook_asked("b", 11_500, Some(15_000))).await, Status::Held);
+        assert!(holds.admit("dev/laptop", SESSION).is_err());
+        holds.remove("a3");
+        clock.set(12_200);
+        assert_eq!(status(&holds, hook_asked("b", 11_900, Some(15_000))).await, Status::Held);
 
         // Renewed by ID alone even after wait_until_ms has passed and asked_at_ms is old.
         clock.set(20_000);
         assert_eq!(
-            holds.put(&[hook_asked("b", 11_500, Some(15_000))], true).await.unwrap(),
+            holds.put(&[hook_asked("b", 11_900, Some(15_000))], true).await.unwrap(),
             [Answer { id: "b".into(), status: Status::Held }]
         );
 
@@ -1135,47 +1320,103 @@ mod tests {
         assert_eq!(status(&holds, retry).await, Status::Busy);
     }
 
-    #[tokio::test]
-    async fn clocks_translated_from_now_ms_err_early_and_handle_skew_and_jumps() {
-        for skew in [-10_000_i64, 10_000_i64] {
-            let xolotl_clock = TestClock::new(1_000_000);
-            let holds = xolotl_clock.holds();
-            let caller_now = || xolotl_clock.now() - skew;
+    #[tokio::test(start_paused = true)]
+    async fn independent_clocks_ignore_wall_steps_and_handle_slow_paths_and_equal_ms() {
+        // Independent machine wall clock on xolotl (can step back and forth) and independent
+        // monotonic clock on the caller (arbitrary starting epoch, never derived from xolotl).
+        for (initial_xolotl_wall, initial_caller_mono) in [(1_700_000_000_000_i64, 50_000_i64), (100_000, 1_700_000_050_000)] {
+            let mut machine_wall = initial_xolotl_wall;
+            let mut caller_mono = initial_caller_mono;
+            let holds = Arc::new(Holds::at_ms(machine_wall));
 
-            // Caller learns offset from an answer that took 50 ms on the return path.
-            let answer_now_ms = holds.now_ms();
-            let response_transit = 50;
-            xolotl_clock.advance(response_transit);
-            let offset = answer_now_ms - caller_now();
-            assert_eq!(offset, skew - response_transit, "offset errs early by response transit");
+            let advance = async |ms: u64, wall: &mut i64, caller: &mut i64| {
+                tokio::time::advance(Duration::from_millis(ms)).await;
+                *wall += ms as i64;
+                *caller += ms as i64;
+            };
 
-            // Hook asks on caller's clock; caller translates asked_at_ms and wait_until_ms to xolotl's clock.
-            let hook_asked_caller = caller_now();
-            let hook_deadline_caller = hook_asked_caller + 2_000;
-            let sent = hook_asked("a", hook_asked_caller + offset, Some(hook_deadline_caller + offset));
+            advance(100, &mut machine_wall, &mut caller_mono).await;
 
-            // Request stalls 3 seconds on the wire; meanwhile hook times out and turn begins and finishes.
-            xolotl_clock.advance(2_100);
+            // Caller takes an initial sample with 10 ms return transit.
+            let sample_now = holds.now_ms();
+            advance(10, &mut machine_wall, &mut caller_mono).await;
+            let mut offset = sample_now - caller_mono;
+
+            // 1. Machine wall clock steps backward 2 s and forward 10 s: Holds' monotonic-anchored
+            // clock never steps, so all three guards still protect an active turn.
+            machine_wall -= 2_000;
+            assert_eq!(holds.now_ms(), initial_xolotl_wall + 110, "backward wall step ignored");
+            let hook_asked_caller = caller_mono;
+            let max_hook_transit = 20;
+            let sent = Hold {
+                quiet_since_ms: Some(hook_asked_caller + offset),
+                wait_until_ms: Some(hook_asked_caller + 1_000 + offset),
+                asked_at_ms: Some(hook_asked_caller - max_hook_transit + offset),
+                ..hold("step-back")
+            };
+            // Hook times out after 1 s and request 1 runs and completes; hold arrives 200 ms late.
+            advance(1_050, &mut machine_wall, &mut caller_mono).await;
             holds.admit("dev/laptop", SESSION).unwrap().end();
-            xolotl_clock.advance(900);
-            assert_eq!(status(&holds, sent).await, Status::Late, "skew {skew}: deadline caught stalled request");
+            advance(150, &mut machine_wall, &mut caller_mono).await;
+            assert_eq!(status(&holds, sent).await, Status::Late, "deadline caught delayed hold despite -2s wall step");
+            assert!(passes(&holds, SESSION), "next request of the turn passes");
 
-            // Hook gives up early (before wait_until_ms), turn begins and finishes: asked_at_ms catches it as busy.
-            let hook_asked_caller = caller_now();
-            let sent = hook_asked("b", hook_asked_caller + offset, Some(hook_asked_caller + 5_000 + offset));
-            xolotl_clock.advance(100);
+            // Even with a longer wait_until_ms, asked_at_ms catches the completed request as Busy.
+            machine_wall += 10_000;
+            assert_eq!(holds.now_ms(), initial_xolotl_wall + 1_310, "forward wall step ignored");
+            let still_open = Hold {
+                quiet_since_ms: None,
+                wait_until_ms: Some(caller_mono + 5_000 + offset),
+                asked_at_ms: Some(hook_asked_caller - max_hook_transit + offset),
+                ..hold("step-fwd")
+            };
+            assert_eq!(status(&holds, still_open).await, Status::Busy);
+
+            // 2. Slow request (3 s caller -> xolotl): hook times out, turn completes, hold is rejected.
+            advance(100, &mut machine_wall, &mut caller_mono).await;
+            let hook_asked_caller = caller_mono;
+            let slow_req = hook_asked("slow-req", hook_asked_caller - max_hook_transit + offset, Some(hook_asked_caller + 2_000 + offset));
+            advance(2_100, &mut machine_wall, &mut caller_mono).await;
             holds.admit("dev/laptop", SESSION).unwrap().end();
-            xolotl_clock.advance(50);
-            assert_eq!(status(&holds, sent).await, Status::Busy, "skew {skew}: asked_at_ms caught early-aborted hook");
+            advance(900, &mut machine_wall, &mut caller_mono).await;
+            assert_eq!(status(&holds, slow_req).await, Status::Late);
 
-            // Forward step on xolotl's clock makes offset err further early (safe); newest answer re-anchors.
-            xolotl_clock.advance(5_000);
-            let fresh_offset = holds.now_ms() - caller_now();
-            assert_eq!(fresh_offset, skew);
-            let hook_asked_caller = caller_now();
+            // 3. Slow answer (1,100 ms return transit) with a 1,000 ms hook wait: even on an idle
+            // conversation, the translated deadline has passed -> Late (turn passes, right outcome).
+            let slow_sample = holds.now_ms();
+            advance(1_100, &mut machine_wall, &mut caller_mono).await;
+            offset = slow_sample - caller_mono;
+            let hook_asked_caller = caller_mono;
+            let on_idle = Hold {
+                session_key: OTHER.into(),
+                quiet_since_ms: None,
+                wait_until_ms: Some(hook_asked_caller + 1_000 + offset),
+                asked_at_ms: Some(hook_asked_caller - max_hook_transit + offset),
+                ..hold("slow-ans")
+            };
+            assert_eq!(status(&holds, on_idle).await, Status::Late);
+
+            // A fresh fast sample (10 ms return transit) restores holding on the idle conversation.
+            let fast_sample = holds.now_ms();
+            advance(10, &mut machine_wall, &mut caller_mono).await;
+            offset = fast_sample - caller_mono;
+            let hook_asked_caller = caller_mono;
+            let recovered = Hold {
+                session_key: OTHER.into(),
+                quiet_since_ms: None,
+                wait_until_ms: Some(hook_asked_caller + 1_000 + offset),
+                asked_at_ms: Some(hook_asked_caller - max_hook_transit + offset),
+                ..hold("recovered")
+            };
+            assert_eq!(status(&holds, recovered).await, Status::Held);
+            holds.remove("recovered");
+
+            // 4. Equal millisecond between asked_at_ms and request start -> Busy.
+            let exact = holds.now_ms();
+            holds.admit("dev/laptop", OTHER).unwrap().end();
             assert_eq!(
-                status(&holds, hook_asked("c", hook_asked_caller + fresh_offset, Some(hook_asked_caller + 2_000 + fresh_offset))).await,
-                Status::Held
+                status(&holds, Hold { session_key: OTHER.into(), ..hook_asked("eq", exact, Some(exact + 1_000)) }).await,
+                Status::Busy
             );
         }
     }
@@ -1188,6 +1429,7 @@ mod tests {
         holds.prune();
         assert_eq!(holds.state.lock().activity.len(), 1, "prune at clock 0 uses saturating_sub");
 
+        clock.set(10);
         assert_eq!(status(&holds, hook_asked("a", i64::MIN, Some(i64::MAX))).await, Status::Busy);
         assert_eq!(status(&holds, hook_asked("b", -1, Some(i64::MAX))).await, Status::Busy);
         assert_eq!(status(&holds, hook_asked("c", i64::MAX, Some(i64::MIN))).await, Status::Late);
