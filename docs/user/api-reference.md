@@ -245,7 +245,7 @@ AccountReadings objects, one for each subscription account.
 | `session_key` | `string` | yes | Session digest of the conversation, as the usage intervals give it. |
 | `reason` | `string` | yes | Why the conversation has to wait. Claude Code shows it. |
 | `reopens_at` | `integer` | yes | When the conversation may go on, as Unix seconds. The client is told. The hold does not end by itself then. |
-| `quiet_since_ms` | `integer \| null` | no | Since when the caller believes the conversation is quiet, in Unix milliseconds on xolotl's holds clock (translated from `HoldsAnswer.now_ms`). Required without `wait_until_ms` or `asked_at_ms`. Never waits on an in-flight request; if a request is in flight or finished strictly later, the hold is answered `busy`. |
+| `quiet_since_ms` | `integer \| null` | no | Since when the caller believes the conversation is quiet, in Unix milliseconds on xolotl's holds clock. Translate it once from `HoldsAnswer.now_ms` when the conversation becomes quiet, keep that number, and send the same number each time the hold is sent again, also after a restart (never re-translate an earlier time with a newer offset; compute a new value only for a quiet point established after a restart). Required without `wait_until_ms` or `asked_at_ms`. Never waits on an in-flight request; if a request is in flight or finished strictly later, the hold is answered `busy`. |
 | `wait_until_ms` | `integer \| null` | no | When the hook that asks for the hold stops waiting, in Unix milliseconds on xolotl's holds clock (translated from `HoldsAnswer.now_ms`). Required without `quiet_since_ms` or `asked_at_ms`. If `wait_until_ms <= now_ms`, the hold is answered `late`. Without `quiet_since_ms`, xolotl waits until `wait_until_ms` or the 15-second lease (whichever comes first) for an older request in flight to end. |
 | `asked_at_ms` | `integer \| null` | no | When the hook that asks for the hold asked, in Unix milliseconds on xolotl's holds clock (translated from `HoldsAnswer.now_ms`, less the longest allowed hook-to-service transit). Required without `quiet_since_ms` or `wait_until_ms`. Answered `busy` if `asked_at_ms` is not after when xolotl's holds started or if a request of the conversation began at or after it (in flight or finished). A request that began strictly earlier does not count; without `quiet_since_ms` and `wait_until_ms`, xolotl waits for such an older in-flight request up to the 15-second lease and answers `late` if the lease runs out. Since 0.9.5. |
 
@@ -261,7 +261,7 @@ AccountReadings objects, one for each subscription account.
 |---|---|---|---|
 | `holds` | `array` | yes | HoldStatus objects, one for each hold sent, in the same order. |
 | `refusals` | `array` | yes | HoldRefusal objects logged after `refusals_after`, oldest first, at most 500. A refusal is saved before its client gets the answer. If that takes more than a second, the client gets the answer first, and the refusal is in a later list. One that can't be saved is in none, and xolotl logs an error with the hold. |
-| `now_ms` | `integer` | yes | Xolotl's monotonic-anchored holds clock when it built the answer (after any wait has settled and after refusals are read), in Unix milliseconds. Take `now_ms` less the caller's monotonic arrival time from the newest answer to translate hold times onto xolotl's clock; take the first reading (and a fresh one after any failed call) with `DELETE /admin/holds/{id}` for an unused ID. Since 0.9.5. |
+| `now_ms` | `integer` | yes | Xolotl's monotonic-anchored holds clock when it built the answer (after any wait has settled and after refusals are read), in Unix milliseconds. Take `now_ms` less the caller's monotonic arrival time from the newest answer as the current offset, translate each event's time onto xolotl's clock once when it happens, and keep that number across retries and restarts (never re-translate an earlier time with a newer offset); take the first reading (and a fresh one after any failed call) with `DELETE /admin/holds/{id}` for an unused ID. Since 0.9.5. |
 
 ### `HoldStatus`
 
@@ -275,12 +275,12 @@ AccountReadings objects, one for each subscription account.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `id` | `integer` | yes | Grows with each refusal and is never used twice. Pass the last one as `refusals_after`. |
-| `hold_id` | `string` | yes | The hold the request was refused for. |
+| `hold_id` | `string` | yes | The hold the request was refused for. Names the hold and nothing more: a hold that is renewed can refuse several turns, and each refusal then carries the same `hold_id`. A service can tie a refusal to one turn only when it gives a hold to one turn and ends it with that turn; under a hold that stands longer, the refusals say that the conversation was refused while that hold stood and how often, and which turns they were follows from the service's own record of turns. |
 | `client_id` | `string` | yes | Client key ID. |
 | `session_key` | `string` | yes | Session digest. |
 | `provider` | `string` | yes | The provider the request was for. |
 | `model` | `string \| null` | yes | The model the request named. |
-| `refused_at_ms` | `integer` | yes | When the request was refused, in Unix milliseconds on xolotl's holds clock, for display and for ordering refusals among themselves. Tie each refusal to its turn by `hold_id`, never by timestamp. |
+| `refused_at_ms` | `integer` | yes | When the request was refused, in Unix milliseconds on xolotl's holds clock, for display and for ordering refusals among themselves, never for tying a refusal to a turn. |
 
 ### `IntervalUsageTotal`
 
