@@ -63,11 +63,23 @@ A hold names one conversation of Claude Code or Codex under one client key. Sess
 | `session_key` | The session's digest, as the usage intervals give it |
 | `reason` | Why it has to wait. Claude Code shows it to the person |
 | `reopens_at` | When it may go on, in Unix seconds. The client tells the person. The hold doesn't end by itself then |
-| `quiet_since_ms` | Since when you believe the conversation is quiet, in Unix milliseconds on xolotl's clock. A request that finished later has begun a turn |
-| `wait_until_ms` | For a hold that a client's hook asks for. When the hook stops waiting, in Unix milliseconds on xolotl's clock. The turn goes ahead then |
-| `asked_at_ms` | For a hold that a client's hook asks for. When the hook asked, in Unix milliseconds on xolotl's clock. A request that began later (in flight or finished) makes the hold `busy`; one that began earlier does not count. Since 0.9.5 |
+| `quiet_since_ms` | Since when you believe the conversation is quiet, in Unix milliseconds on xolotl's holds clock. Never waits on an in-flight request; one finished strictly later has begun a turn |
+| `wait_until_ms` | For a hold that a client's hook asks for. When the hook stops waiting, in Unix milliseconds on xolotl's holds clock. The turn goes ahead then |
+| `asked_at_ms` | For a hold that a client's hook asks for. When the hook asked, in Unix milliseconds on xolotl's holds clock (the time the question reached your service less the longest time it may have been on its way). Answered `busy` if not after xolotl's holds started or if a request began at or after it (in flight or finished); one that began strictly earlier does not count. Since 0.9.5 |
 
 Every hold needs at least one of `quiet_since_ms`, `wait_until_ms` and `asked_at_ms`, also when you renew it. Without one, it could stop a turn while a tool runs between two of its requests, so xolotl refuses it.
+
+Decisions follow this order (the first line that applies decides):
+
+1. Missing `id`, invalid `session_key`, duplicate ID or conversation, or none of the three times -> `400` (nothing changes).
+2. The ID holds another conversation, or waits to -> `409` (nothing changes).
+3. The same ID already holds this conversation -> `held` (renewed).
+4. `wait_until_ms <= now_ms` -> `late`.
+5. `asked_at_ms` is not after when xolotl's holds started, or a request began at or after `asked_at_ms` (in flight or finished) -> `busy`.
+6. A request is in flight and `quiet_since_ms` is absent -> waits until the request ends, `wait_until_ms`, or the 15-second lease (whichever comes first; with only `asked_at_ms`, waits up to the 15-second lease and answers `late` if it runs out), waking early if a request ends, a new request begins on the same conversation for an `asked_at_ms` hold, or a later change clears the hold, then decides again.
+7. A request is in flight (with `quiet_since_ms`) -> `busy`.
+8. `quiet_since_ms` is present and a request finished strictly after it -> `busy`.
+9. Anything else -> `held`.
 
 Send the whole set every few seconds:
 
@@ -96,8 +108,8 @@ curl -fsS -X PUT "$XOLOTL_URL/admin/holds?refusals_after=0" \
 | `status` | Meaning |
 |---|---|
 | `held` | The conversation's requests are refused |
-| `busy` | A request is in flight, began after `asked_at_ms`, or finished after `quiet_since_ms`. The turn goes on, and the hold is forgotten |
-| `late` | `wait_until_ms` had passed, or a later change cleared the hold while it waited. The turn goes on, and the hold is forgotten |
+| `busy` | `asked_at_ms` is not after xolotl's holds started, a request began at or after `asked_at_ms`, a request is in flight with `quiet_since_ms`, or a request finished strictly after `quiet_since_ms`. The turn goes on, and the hold is forgotten |
+| `late` | `wait_until_ms` had passed, the 15-second lease ran out while waiting (including a hold with only `asked_at_ms`), or a later change cleared the hold while it waited. The turn goes on, and the hold is forgotten |
 
 A request that is refused changes nothing:
 
@@ -106,11 +118,11 @@ A request that is refused changes nothing:
 | 400 | A hold has no `id`, none of `quiet_since_ms`, `wait_until_ms` and `asked_at_ms`, or a `session_key` that is not a digest, or two holds in the set share an ID or a conversation |
 | 409 | The ID holds another conversation. Give each hold an ID of its own, or end that hold first |
 
-- **Change one hold** with `PUT /admin/holds/<id>`, which takes the same fields, and end one with `DELETE /admin/holds/<id>`. The others stay as they are.
-- **Renew within 15 seconds.** They count from when xolotl received the hold, the time it waited included. A hold that isn't sent again ends by itself, so nothing stays refused when your service stops. A restart of xolotl ends every hold.
+- **Change one hold** with `PUT /admin/holds/<id>`, which takes the same fields, and end one with `DELETE /admin/holds/<id>`. The others stay as they are. Warning: an empty `PUT /admin/holds` (`{"holds": []}`) ends every active hold.
+- **Renew within 15 seconds.** They count from when xolotl received the hold, the time it waited included. A hold that isn't sent again ends by itself, so nothing stays refused when your service stops. A restart of xolotl ends every hold; a hold sent again after a restart leaves `asked_at_ms` and `wait_until_ms` out and carries `quiet_since_ms`.
 - **Send one change at a time.** A set replaces everything that was there, also a hold that was added while you put the set together. A request that still waits for a hook's hold is answered `late` when a set doesn't list that hold, when you delete it, or when you send another hold for its conversation.
-- **Expect an answer to take as long as the hook waits.** Without `quiet_since_ms`, xolotl waits for an earlier-started request in flight to end before it answers, up to `wait_until_ms` (or the 15-second lease). If a request begins after `asked_at_ms`, it answers `busy` at once.
-- **Translate times with `now_ms`.** Every millisecond time in this interface is on xolotl's clock. Each answer carries `now_ms`, taken when xolotl builds the answer (since 0.9.5). Take `now_ms` less your own clock when the answer arrived and add that difference to each time you send, so every time errs to the early (safe) side even when clocks differ. Subtract `refused_at_ms` from `now_ms` to get a refusal's age on xolotl's clock, then subtract that from your arrival time. Before your first answer, read `now_ms` with an empty `PUT /admin/holds` or a `DELETE /admin/holds/<unused-id>`.
+- **Expect an answer to take as long as the wait.** Without `quiet_since_ms`, xolotl waits for an earlier-started request in flight to end before it answers, up to `wait_until_ms` or the 15-second lease (whichever comes first, or the full 15-second lease when only `asked_at_ms` is sent). If a request begins at or after `asked_at_ms` on the same conversation, it answers `busy` at once.
+- **Translate times with `now_ms`.** Every millisecond time in this interface is on xolotl's monotonic-anchored holds clock, which never steps while xolotl runs. Each answer carries `now_ms`, taken after any wait settles and after refusals are read (since 0.9.5). Take `offset = now_ms - arrival` from the newest answer with `arrival` read on your own monotonic clock, and add `offset` to each time you send, so every time errs to the early (safe) side. For `asked_at_ms`, start from the time the hook's question reached your service less the longest time you allow a question to have been on its way. Only a sample from the present connection to a running xolotl counts: before your first timed hold, and after any failed call, take a fresh `now_ms` with `DELETE /admin/holds/<unused-id>` (which changes nothing; never use an empty `PUT /admin/holds` to read the clock, as that ends all holds). A service whose round trip to xolotl is not well under the hook's wait gets `late` and the turn passes, which is the right outcome and not a fault. Not covered: a machine that is suspended, and a wall clock set back between two xolotl processes within the few seconds until the next answer.
 
 Subagents that an earlier turn left running go on. Counting tokens does too.
 
@@ -134,6 +146,6 @@ Each answer to a change of holds lists the requests that were refused since the 
 }
 ```
 
-Store the last `id` with what you did about it, and send it as `refusals_after` with your next change. You then learn of each refusal once, also after a restart of either side. A refusal is saved before the client gets its answer, so it is normally in the list at once. When xolotl can't save it within a second, the client gets its answer first: a refusal that is only slow to save is in a later list, and one that can't be saved is in none. Xolotl logs an error with the hold for both. An answer has at most 500, oldest first, and the next one continues from there.
+Store the last `id` with what you did about it, and send it as `refusals_after` with your next change. You then learn of each refusal once, also after a restart of either side. Tie each refusal to its turn by `hold_id` (giving each hold an ID of its own), never by its timestamp; `refused_at_ms` is on xolotl's holds clock, for display and for ordering refusals among themselves. A refusal is saved before the client gets its answer, so it is normally in the list at once. When xolotl can't save it within a second, the client gets its answer first: a refusal that is only slow to save is in a later list, and one that can't be saved is in none. Xolotl logs an error with the hold for both. An answer has at most 500, oldest first, and the next one continues from there.
 
 A refused request counts against no [rate limit](policies-and-keys.md#rate-limits). In usage reports it is a request without tokens.
