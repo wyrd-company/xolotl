@@ -477,3 +477,113 @@ async fn holds_that_cannot_be_right_are_refused_and_change_nothing() {
     from_url.as_object_mut().unwrap().remove("id");
     assert_eq!(g.ask("PUT", "/admin/holds/b", Some(from_url)).await["holds"], json!([{"id": "b", "status": "held"}]));
 }
+
+#[tokio::test]
+async fn every_holds_answer_carries_now_ms_taken_after_waiting_and_reading_refusals() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let clock_fn = clock.clone();
+    g.h.state.holds = Arc::new(Holds::with_clock(move || clock_fn.load(Ordering::SeqCst)));
+
+    let session = claude("conversation");
+    let put_one = g.ask("PUT", "/admin/holds/a", Some(with(hold("a", &session), "quiet_since_ms", 1_700_000_000_000))).await;
+    assert_eq!(put_one["now_ms"], json!(1_700_000_000_000_i64));
+
+    // Refusal is logged at T1; answer built at T2 returns now_ms == T2 so caller computes age = T2 - T1.
+    clock.store(1_700_000_001_234, Ordering::SeqCst);
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "conversation")]).await.0, 429);
+
+    clock.store(1_700_000_005_000, Ordering::SeqCst);
+    let set_ans = g.ask("PUT", "/admin/holds?refusals_after=0", Some(json!({"holds": []}))).await;
+    assert_eq!(set_ans["now_ms"], json!(1_700_000_005_000_i64));
+    assert_eq!(set_ans["refusals"][0]["refused_at_ms"], json!(1_700_000_001_234_i64));
+    let age = set_ans["now_ms"].as_i64().unwrap() - set_ans["refusals"][0]["refused_at_ms"].as_i64().unwrap();
+    assert_eq!(age, 3_766);
+
+    // DELETE also returns now_ms (usable to read xolotl's clock without changing holds).
+    clock.store(1_700_000_009_000, Ordering::SeqCst);
+    let del_ans = g.ask("DELETE", "/admin/holds/unused", None).await;
+    assert_eq!(del_ans["now_ms"], json!(1_700_000_009_000_i64));
+
+    // When PUT waits for an in-flight request, now_ms is taken after the wait finishes.
+    let mut g_wait = Gateway::new(Duration::from_millis(200)).await;
+    let wait_clock = Arc::new(AtomicI64::new(1_800_000_000_000));
+    let wf = wait_clock.clone();
+    g_wait.h.state.holds = Arc::new(Holds::with_clock(move || wf.load(Ordering::SeqCst)));
+    let (state, key) = (g_wait.h.state.clone(), g_wait.agent.clone());
+    let running = tokio::spawn(async move { turn(&state, &key, CLAUDE, &[("x-claude-code-session-id", "conversation")]).await });
+    g_wait.upstream_has(1).await;
+    wait_clock.store(1_800_000_000_100, Ordering::SeqCst);
+    let advance = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_clock.store(1_800_000_000_400, Ordering::SeqCst);
+        assert_eq!(running.await.unwrap().0, 200);
+    };
+    let ((status, answer), ()) = tokio::join!(
+        g_wait.h.call("PUT", "/admin/holds/w", Some(&g_wait.budget), Some(from_hook("w", &session, 1_800_000_005_000))),
+        advance
+    );
+    assert_eq!(status, 200);
+    assert_eq!(answer["holds"][0]["status"], "held");
+    assert_eq!(answer["now_ms"], json!(1_800_000_000_400_i64), "now_ms is taken after the wait settles");
+}
+
+#[tokio::test]
+async fn asked_at_ms_over_http_catches_started_turns_and_ignores_dropped_suggestions() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let clock_fn = clock.clone();
+    g.h.state.holds = Arc::new(Holds::with_clock(move || clock_fn.load(Ordering::SeqCst)));
+    let session = claude("conversation");
+
+    // Request starts at T0 (before hook asks at T0 + 100), finishes at T0 + 200: ignored by asked_at_ms.
+    let in_flight = g.h.state.holds.admit("dev/client", &session).unwrap();
+    clock.store(1_700_000_000_200, Ordering::SeqCst);
+    in_flight.end();
+    let mut asked_only = hold("a", &session);
+    asked_only.as_object_mut().unwrap().remove("quiet_since_ms");
+    asked_only["asked_at_ms"] = json!(1_700_000_000_100_i64);
+    assert_eq!(g.put(asked_only).await, "held");
+    g.ask("DELETE", "/admin/holds/a", None).await;
+
+    // Request starts at T0 + 300 (after hook asked at T0 + 250) and already finished: busy.
+    clock.store(1_700_000_000_300, Ordering::SeqCst);
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "conversation")]).await.0, 200);
+    clock.store(1_700_000_000_400, Ordering::SeqCst);
+    let mut hook_hold = from_hook("b", &session, 1_700_000_005_000);
+    hook_hold["asked_at_ms"] = json!(1_700_000_000_250_i64);
+    assert_eq!(g.put(hook_hold).await, "busy");
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "conversation")]).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_restart_remembers_when_each_conversation_s_last_request_began() {
+    let mut g = Gateway::new(Duration::from_millis(200)).await;
+    let before_start = now_ms() - 50;
+    let (state, key) = (g.h.state.clone(), g.agent.clone());
+    let req = tokio::spawn(async move { turn(&state, &key, CLAUDE, &[("x-claude-code-session-id", "active")]).await });
+    g.upstream_has(1).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let during_request = now_ms();
+    assert_eq!(req.await.unwrap().0, 200);
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "idle"), ("x-claude-code-agent-id", "child")]).await.0, 200);
+    assert_eq!(g.put(hold("r", &claude("refused"))).await, "held");
+    assert_eq!(g.turn(CLAUDE, &[("x-claude-code-session-id", "refused")]).await.0, 429);
+    g.logged(3).await;
+
+    g.restart().await;
+    let with_asked = |id: &str, session: &str, at: i64| {
+        let mut h = hold(id, &claude(session));
+        h.as_object_mut().unwrap().remove("quiet_since_ms");
+        h["asked_at_ms"] = json!(at);
+        h
+    };
+    assert_eq!(g.put(with_asked("a", "active", before_start)).await, "busy", "request began after before_start");
+    assert_eq!(g.put(with_asked("b", "active", during_request)).await, "held", "request began before during_request");
+    assert_eq!(g.put(with_asked("c", "idle", before_start)).await, "held", "subagent request does not count");
+    assert_eq!(g.put(with_asked("d", "refused", before_start)).await, "held", "refused request does not count");
+}

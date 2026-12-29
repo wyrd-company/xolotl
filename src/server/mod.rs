@@ -505,7 +505,7 @@ async fn on_hold(
     let mut accounting = Accounting::new(state.db.clone(), &target.provider, path, Some(session.client()), Some(model))
         .with_session(Some(session.track(&target.model, None)));
     accounting.record.hold_id = Some(refusal.hold_id.clone());
-    accounting.record.own_finished_ms = Some(crate::holds::now_ms());
+    accounting.record.own_finished_ms = Some(state.holds.now_ms());
     let saved = accounting.finish(StatusCode::TOO_MANY_REQUESTS.as_u16(), Default::default());
     if !matches!(tokio::time::timeout(REFUSAL_SAVED_WITHIN, saved).await, Ok(Ok(true))) {
         tracing::error!(
