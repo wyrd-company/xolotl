@@ -550,8 +550,8 @@ async fn every_holds_answer_carries_now_ms_taken_after_waiting_and_reading_refus
 async fn each_refusal_is_tied_to_its_turn_by_hold_id_across_turn_boundaries() {
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    // Independent xolotl clock and caller clock, with two turns separated by 10 ms and a
-    // poll answered 60 ms later: each refusal is tied unambiguously to its turn by hold_id.
+    // When a caller gives each turn its own hold and ends it with that turn, each refusal is
+    // tied unambiguously to its turn by hold_id across a 10 ms boundary and a delayed poll.
     let mut g = Gateway::new(Duration::ZERO).await;
     let xolotl_clock = Arc::new(AtomicI64::new(1_700_000_000_000));
     let cf = xolotl_clock.clone();
@@ -582,6 +582,48 @@ async fn each_refusal_is_tied_to_its_turn_by_hold_id_across_turn_boundaries() {
     assert_eq!(refusals[0]["refused_at_ms"], json!(1_700_000_000_100_i64));
     assert_eq!(refusals[1]["refused_at_ms"], json!(1_700_000_000_120_i64));
     assert_eq!(ans["now_ms"], json!(1_700_000_000_180_i64));
+}
+
+#[tokio::test]
+async fn a_renewed_hold_reports_each_refused_turn_under_its_one_hold_id() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let xolotl_clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let cf = xolotl_clock.clone();
+    g.h.state.holds = Arc::new(Holds::with_clock(move || cf.load(Ordering::SeqCst)));
+    let session = claude("conversation");
+    let own = [("x-claude-code-session-id", "conversation")];
+
+    // One live hold refuses the first turn.
+    xolotl_clock.store(1_700_000_000_100, Ordering::SeqCst);
+    assert_eq!(g.put(with(hold("standing", &session), "quiet_since_ms", 1_700_000_000_100)).await, "held");
+    assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
+
+    // The same hold is renewed by ID and refuses a second turn.
+    xolotl_clock.store(1_700_000_005_000, Ordering::SeqCst);
+    assert_eq!(
+        g.ask(
+            "PUT",
+            "/admin/holds/standing?refusals_after=999999",
+            Some(with(hold("standing", &session), "quiet_since_ms", 1_700_000_000_100))
+        )
+        .await["holds"],
+        json!([{"id": "standing", "status": "held"}])
+    );
+    xolotl_clock.store(1_700_000_005_200, Ordering::SeqCst);
+    assert_eq!(g.turn(CLAUDE, &own).await.0, 429);
+
+    // Both refusals carry the same hold_id: two rows, one hold_id.
+    xolotl_clock.store(1_700_000_006_000, Ordering::SeqCst);
+    let ans = g.ask("DELETE", "/admin/holds/unused?refusals_after=0", None).await;
+    let refusals = ans["refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 2);
+    assert_eq!(refusals[0]["hold_id"], "standing");
+    assert_eq!(refusals[1]["hold_id"], "standing");
+    assert!(refusals[0]["id"].as_i64().unwrap() < refusals[1]["id"].as_i64().unwrap());
+    assert_eq!(refusals[0]["refused_at_ms"], json!(1_700_000_000_100_i64));
+    assert_eq!(refusals[1]["refused_at_ms"], json!(1_700_000_005_200_i64));
 }
 
 #[tokio::test]
@@ -649,4 +691,79 @@ async fn a_restart_answers_busy_for_asked_at_ms_before_startup_and_seeds_quiet_s
     // Re-sent hold after restart carries quiet_since_ms without asked_at_ms or wait_until_ms.
     assert_eq!(g.put(with(hold("q1", &claude("active")), "quiet_since_ms", before_restart - 1)).await, "busy");
     assert_eq!(g.put(with(hold("q2", &claude("idle")), "quiet_since_ms", before_restart - 1)).await, "held");
+}
+
+#[tokio::test]
+async fn a_quiet_time_translated_once_stays_busy_across_a_forward_clock_restart() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    // Independent caller monotonic clock and two Xolotl process clocks across a +10 s restart jump.
+    let base = now_ms();
+    let mut g = Gateway::new(Duration::ZERO).await;
+    let old_clock = Arc::new(AtomicI64::new(base + 100));
+    let ocf = old_clock.clone();
+    g.h.state.holds = Arc::new(Holds::with_clock(move || ocf.load(Ordering::SeqCst)));
+
+    let active_session = claude("active");
+    let active_hdr = [("x-claude-code-session-id", "active")];
+    let tick = |dt: i64, caller: &mut i64, server: &AtomicI64| {
+        *caller += dt;
+        server.fetch_add(dt, Ordering::SeqCst);
+    };
+
+    // Caller samples old Xolotl at t = base + 100 with 10 ms return transit, establishes quiet,
+    // and translates quiet_since_ms ONCE using that offset.
+    let mut caller_mono: i64 = 50_000;
+    let sample_old = g.ask("DELETE", "/admin/holds/unused", None).await["now_ms"].as_i64().unwrap();
+    tick(10, &mut caller_mono, &old_clock); // 10 ms return transit
+    let old_offset = sample_old - caller_mono;
+    let saved_quiet_ms = caller_mono + old_offset;
+    assert_eq!(saved_quiet_ms, base + 100);
+
+    // Next turn's first request finishes at t = base + 200 on the old clock.
+    tick(90, &mut caller_mono, &old_clock);
+    assert_eq!(old_clock.load(Ordering::SeqCst), base + 200);
+    assert_eq!(g.turn(CLAUDE, &active_hdr).await.0, 200);
+    g.logged(1).await;
+
+    // Xolotl restarts 100 ms later with its wall clock 10 seconds ahead (base + 10_300),
+    // seeding own_finished_ms = base + 200 from request_log.
+    tick(100, &mut caller_mono, &old_clock);
+    let new_clock = Arc::new(AtomicI64::new(base + 10_300));
+    let ncf = new_clock.clone();
+    g.h.state.holds = Arc::new(Holds::with_clock(move || ncf.load(Ordering::SeqCst)));
+    g.h.state.holds.seed(&g.h.state.db).await.unwrap();
+
+    // Caller takes a fresh clock sample from the restarted Xolotl with 10 ms return transit.
+    let sample_new = g.ask("DELETE", "/admin/holds/unused", None).await["now_ms"].as_i64().unwrap();
+    assert_eq!(sample_new, base + 10_300);
+    tick(10, &mut caller_mono, &new_clock); // 10 ms return transit (new_clock = base + 10_310)
+    let new_offset = sample_new - caller_mono;
+
+    // 1. Sending the already-translated quiet_since_ms (unchanged, never re-translated with
+    // new_offset) compares on the old clock epoch and answers busy; the running turn continues.
+    assert_eq!(g.put(with(hold("resend-quiet", &active_session), "quiet_since_ms", saved_quiet_ms)).await, "busy");
+    assert_eq!(g.turn(CLAUDE, &active_hdr).await.0, 200);
+
+    // 2. A new quiet time established AFTER the restart (translated with new_offset) is busy if
+    // a request finishes after it, and holds once the conversation is quiet after the turn ends.
+    tick(190, &mut caller_mono, &new_clock); // new_clock = base + 10_500
+    let fresh_quiet_before_req = caller_mono + new_offset; // base + 10_490 (10 ms early)
+    assert_eq!(fresh_quiet_before_req, base + 10_490);
+    assert_eq!(g.turn(CLAUDE, &active_hdr).await.0, 200); // finishes at base + 10_500
+    assert_eq!(
+        g.put(with(hold("post-restart-busy", &active_session), "quiet_since_ms", fresh_quiet_before_req)).await,
+        "busy",
+        "request finished after the post-restart quiet point"
+    );
+
+    tick(100, &mut caller_mono, &new_clock); // new_clock = base + 10_600
+    let fresh_quiet_after_req = caller_mono + new_offset; // base + 10_590 (> base + 10_500)
+    assert_eq!(fresh_quiet_after_req, base + 10_590);
+    assert_eq!(
+        g.put(with(hold("post-restart-held", &active_session), "quiet_since_ms", fresh_quiet_after_req)).await,
+        "held",
+        "fresh quiet time established after the post-restart turn ends holds the conversation"
+    );
+    assert_eq!(g.turn(CLAUDE, &active_hdr).await.0, 429);
 }
