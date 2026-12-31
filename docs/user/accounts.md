@@ -505,6 +505,11 @@ are usable, unpaused and unexpired, when the provider identifies a next grant.
 The web UI's overview shows a total for each Claude and Codex pool. The accounts
 list and account details show each account's count. An unknown count is shown as
 unknown, not zero; pool totals are marked partial when some accounts are unknown.
+The account details also list what each reset refills, by the names of the usage
+windows, and when it expires. `xolotl accounts list` shows the same windows after
+the usage. For example, `1x 7d-fable and part of 7d` is a Claude reset that
+refills Fable's weekly allowance and gives back what Fable used of the week. A
+kind of reset that xolotl does not know is shown as unknown.
 Counts come from the last poll, so a reset can expire or be used elsewhere in the
 meantime. Claude accounts without an eligible reset offer show an unknown count.
 

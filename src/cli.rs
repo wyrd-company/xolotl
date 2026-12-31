@@ -1218,6 +1218,11 @@ async fn accounts(c: Client, cmd: AccountsCmd) -> Result<()> {
                             .join(", ")
                     })
                     .unwrap_or_default();
+                let usage = [usage, fmt_held_resets(&a["usage"]["raw"]["held_resets"])]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 println!(
                     "{:<24} {:<12} {:<30} {:<10} {:<4} {:<12} {}",
                     a["id"].as_str().unwrap_or(""),
@@ -1375,6 +1380,24 @@ fn fmt_count(n: u64) -> String {
         1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3).replace(".0k", "k"),
         _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
     }
+}
+
+/// An account's held resets by the windows they refill, or nothing when it has none.
+fn fmt_held_resets(held: &Value) -> String {
+    let kinds: Vec<String> = held
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let refills = match r["refills"].as_array() {
+                Some(names) => names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+"),
+                None => "unknown".into(),
+            };
+            let part = if r["gives_back_weekly"].as_bool() == Some(true) { " and part of 7d" } else { "" };
+            format!("{}x {refills}{part}", r["count"].as_u64().unwrap_or(0))
+        })
+        .collect();
+    if kinds.is_empty() { String::new() } else { format!("resets: {}", kinds.join(", ")) }
 }
 
 fn fmt_ts(v: Option<&Value>) -> String {
@@ -1547,6 +1570,19 @@ mod tests {
         assert!(account_lines(&json!({"accounts": {}})).is_empty());
         assert!(account_lines(&json!({"policy": "older server"})).is_empty());
         assert_eq!(account_lines(&json!({"accounts": null})), vec!["could not read the accounts"]);
+    }
+
+    #[test]
+    fn held_resets_name_the_windows_they_refill() {
+        let held = json!([
+            {"expires_at": null, "count": 1, "refills": ["7d-fable"], "gives_back_weekly": true},
+            {"expires_at": null, "count": 2, "refills": ["5h", "7d"], "gives_back_weekly": false},
+            {"expires_at": null, "count": 1, "refills": null, "gives_back_weekly": null},
+            {"expires_at": null, "count": 1},
+        ]);
+        assert_eq!(fmt_held_resets(&held), "resets: 1x 7d-fable and part of 7d, 2x 5h+7d, 1x unknown, 1x unknown");
+        assert_eq!(fmt_held_resets(&json!([])), "");
+        assert_eq!(fmt_held_resets(&Value::Null), "");
     }
 
     #[test]

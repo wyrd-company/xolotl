@@ -17,7 +17,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { del, get, post, PROVIDER_NAMES, SUB_PROVIDERS, type Account, type AccountKindInfo, type AccountUsage, type CatalogRefreshResult, type ProviderAccount, type Status } from "@/lib/api";
 import { ProviderAccounts } from "@/pages/provider-accounts";
-import { resetCredits, resetCreditsSummary } from "@/lib/reset-credits";
+import { heldResets, resetCredits, resetCreditsSummary } from "@/lib/reset-credits";
 import { dateTime, relative } from "@/lib/format";
 import { useAction } from "@/lib/hooks";
 import { priorityError, normalizePriority } from "@/lib/priority";
@@ -263,7 +263,14 @@ function AccountDetails({
           {(a.provider === "codex" || a.provider === "claude") && (
             <>
               <dt className="text-muted-foreground">Reset credits</dt>
-              <dd>{resetCredits(usage) ?? "Unknown"}</dd>
+              <dd>
+                {resetCredits(usage) ?? "Unknown"}
+                {heldResets(usage).map((line, i) => (
+                  <div key={i} className="text-muted-foreground text-xs">
+                    {line}
+                  </div>
+                ))}
+              </dd>
             </>
           )}
           {a.cooldown_reason && (
