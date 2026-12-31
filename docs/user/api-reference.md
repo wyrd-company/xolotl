@@ -227,7 +227,9 @@ AccountReadings objects, one for each subscription account.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `expires_at` | `integer \| null` | yes | When the resets expire, as Unix seconds, or null if they do not. |
-| `count` | `integer` | yes | How many resets have this expiry. |
+| `count` | `integer` | yes | How many resets this entry stands for. |
+| `refills` | `array \| null` | yes | The windows each of these resets refills, by the `name` that `windows` uses, or null for a kind of reset that xolotl does not know. Do not take null for a full reset. Since 0.9.6. |
+| `gives_back_weekly` | `boolean \| null` | yes | Whether each of these resets also gives back a part of the used weekly window `7d` without refilling it, or null if `refills` is null. Since 0.9.6. |
 
 ### `KeyLookup`
 

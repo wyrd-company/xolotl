@@ -68,12 +68,16 @@ impl UsageWindow {
     }
 }
 
-/// Resets of one expiry that an account can still use.
+/// Resets of one kind and expiry that an account can still use.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HeldReset {
     /// Null for resets that do not expire.
     pub expires_at: Option<i64>,
     pub count: u64,
+    /// The names of the usage windows each one refills. Null for a kind xolotl does not know.
+    pub refills: Option<Vec<String>>,
+    /// Whether each one gives back a part of the weekly window without refilling it. Null when `refills` is.
+    pub gives_back_weekly: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -292,6 +292,9 @@ pub fn usage_request(http: &reqwest::Client, ep: &Endpoints, cred: &Credential) 
         .header("accept", "application/json")
 }
 
+/// Fable's weekly allowance, as [`parse_usage`] names it.
+const FABLE_WINDOW: &str = "7d-fable";
+
 fn window_label(key: &str) -> String {
     match key {
         "five_hour" => "5h".into(),
@@ -360,6 +363,34 @@ pub fn parse_usage(body: &Value) -> Vec<UsageWindow> {
     out
 }
 
+/// The windows a grant refills, and whether it gives back a part of the week.
+/// `type` alone misleads: a Fable reset has been seen with `type: "full"`. So
+/// `clears` decides, and a grant without it goes by the other two fields.
+/// `None`: a kind this does not know, or one that contradicts itself.
+fn grant_refills(grant: &Value) -> Option<(Vec<String>, bool)> {
+    let gives_back = grant.get("gives_back_weekly").and_then(Value::as_bool) == Some(true);
+    let refills = match grant.get("clears") {
+        Some(Value::Array(clears)) if !clears.is_empty() => clears
+            .iter()
+            .map(|limit| match limit.as_str()? {
+                key @ ("five_hour" | "seven_day") => Some(window_label(key)),
+                "seven_day_overage_included" => Some(FABLE_WINDOW.into()),
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>()?,
+        None | Some(Value::Null | Value::Array(_)) => match grant.get("type").and_then(Value::as_str) {
+            _ if gives_back => vec![FABLE_WINDOW.into()],
+            Some("session") => vec!["5h".into()],
+            Some("weekly") => vec!["7d".into()],
+            Some("full") => vec!["5h".into(), "7d".into()],
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    let whole_week = refills.iter().any(|name| name == "7d");
+    (!(gives_back && whole_week)).then_some((refills, gives_back))
+}
+
 /// Available Claude resets from the usage endpoint's opt-in `cedar_ember`
 /// block. Missing or ineligible offers are unknown. Unusable or malformed grants do not count.
 pub fn parse_reset_credits(body: &Value, at: i64) -> Option<Vec<HeldReset>> {
@@ -399,7 +430,8 @@ pub fn parse_reset_credits(body: &Value, at: i64) -> Option<Vec<HeldReset>> {
         };
         has_next |= Some(id) == next;
         if left > 0 {
-            held.push(HeldReset { expires_at, count: left });
+            let (refills, gives_back_weekly) = grant_refills(grant).unzip();
+            held.push(HeldReset { expires_at, count: left, refills, gives_back_weekly });
         }
     }
     Some(if has_next { held } else { Vec::new() })
@@ -588,7 +620,8 @@ mod tests {
             {"id": "bad_pause", "resets_left": 8, "usable_now": true, "paused": "false"},
             {"id": "Not Valid", "resets_left": 8, "usable_now": true}
         ]});
-        let held = [HeldReset { expires_at: None, count: 2 }, HeldReset { expires_at: Some(4_070_908_800), count: 3 }];
+        let reset = |expires_at, count| HeldReset { expires_at, count, refills: None, gives_back_weekly: None };
+        let held = [reset(None, 2), reset(Some(4_070_908_800), 3)];
         assert_eq!(parse_reset_credits(&json!({"cedar_ember": block.clone()}), at), Some(held.to_vec()));
         block["next_grant_id"] = json!("missing");
         assert_eq!(parse_reset_credits(&json!({"cedar_ember": block.clone()}), at), Some(vec![]));
@@ -598,6 +631,65 @@ mod tests {
         assert_eq!(parse_reset_credits(&json!({"cedar_ember": block}), at), None);
         for body in [json!({}), json!({"cedar_ember": null}), json!({"cedar_ember": {"eligible": true, "grants": "bad"}})] {
             assert_eq!(parse_reset_credits(&body, at), None);
+        }
+    }
+
+    #[test]
+    fn held_resets_say_which_windows_they_refill() {
+        let ends_at = "2099-01-01T00:00:00Z";
+        let held = |kinds: &[Value]| {
+            let grants: Vec<Value> = kinds
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| {
+                    let mut grant = json!({"id": format!("grant_{i}"), "resets_left": 1, "usable_now": true, "ends_at": ends_at});
+                    grant.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+                    grant
+                })
+                .collect();
+            let body = json!({"cedar_ember": {"eligible": true, "next_grant_id": "grant_0", "grants": grants}});
+            parse_reset_credits(&body, 1_800_000_000).unwrap()
+        };
+        let reset = |refills: Option<&[&str]>, gives_back_weekly| HeldReset {
+            expires_at: Some(4_070_908_800),
+            count: 1,
+            refills: refills.map(|names| names.iter().map(|n| n.to_string()).collect()),
+            gives_back_weekly,
+        };
+        // The shape of a real answer: one expiry, different kinds, and a Fable reset whose type is "full".
+        assert_eq!(
+            held(&[
+                json!({"type": "full", "clears": ["seven_day_overage_included"], "gives_back_weekly": true, "label": "Fable reset"}),
+                json!({"type": "session", "clears": ["five_hour"], "gives_back_weekly": false, "label": "5-hour reset"}),
+                json!({"type": "weekly", "clears": ["seven_day"], "gives_back_weekly": false, "label": "Weekly reset"}),
+                json!({"type": "full", "clears": ["five_hour", "seven_day"], "gives_back_weekly": false, "label": "Full reset"}),
+            ]),
+            [
+                reset(Some(&["7d-fable"]), Some(true)),
+                reset(Some(&["5h"]), Some(false)),
+                reset(Some(&["7d"]), Some(false)),
+                reset(Some(&["5h", "7d"]), Some(false)),
+            ]
+        );
+        // Without `clears`, the weekly give-back and then the type decide.
+        for (kind, refills, gives_back) in [
+            (json!({"gives_back_weekly": true, "type": "weekly"}), &["7d-fable"][..], true),
+            (json!({"type": "session", "clears": null}), &["5h"], false),
+            (json!({"type": "weekly", "clears": []}), &["7d"], false),
+            (json!({"type": "full"}), &["5h", "7d"], false),
+        ] {
+            assert_eq!(held(std::slice::from_ref(&kind)), [reset(Some(refills), Some(gives_back))], "{kind}");
+        }
+        for unknown in [
+            json!({}),
+            json!({"type": "new_kind"}),
+            json!({"type": "full", "clears": ["new_limit"]}),
+            json!({"type": "full", "clears": ["five_hour", "new_limit"]}),
+            json!({"type": "full", "clears": "five_hour"}),
+            json!({"clears": ["new_limit"], "gives_back_weekly": true}),
+            json!({"clears": ["seven_day"], "gives_back_weekly": true}),
+        ] {
+            assert_eq!(held(std::slice::from_ref(&unknown)), [reset(None, None)], "{unknown}");
         }
     }
 

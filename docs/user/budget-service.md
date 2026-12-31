@@ -36,7 +36,23 @@ The scope reads the usage of every client key and can hold any of their conversa
 
 A window has its `name`, `used_percent`, `resets_at`, its length as `window_secs`, and `fetched_at`, the time the provider was read. `windows` is `null` for an account that has not been read. `window_secs` is `null` when the provider gives no length.
 
-`held_resets` lists the resets an account can still use, by expiry: `[{"expires_at": 1785542400, "count": 1}]`. `expires_at` is `null` for resets that don't expire. `held_resets` is `null` when the provider reports none or the last read failed.
+`held_resets` lists the resets an account can still use, by kind and expiry. `held_resets` is `null` when the provider reports none or the last read failed.
+
+```json
+[
+  {"expires_at": 1785542400, "count": 1, "refills": ["7d-fable"], "gives_back_weekly": true},
+  {"expires_at": 1785542400, "count": 1, "refills": ["5h", "7d"], "gives_back_weekly": false}
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `expires_at` | When the resets expire. `null` for resets that don't |
+| `count` | How many resets the entry stands for. Several entries can have the same kind and expiry |
+| `refills` | The windows each reset refills, by the `name` in `windows`. `null` for a kind that xolotl doesn't know, which is not a full reset |
+| `gives_back_weekly` | `true` for a reset that also gives back a part of the used week `7d`, without refilling it. Claude's Fable reset gives back what Fable used. `null` when `refills` is |
+
+Claude says what each reset clears. Codex doesn't name windows: its resets are for the account's limits as a whole, so they list every window that Codex reported. `refills` and `gives_back_weekly` are in xolotl 0.9.6 and later, and are `null` until the account is read again after the upgrade.
 
 ## 3. Find out whose key it is
 

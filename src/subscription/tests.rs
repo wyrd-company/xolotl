@@ -1432,6 +1432,7 @@ async fn codex_reset_credits_are_filtered_persisted_and_survive_headers() {
         .await;
     let usage = subs.poll_usage(&a.id).await.unwrap();
     assert_eq!(usage.raw.as_ref().unwrap()["reset_credits"], 2);
+    assert_eq!(usage.raw.as_ref().unwrap()["held_resets"][0]["refills"], json!(["5h"]), "every window the account has");
     assert_eq!(usage.windows[0].used_percent, 25.0);
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-codex-primary-used-percent", "40".parse().unwrap());

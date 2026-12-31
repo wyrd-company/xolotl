@@ -164,7 +164,7 @@ async fn a_key_issued_by_another_instance_is_found() {
 }
 
 #[tokio::test]
-async fn account_readings_have_each_window_s_length_and_each_held_reset_s_expiry() {
+async fn account_readings_have_each_window_s_length_and_each_held_reset_s_kind_and_expiry() {
     let g = Gateway::new(Duration::ZERO).await;
     let accounts = g.ask("GET", "/admin/usage/accounts", None).await;
     let accounts = accounts.as_array().unwrap();
@@ -181,8 +181,10 @@ async fn account_readings_have_each_window_s_length_and_each_held_reset_s_expiry
             "five_hour": reset, "seven_day": reset,
             "limits": [{"kind": "weekly_scoped", "percent": 50, "resets_at": iso(soon), "scope": {"model": {"display_name": "Fable"}}}],
             "cedar_ember": {"eligible": true, "next_grant_id": "a", "grants": [
-                {"id": "a", "resets_left": 2, "usable_now": true, "ends_at": iso(later)},
-                {"id": "b", "resets_left": 1, "usable_now": true},
+                {"id": "a", "resets_left": 2, "usable_now": true, "ends_at": iso(later),
+                 "type": "full", "clears": ["seven_day_overage_included"], "gives_back_weekly": true},
+                {"id": "b", "resets_left": 1, "usable_now": true, "clears": ["new_limit"]},
+                {"id": "d", "resets_left": 1, "usable_now": true, "ends_at": iso(later), "clears": ["five_hour", "seven_day"]},
                 {"id": "c", "resets_left": 0, "usable_now": true, "ends_at": iso(later)}
             ]}
         })))
@@ -209,10 +211,14 @@ async fn account_readings_have_each_window_s_length_and_each_held_reset_s_expiry
         json!([
             {"account_id": claude, "provider": "claude", "windows": [
                 reading("5h", 34.0, 18_000, read_at), reading("7d", 34.0, 604_800, read_at), reading("7d-fable", 50.0, 604_800, read_at)
-            ], "held_resets": [{"expires_at": later, "count": 2}, {"expires_at": null, "count": 1}]},
+            ], "held_resets": [
+                {"expires_at": later, "count": 2, "refills": ["7d-fable"], "gives_back_weekly": true},
+                {"expires_at": null, "count": 1, "refills": null, "gives_back_weekly": null},
+                {"expires_at": later, "count": 1, "refills": ["5h", "7d"], "gives_back_weekly": false}
+            ]},
             {"account_id": codex, "provider": "codex", "windows": [reading("7d", 32.0, 604_800, usage.fetched_at)],
-             "held_resets": [{"expires_at": later, "count": 1}]}
+             "held_resets": [{"expires_at": later, "count": 1, "refills": null, "gives_back_weekly": null}]}
         ]),
-        "with an expired reset left out, and nothing else of the snapshot"
+        "with an expired reset left out, a snapshot from before xolotl read the kinds as unknown, and nothing else of the snapshot"
     );
 }

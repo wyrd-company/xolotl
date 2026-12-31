@@ -282,7 +282,7 @@ fn retry_after(h: &reqwest::header::HeaderMap) -> Option<i64> {
 }
 
 /// Keep the resets an account holds in its usage snapshot: how many, and by
-/// expiry. `None`: unknown.
+/// kind and expiry. `None`: unknown.
 fn note_held_resets(snapshot: &mut Value, held: Option<Vec<HeldReset>>) -> Result<()> {
     let count = held.as_ref().and_then(|held| held.iter().try_fold(0u64, |n, r| n.checked_add(r.count)));
     snapshot["reset_credits"] = serde_json::to_value(count)?;
@@ -1301,7 +1301,7 @@ impl Subscriptions {
         if provider == SubProvider::Codex {
             anyhow::ensure!(body.is_object(), "Codex usage response is not an object");
             // Credit lookup failures must not discard quota windows or retain an old count.
-            let credits = match self.poll_reset_credits(id, cred).await {
+            let credits = match self.poll_reset_credits(id, cred, &windows).await {
                 Ok(held) => Some(held),
                 Err(e) => {
                     tracing::warn!(account = id, error = %e, "reset credit poll failed");
@@ -1320,7 +1320,7 @@ impl Subscriptions {
         self.db.get_usage(id).await?.context("usage vanished")
     }
 
-    async fn poll_reset_credits(&self, id: &str, mut cred: Credential) -> Result<Vec<HeldReset>> {
+    async fn poll_reset_credits(&self, id: &str, mut cred: Credential, windows: &[UsageWindow]) -> Result<Vec<HeldReset>> {
         for attempt in 0..2 {
             let resp = codex::reset_credits_request(&self.http, &self.cfg.endpoints, &cred).timeout(Duration::from_secs(15)).send().await?;
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
@@ -1328,7 +1328,7 @@ impl Subscriptions {
                 continue;
             }
             let body: Value = resp.error_for_status()?.json().await?;
-            return codex::parse_reset_credits(&body, now());
+            return codex::parse_reset_credits(&body, now(), windows);
         }
         unreachable!("second attempt returns")
     }

@@ -114,14 +114,22 @@ components:
           description: HeldReset objects, or null if the provider reports none or the last read of them failed.
     HeldReset:
       type: object
-      required: [expires_at, count]
+      required: [expires_at, count, refills, gives_back_weekly]
       properties:
         expires_at:
           type: [integer, 'null']
           description: When the resets expire, as Unix seconds, or null if they do not.
         count:
           type: integer
-          description: How many resets have this expiry.
+          description: How many resets this entry stands for.
+        refills:
+          type: [array, 'null']
+          items:
+            type: string
+          description: The windows each of these resets refills, by the `name` that `windows` uses, or null for a kind of reset that xolotl does not know. Do not take null for a full reset. Since 0.9.6.
+        gives_back_weekly:
+          type: [boolean, 'null']
+          description: Whether each of these resets also gives back a part of the used weekly window `7d` without refilling it, or null if `refills` is null. Since 0.9.6.
     KeyLookup:
       type: object
       required: [status, client_id]

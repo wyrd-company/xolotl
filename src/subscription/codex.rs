@@ -265,8 +265,11 @@ pub fn reset_credits_request(http: &reqwest::Client, ep: &Endpoints, cred: &Cred
     req.header("openai-beta", "codex-1").header("originator", "Codex Desktop")
 }
 
-/// The available account-wide credits, including credits with no expiry.
-pub fn parse_reset_credits(body: &Value, at: i64) -> anyhow::Result<Vec<HeldReset>> {
+/// The available account-wide credits, including credits with no expiry. Codex
+/// does not name the windows a credit resets: its one known type is for the
+/// account's limits as a whole, so it refills all `windows` of the account.
+pub fn parse_reset_credits(body: &Value, at: i64, windows: &[UsageWindow]) -> anyhow::Result<Vec<HeldReset>> {
+    let refills: Option<Vec<String>> = (!windows.is_empty()).then(|| windows.iter().map(|w| w.name.clone()).collect());
     let credits = body.get("credits").and_then(Value::as_array).ok_or_else(|| anyhow::anyhow!("missing credits array"))?;
     let mut held = Vec::new();
     for credit in credits {
@@ -281,7 +284,7 @@ pub fn parse_reset_credits(body: &Value, at: i64) -> anyhow::Result<Vec<HeldRese
             Some(_) => continue,
         };
         if status == "available" && reset_type == "codex_rate_limits" {
-            held.push(HeldReset { expires_at, count: 1 });
+            held.push(HeldReset { expires_at, count: 1, gives_back_weekly: refills.as_ref().map(|_| false), refills: refills.clone() });
         }
     }
     Ok(held)
@@ -510,7 +513,8 @@ mod tests {
         let credit =
             json!({"id": "credit-a", "status": "available", "reset_type": "codex_rate_limits", "expires_at": "2030-01-01T00:00:00Z"});
         let expiry = "2030-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
-        let held = |expires_at| HeldReset { expires_at, count: 1 };
+        let parse_reset_credits = |body: &Value, at| super::parse_reset_credits(body, at, &[]);
+        let held = |expires_at| HeldReset { expires_at, count: 1, refills: None, gives_back_weekly: None };
         assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry - 1).unwrap(), [held(Some(expiry))]);
         assert_eq!(parse_reset_credits(&json!({"credits": [credit.clone()]}), expiry).unwrap(), []);
         for field in ["status", "reset_type"] {
@@ -551,8 +555,12 @@ mod tests {
         });
         let at = "2026-07-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
         let expiry = "2026-07-17T00:00:00Z".parse::<jiff::Timestamp>().unwrap().as_second();
-        let held = parse_reset_credits(&body, at).unwrap();
-        assert_eq!(held.iter().map(|r| r.expires_at).collect::<Vec<_>>(), [Some(expiry), None]);
+        let (windows, _) = parse_usage(&json!({"rate_limit": {
+            "primary_window": {"used_percent": 12, "limit_window_seconds": 18000},
+            "secondary_window": {"used_percent": 34, "limit_window_seconds": 604800}}}));
+        let reset =
+            |expires_at| HeldReset { expires_at, count: 1, refills: Some(vec!["5h".into(), "7d".into()]), gives_back_weekly: Some(false) };
+        assert_eq!(parse_reset_credits(&body, at, &windows).unwrap(), [reset(Some(expiry)), reset(None)]);
     }
 
     #[test]

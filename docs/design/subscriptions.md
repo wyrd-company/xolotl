@@ -132,7 +132,14 @@ Each Codex usage poll also reads `/wham/rate-limit-reset-credits` with the accou
 
 Claude's usage response includes an opt-in `cedar_ember` block. Eligible offers count usable, unpaused grants with valid future expiries (or no expiry), provided `next_grant_id` identifies a usable grant. Omitted `grants` is an empty list and produces zero; an absent or ineligible offer and malformed offer data produce unknown.
 
-Each provider's count is stored as `raw.reset_credits` in the account's usage snapshot, and the same resets by expiry as `raw.held_resets`. Response-header updates preserve both. If the credit lookup fails or has an invalid response, both are `null` (unknown); quota windows still update. The next successful poll replaces it, including with zero.
+Each held reset names the windows it refills, in `refills`, and says in `gives_back_weekly` whether it gives back a part of the week:
+
+- **Claude:** each grant's `clears` names the limits: `five_hour` is `5h`, `seven_day` is `7d`, and `seven_day_overage_included` is `7d-fable`. `type` alone misleads, because a Fable reset can have `type: "full"`. A grant without `clears` is a Fable reset if `gives_back_weekly` is true; otherwise its `type` (`session`, `weekly` or `full`) decides.
+- **Codex:** a credit names no windows. Its only known `reset_type`, `codex_rate_limits`, stands for the account's limits as a whole, so it refills every window of the same poll. `title` and `description` are display text and are not read.
+
+Both fields are `null`, meaning unknown, for a limit or type that xolotl does not know, for a grant that claims both to clear the week and to give back a part of it, for a Codex credit when the poll has no windows, and in snapshots stored before the fields existed. An unknown kind still counts in `raw.reset_credits`.
+
+Each provider's count is stored as `raw.reset_credits` in the account's usage snapshot, and the same resets by kind and expiry as `raw.held_resets`. Response-header updates preserve both. If the credit lookup fails or has an invalid response, both are `null` (unknown); quota windows still update. The next successful poll replaces it, including with zero.
 
 The overview shows a total for each Claude and Codex pool across all its accounts, including disabled and cooling accounts. When some counts are unknown, it labels the total as partial. The account list and details show per-account counts. These are snapshots from the last poll; credits can expire or be redeemed elsewhere between polls. `GET /admin/usage/accounts` gives a [budget service](holds.md#the-budget-scope) each expiry, without those that have passed since the poll. Xolotl does not redeem credits; Codex redemption is available through T3Code hubs.
 
