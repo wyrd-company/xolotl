@@ -151,6 +151,8 @@ fn forwarded(response_coding: Option<&str>) -> Forwarded {
             complete: true,
             ..Default::default()
         },
+        cost: None,
+        context_window: None,
         error: None,
     }
 }

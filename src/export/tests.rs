@@ -221,6 +221,33 @@ async fn assembles_a_streamed_messages_response() {
 }
 
 #[tokio::test]
+async fn a_forwarded_row_carries_the_captures_price_and_leaves_an_unknown_one_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sink, mut rx) = collecting("test", false);
+    let exporter = Exporter::new(dir.path(), 1 << 30, vec![sink]).unwrap();
+    for (cost, context_window) in [(Some(0.25), Some(1_048_576)), (None, None)] {
+        let hold = exporter.clone().hold("team/laptop", "models.example", "/v1internal:generateContent", "").unwrap();
+        hold.submit(Forwarded {
+            client_id: "team/laptop".into(),
+            host: "models.example".into(),
+            path: "/v1internal:generateContent".into(),
+            status: 200,
+            started_at: "2026-11-07T10:00:00.250Z".parse().unwrap(),
+            latency_ms: 1500,
+            trace_id: String::new(),
+            request: BodyInfo::default(),
+            response: BodyInfo::default(),
+            observed: Default::default(),
+            cost,
+            context_window,
+            error: None,
+        });
+        let row = serde_json::to_value(next(&mut rx).await).unwrap();
+        assert_eq!((&row["cost"], &row["context_window"]), (&json!(cost), &json!(context_window)));
+    }
+}
+
+#[tokio::test]
 async fn records_the_upstream_error_and_each_attempt() {
     let failed = record("/v1/responses", 429);
     let body: &[u8] = br#"{"error":{"type":"usage_limit_reached","message":"try later"}}"#;

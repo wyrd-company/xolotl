@@ -65,6 +65,10 @@ pub struct Forwarded {
     pub request: BodyInfo,
     pub response: BodyInfo,
     pub observed: Observed,
+    /// The API-equivalent cost of the usage, and the model's context window.
+    /// [`LoggedCapture`] fills both from the model catalog; `None` when unknown.
+    pub cost: Option<f64>,
+    pub context_window: Option<i64>,
     /// Xolotl's own failure, or why the request ended early.
     pub error: Option<String>,
 }
@@ -79,6 +83,13 @@ pub struct Observed {
     pub tool_calls: Vec<String>,
     /// False when a limit skipped anything this would have read.
     pub complete: bool,
+}
+
+impl Observed {
+    /// The token counts to report: none from a partial reading.
+    pub(crate) fn counted_usage(&self) -> TokenUsage {
+        if self.complete { self.usage } else { TokenUsage::default() }
+    }
 }
 
 pub trait CaptureSink: Send + Sync {
@@ -136,8 +147,9 @@ impl CaptureSink for LoggedCapture {
         let export = self.export.clone().hold(client_id, host, path, trace_id)?;
         Ok(CaptureHold {
             writer: export.writer.clone(),
-            submit: Some(Box::new(move |forwarded| {
+            submit: Some(Box::new(move |mut forwarded| {
                 tokio::spawn(async move {
+                    self.price(&mut forwarded);
                     if let Err(error) = self.db.log_request(&self.request_record(&forwarded)).await {
                         tracing::error!(%error, "failed to log forward-proxy request");
                     }
@@ -150,14 +162,19 @@ impl CaptureSink for LoggedCapture {
 }
 
 impl LoggedCapture {
+    /// Price the request once, so the usage log and the export agree.
+    fn price(&self, forwarded: &mut Forwarded) {
+        let Some(model) = forwarded.observed.model.as_deref() else { return };
+        let usage = forwarded.observed.counted_usage();
+        let prices = self.catalog.forward_proxy_metadata(&forwarded.host, model);
+        crate::telemetry::metrics().record_pricing_miss(&forwarded.host, model, &prices, usage);
+        forwarded.cost = prices.values.cost(usage);
+        forwarded.context_window = prices.values.max_input_tokens.and_then(|n| i64::try_from(n).ok());
+    }
+
     fn request_record(&self, forwarded: &Forwarded) -> RequestRecord {
         let observed = &forwarded.observed;
-        let usage = if observed.complete { observed.usage } else { TokenUsage::default() };
-        let cost = observed.model.as_deref().and_then(|model| {
-            let prices = self.catalog.forward_proxy_metadata(&forwarded.host, model);
-            crate::telemetry::metrics().record_pricing_miss(&forwarded.host, model, &prices, usage);
-            prices.values.cost(usage)
-        });
+        let usage = observed.counted_usage();
         RequestRecord {
             started_at: Some(forwarded.started_at.as_second()),
             client_id: Some(forwarded.client_id.clone()),
@@ -169,7 +186,7 @@ impl LoggedCapture {
             output_tokens: usage.output,
             cached_tokens: usage.cached,
             cache_write_tokens: usage.cache_write,
-            api_equivalent_cost: cost,
+            api_equivalent_cost: forwarded.cost,
             latency_ms: forwarded.latency_ms as i64,
             trace_id: (!forwarded.trace_id.is_empty()).then(|| forwarded.trace_id.clone()),
             session_key: observed.session_key.clone(),
@@ -449,6 +466,8 @@ fn forwarded(admission: Admission, bodies: [BodyCapture; 2], codings: [Option<St
         request,
         response,
         observed,
+        cost: None,
+        context_window: None,
         error,
     };
     (forwarded, cut)
@@ -901,6 +920,8 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CatalogConfig;
+    use crate::metadata::{Metadata, Override};
 
     struct Sink {
         tx: mpsc::UnboundedSender<Forwarded>,
@@ -966,6 +987,53 @@ mod tests {
         tap.finish(200, None);
         drop(tap);
         rx.recv().await.unwrap()
+    }
+
+    /// Each case: the model, its `usageMetadata`, whether the reading was
+    /// complete, and the cost and context window of both rows.
+    #[tokio::test]
+    async fn the_usage_log_and_the_export_carry_the_same_price() {
+        let priced = Override {
+            values: Metadata {
+                max_input_tokens: Some(1000),
+                input_cost_per_token: Some(0.01),
+                output_cost_per_token: Some(0.02),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cfg = CatalogConfig { metadata: [("h.example/priced".to_string(), priced)].into(), ..Default::default() };
+        let db = Db::in_memory().await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let catalog = Arc::new(ModelCatalog::new(cfg, Default::default()));
+        let logged = Arc::new(LoggedCapture { export: Arc::new(Sink { tx }), db: db.clone(), catalog });
+        const TOKENS: &str = r#""promptTokenCount":7,"candidatesTokenCount":1"#;
+        const CACHED: &str = r#""promptTokenCount":7,"cachedContentTokenCount":4,"candidatesTokenCount":1"#;
+        for (model, usage, complete, cost, window) in [
+            ("priced", TOKENS, true, Some(0.09), Some(1000)),
+            // A priced model without a rate for cache reads.
+            ("priced", CACHED, true, None, Some(1000)),
+            ("priced", "", true, None, Some(1000)),
+            ("priced", TOKENS, false, None, Some(1000)),
+            ("unknown", TOKENS, true, None, None),
+        ] {
+            let request = format!(r#"{{"model":"{model}"}}"#);
+            let response = format!("data: {{\"response\":{{\"usageMetadata\":{{{usage}}}}}}}\n\n");
+            let mut forwarded = capture(request.as_bytes(), response.as_bytes()).await;
+            forwarded.observed.complete = complete;
+            logged.clone().hold("c", "h.example", "/p", "").unwrap().submit(forwarded);
+
+            // The export is submitted after the usage log is written.
+            let exported = rx.recv().await.unwrap();
+            let logged_cost: Option<f64> = sqlx::query_scalar("SELECT api_equivalent_cost FROM request_log ORDER BY id DESC LIMIT 1")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            let case = format!("{model} {{{usage}}} complete={complete}");
+            assert_eq!(exported.cost, logged_cost, "{case}");
+            assert_eq!(exported.cost.map(|c| (c * 1e9).round()), cost.map(|c: f64| (c * 1e9).round()), "{case}");
+            assert_eq!(exported.context_window, window, "{case}");
+        }
     }
 
     #[tokio::test]

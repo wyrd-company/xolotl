@@ -279,6 +279,7 @@ async fn harness_with_gemini_prices() -> Harness {
         .and(path("/metadata"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "gemini/gemini-4-neon": {
+                "max_input_tokens": 1_000_000,
                 "input_cost_per_token": 0.01, "output_cost_per_token": 0.02, "cache_read_input_token_cost": 0.005
             }
         })))
@@ -488,7 +489,8 @@ async fn model_posts_export_one_exchange_and_report_one_priced_usage_row() {
     }
     let row: crate::export::Exchange = serde_json::from_str(body).unwrap();
     assert_eq!((row.client_id.as_str(), row.provider.as_str(), row.account_kind.as_str()), ("egress/client", CAPTURE, "forward-proxy"));
-    assert!(row.account_id.is_empty() && row.context_window.is_none() && row.cost.is_none());
+    assert!(row.account_id.is_empty());
+    assert_eq!(row.context_window, Some(1_000_000));
     assert_eq!((row.client_endpoint.as_str(), row.endpoint.as_str()), (MODEL_PATH, MODEL_PATH));
     assert_eq!((row.model.as_str(), row.upstream_model.as_str()), (model_name, model_name));
     assert_eq!((row.session_source.as_str(), row.session_key.as_str()), ("cloud-code", digest));
@@ -527,6 +529,7 @@ async fn model_posts_export_one_exchange_and_report_one_priced_usage_row() {
     );
     let expected_cost = 6.0 * 0.01 + 5.0 * 0.02 + 4.0 * 0.005;
     assert!((interval["api_equivalent_cost"].as_f64().unwrap() - expected_cost).abs() < 1e-12);
+    assert_eq!(row.cost, interval["api_equivalent_cost"].as_f64(), "the export and the request log agree");
     for private in [raw_session, "PING!", "PONG", "upstream-fixture", &s.key] {
         assert!(!report.to_string().contains(private), "{private} in the interval report");
     }

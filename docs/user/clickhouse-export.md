@@ -66,7 +66,12 @@ both endpoint fields hold the path without the query string.
 
 `session_key` holds the digest of the Code Assist session ID when present,
 with `session_source = 'cloud-code'`. The row includes observed input, output
-and cached tokens when capture is complete. Cost and context columns are null.
+and cached tokens when capture is complete. `cost` is the API price of those
+tokens and `context_window` is the model's context window, both from
+[model metadata](configuration.md#catalog) as in xolotl's usage log. `cost` is
+null when capture is incomplete or the model or a token category has no known
+rate, and `context_window` is null when the window is unknown.
+`context_tokens` is null.
 With `bodies = true`, the row carries the request and response bodies, decoded
 from their `Content-Encoding`, and the reply assembled from the response. A body
 in a coding xolotl can't decode is kept as it was sent, in base64, and `error`

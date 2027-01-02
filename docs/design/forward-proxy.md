@@ -297,7 +297,8 @@ Each destination builds the row from the spool file when it reads it, with the b
 | `session_key`, `session_source` | `Observed.session_key` and `cloud-code`, or both empty |
 | `streamed` | The response is `text/event-stream` |
 | `input_tokens`, `cached_tokens`, `output_tokens` | From the last `usageMetadata`: `promptTokenCount`, `cachedContentTokenCount`, and `candidatesTokenCount` plus `thoughtsTokenCount`. Empty when `Observed.complete` is false. |
-| `cache_write_tokens`, `context_tokens`, `context_window`, `cost` | Empty |
+| `context_window`, `cost` | `Forwarded.context_window` and `Forwarded.cost`, priced from the model catalog once for both this row and the usage log. Empty when unknown, and `cost` also when `Observed.complete` is false. |
+| `cache_write_tokens`, `context_tokens` | Empty |
 | `tool_calls` | `Observed.tool_calls` |
 | `request`, `response`, `*_encoding` | A destination with `bodies = true`: the spooled bodies, decoded from their `Content-Encoding`, or as sent in base64 when they don't decode. A destination with `bodies = false`: empty. |
 | `output`, `output_text`, `stop_reason` | Assembled from the decoded response; empty with `bodies = false` |

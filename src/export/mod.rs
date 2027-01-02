@@ -948,7 +948,7 @@ impl CaptureSink for Exporter {
 
 /// The row of a forward-proxy capture, without its bodies.
 fn forwarded_record(f: Forwarded) -> FinishedRecord {
-    let usage = if f.observed.complete { f.observed.usage } else { TokenUsage::default() };
+    let usage = f.observed.counted_usage();
     let session_source = if f.observed.session_key.is_some() { SESSION_SOURCE } else { "" };
     let model = f.observed.model.unwrap_or_default();
     let finished = f.started_at + SignedDuration::from_millis(f.latency_ms as i64);
@@ -971,6 +971,8 @@ fn forwarded_record(f: Forwarded) -> FinishedRecord {
         input_tokens: usage.input,
         output_tokens: usage.output,
         cached_tokens: usage.cached,
+        context_window: f.context_window,
+        cost: f.cost,
         tool_calls: f.observed.tool_calls,
         error: truncate(f.error.unwrap_or_default(), MAX_ERROR_BYTES).0,
         ..Default::default()
